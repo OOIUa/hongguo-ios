@@ -3,24 +3,24 @@
   "message": "项目维护者发布的未签名 IPA；需要自行签名安装。加速服务由第三方提供。",
   "identifier": "ooiua.hongguo-ios.source-cn",
   "sourceURL": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source-cn.json",
-  "sourceicon": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.37/distribution/icon.png",
+  "sourceicon": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.0/distribution/icon.png",
   "apps": [
     {
       "name": "红果独立版",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
-      "version": "0.1.37",
-      "build": 38,
-      "minimumOSVersion": "17.0",
-      "versionDate": "2026-12-03T11:37:40Z",
-      "versionDescription": "横屏播放时，默认在左侧上下滑动调亮度、右侧调音量，左右滑动调进度。可在播放设置中将任一侧改为上下滑动切集，或关闭对应手势。\n横屏播放时轻点画面，顶部可查看系统时间和电量。\n弹幕支持官方表情包，文字和表情可在同一条弹幕中显示。\n统一本机和云端收藏入口，登录后可在同一处查看和管理收藏。\n调整沉浸暗场首页布局、底栏名称和预览进度显示。\n减少切换标签和滚动片单时的重复计算，复用已绘制的弹幕文字，降低播放时的绘制开销。\n修复剧集详情加载失败、选集列表为空导致无法开始播放的问题。\n修复搜索翻页失败时已获取的结果丢失的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "version": "0.2.0",
+      "build": 39,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-06T07:13:27Z",
+      "versionDescription": "适配 iOS 16.0，支持沉浸暗场首页上下滑动刷剧与播放器内滑动切集。\n新增分集评论面板、定时关闭（含播完本集与自定义时间）、后台播放（息屏听剧）与竖屏双指沉浸模式。\n新增弹幕屏蔽词（最多 200 条）、国际/港澳台手机号区号登录、新剧上新日历与本地搜索历史。\n重构竖屏播放页与「更多」控制面板，优化倍速人声清晰度、画中画与收藏同步核对。\n未签名 IPA，需使用本人的证书签名后安装。",
       "lock": "0",
-      "downloadURL": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.37/Hongguo-iOS-0.1.37-unsigned.ipa",
+      "downloadURL": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.0/Hongguo-iOS-0.2.0-unsigned.ipa",
       "isLanZouCloud": "0",
-      "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.37/distribution/icon.png",
+      "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.0/distribution/icon.png",
       "tintColor": "E8463F",
-      "size": "2704780",
-      "sha256": "4c2cc88f9299c123a8100f10a5a230896ce49b41aa071906d24d9a63642ccddf"
+      "size": "3299604",
+      "sha256": "3401f243e64119e8fccde9d291b2f152a7dc8a9ee47e59c32c568902c31e5da1"
     }
   ]
 }
