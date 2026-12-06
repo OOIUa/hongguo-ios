@@ -185,6 +185,20 @@ struct DetailView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             favoriteButton
+            if let message = account.message, !message.isEmpty {
+                HStack(spacing: 8) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(model.appearance.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("知道了") { account.clearMessage() }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(model.appearance.accent)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
             let summary = current.summary
             if !summary.isEmpty {
                 VStack(alignment: .leading, spacing: 12) { SectionHeading(title: "故事简介"); Text(summary).font(.subheadline).foregroundStyle(model.appearance.muted).lineSpacing(5).lineLimit(showFullSummary ? nil : 4); if summary.count > 90 { Button(showFullSummary ? "收起" : "展开全部") { showFullSummary.toggle() }.font(.caption.weight(.semibold)).foregroundStyle(model.appearance.accent) } }
@@ -192,7 +206,6 @@ struct DetailView: View {
             }
             if let cast = detail?.cast, !cast.isEmpty { castSection(cast) }
             if loading { ProgressView("正在获取完整选集…").frame(maxWidth: .infinity).padding(30) }
-            if let message = account.message { Text(message).font(.caption).foregroundStyle(model.appearance.muted) }
             if let error { FailureView(message: error) { Task { await load() } } }
             if !related.isEmpty { relatedSection }
         }

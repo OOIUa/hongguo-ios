@@ -1,12 +1,16 @@
 import Foundation
 import AVFoundation
 import Combine
+#if os(iOS)
+import MediaPlayer
+#endif
 
 @MainActor
 final class PlayerSession: ObservableObject {
     let detail: DramaDetail
     let app: AppModel
     let recordsLocalHistory: Bool
+    let sleepTimer = SleepTimerController()
     @Published private(set) var index: Int
     @Published private(set) var playID = UUID()
     private(set) var switchedEpisode = false
@@ -55,6 +59,9 @@ final class PlayerSession: ObservableObject {
     private var itemObservations: [NSKeyValueObservation] = []
     private var itemNotifications: [NSObjectProtocol] = []
     private var interruptionObserver: NSObjectProtocol?
+    #if os(iOS)
+    private var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
+    #endif
     private var prefetchStarted = false
     private var stopped = false
     private var lastSave = Date.distantPast
@@ -78,9 +85,26 @@ final class PlayerSession: ObservableObject {
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
         accountToken = AccountService.shared.playbackToken
         historyOwner = AccountService.shared.historyOwner
+        sleepTimer.isActivelyPlaying = { [weak self] in
+            guard let self else { return false }
+            return self.isPlaying || (self.player?.rate ?? 0) > 0
+        }
+        sleepTimer.onPauseRequested = { [weak self] in
+            self?.pauseForSleepTimer("定时关闭已到时，已自动暂停")
+        }
+        sleepTimer.onAutoAdvancePolicyChanged = { [weak self] in
+            self?.preferencesChanged()
+        }
+        sleepTimer.onNotice = { [weak self] text in
+            self?.showNotice(text)
+        }
     }
 
-    func start() { stopped = false; load(index: index, startAt: initialPosition) }
+    func start() {
+        stopped = false
+        setupRemoteCommands()
+        load(index: index, startAt: initialPosition)
+    }
 
     func surfaceDisplayChanged(_ ready: Bool) {
         surfaceDisplayed = ready
@@ -241,13 +265,15 @@ final class PlayerSession: ObservableObject {
         if playing != isPlaying { isPlaying = playing }
         if waiting != buffering { buffering = waiting }
         if !playing { endHold() }
-        if (surfaceDisplayed || pictureInPicture), item.status == .readyToPlay, playing || !desiredAutoPlay {
+        if (surfaceDisplayed || pictureInPicture || app.backgroundPlayback), item.status == .readyToPlay, playing || !desiredAutoPlay {
             firstFrame(ticket: playID)
         }
+        updateNowPlayingInfo()
     }
 
     private func install(item: AVPlayerItem, startAt: Double, autoPlay: Bool, ticket: UUID,
                          newStream: ProgressivePlayback?, newURL: URL?) {
+        item.audioTimePitchAlgorithm = .spectral
         let qp = ensureQueuePlayer()
         releaseActiveMedia(clearPlayerItem: false)
         currentStream = newStream
@@ -343,7 +369,13 @@ final class PlayerSession: ObservableObject {
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
         else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: app.speed) }
     }
-    func pause() { endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false; saveProgress(flush: true) }
+    func pause() { endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false; saveProgress(flush: true); updateNowPlayingInfo() }
+
+    private func pauseForSleepTimer(_ message: String) {
+        pause()
+        endMessage = message
+        showNotice(message)
+    }
     /// A drag across the full width moves through the whole episode, or through this much of a longer one.
     nonisolated static let dragSeekSpan: Double = 180
     /// Where a sideways drag of `fraction` of the width (negative to the left) lands from `start`, held a second short of the end.
@@ -365,6 +397,7 @@ final class PlayerSession: ObservableObject {
         let normalized = PlaybackSpeed.normalize(speed)
         app.speed = normalized; holding = false
         if isPlaying { player?.rate = normalized }
+        updateNowPlayingInfo()
     }
     func setQuality(_ quality: String) {
         let normalized = PlaybackQuality.normalize(quality)
@@ -427,13 +460,18 @@ final class PlayerSession: ObservableObject {
 
     func preferencesChanged() {
         if let queuedItem, queuePlayer?.currentItem === queuedItem { adoptQueuedNext() }
-        let pipContinuation = pictureInPicture && app.autoNext
-        if !app.preloadNext && (!pipContinuation || warmStreamTicket == nil) {
+        let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
+        let continuousContinuation = (pictureInPicture || app.backgroundPlayback) && allowAutoNext
+        if !app.preloadNext && (!continuousContinuation || warmStreamTicket == nil) {
             cancelWarm()
             prefetchStarted = false
         }
         syncQueuedNextItem()
         prefetchIfReady()
+    }
+
+    func showNotice(_ text: String) {
+        showQualityNotice(text)
     }
 
     private func showQualityNotice(_ text: String) {
@@ -481,7 +519,7 @@ final class PlayerSession: ObservableObject {
         previewPosition = 0
         preparing = false; buffering = false; error = nil
         rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
-        desiredAutoPlay = desiredAutoPlay && app.autoNext
+        desiredAutoPlay = desiredAutoPlay && app.autoNext && !sleepTimer.blocksAutoAdvance
         let size = nextItem.presentationSize
         if size.width > 0, size.height > 0 { videoSize = size }
         qp.automaticallyWaitsToMinimizeStalling = stream == nil
@@ -542,6 +580,13 @@ final class PlayerSession: ObservableObject {
         guard !finished else { return }
         recordEpisodeCompletion()
         endHold(); isPlaying = false; position = 0; finished = true
+        if sleepTimer.consumeEpisodeEnded() {
+            desiredAutoPlay = false
+            endMessage = "本集已播完，定时关闭已暂停"
+            showNotice("本集已播完，定时关闭已暂停")
+            updateNowPlayingInfo()
+            return
+        }
         if index + 1 < detail.episodes.count {
             if app.autoNext {
                 // Seamless auto-next: reuse the player and hold the last frame instead of sliding to a placeholder.
@@ -553,6 +598,7 @@ final class PlayerSession: ObservableObject {
             endMessage = "已播完最后一集"
             Task { await advanceSeason() }
         }
+        updateNowPlayingInfo()
     }
 
     /// After the last episode, continues with the next season when it is on line and autoplay is on.
@@ -569,11 +615,11 @@ final class PlayerSession: ObservableObject {
 
     private func prefetchIfReady() {
         guard !stopped, rendered, isPlaying, !prefetchStarted, index + 1 < detail.episodes.count else { return }
-        // PiP can close when the queue runs dry. Near the end, queue a streaming
-        // item even if whole-episode preloading is disabled.
+        // PiP and background playback need a queued next item near the end so audio continues seamlessly.
+        let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
         let nearEnd = duration > 0 && duration - position <= 15 * Double(app.speed)
-        let streamNext = pictureInPicture && app.autoNext && nearEnd
-        guard streamNext || (app.preloadNext && (currentStream == nil || progress >= 0.999)) else { return }
+        let streamNext = (pictureInPicture || app.backgroundPlayback) && allowAutoNext && nearEnd
+        guard streamNext || (app.preloadNext && allowAutoNext && (currentStream == nil || progress >= 0.999)) else { return }
         prefetchStarted = true
         let next = detail.episodes[index + 1], ticket = playID, quality = app.playbackQuality
         let source = Task { [seriesID = detail.drama.id] in
@@ -618,7 +664,7 @@ final class PlayerSession: ObservableObject {
     /// Enqueues the prepared next episode directly into AVQueuePlayer when autoNext is on, or removes it when turned off.
     private func syncQueuedNextItem() {
         guard let qp = queuePlayer else { return }
-        if !app.autoNext {
+        if !app.autoNext || sleepTimer.blocksAutoAdvance {
             if let queuedItem { qp.remove(queuedItem) }
             queuedItem = nil
             qp.actionAtItemEnd = .pause
@@ -634,6 +680,7 @@ final class PlayerSession: ObservableObject {
             nextItem = AVPlayerItem(asset: stream.asset)
             nextItem.preferredForwardBufferDuration = 3
         } else { return }
+        nextItem.audioTimePitchAlgorithm = .spectral
         guard qp.canInsert(nextItem, after: current) else { return }
         queuedItem = nextItem
         qp.insert(nextItem, after: current)
@@ -699,11 +746,98 @@ final class PlayerSession: ObservableObject {
         guard !stopped else { return }
         saveProgress(flush: true)
         stopped = true; onSlide = nil; resumeAfterGesture = false
+        sleepTimer.stop()
+        teardownRemoteCommands()
         requestTask?.cancel(); requestTask = nil
         qualityNoticeTask?.cancel(); qualityNoticeTask = nil; qualityNotice = nil
         cancelWarm()
         playID = UUID()
         releasePlayer()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func setupRemoteCommands() {
+        #if os(iOS)
+        guard remoteCommandTokens.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        let playToken = center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isPlaying else { return }
+                self.toggle()
+            }
+            return .success
+        }
+        let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        let toggleToken = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.toggle() }
+            return .success
+        }
+        let nextToken = center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.next() }
+            return .success
+        }
+        let prevToken = center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previous() }
+            return .success
+        }
+        let seekToken = center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let target = posEvent.positionTime
+            Task { @MainActor in
+                guard let self, self.duration > 0 else { return }
+                self.previewPosition = min(max(0, target), self.duration)
+                self.setSeeking(false)
+                self.updateNowPlayingInfo()
+            }
+            return .success
+        }
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = detail.episodes.count > 1
+        center.previousTrackCommand.isEnabled = detail.episodes.count > 1
+        center.changePlaybackPositionCommand.isEnabled = true
+        remoteCommandTokens = [
+            (center.playCommand, playToken),
+            (center.pauseCommand, pauseToken),
+            (center.togglePlayPauseCommand, toggleToken),
+            (center.nextTrackCommand, nextToken),
+            (center.previousTrackCommand, prevToken),
+            (center.changePlaybackPositionCommand, seekToken),
+        ]
+        updateNowPlayingInfo()
+        #endif
+    }
+
+    private func teardownRemoteCommands() {
+        #if os(iOS)
+        for (command, token) in remoteCommandTokens {
+            command.removeTarget(token)
+        }
+        remoteCommandTokens.removeAll()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        #endif
+    }
+
+    private func updateNowPlayingInfo() {
+        #if os(iOS)
+        guard !stopped else { return }
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = index + 1 < detail.episodes.count
+        center.previousTrackCommand.isEnabled = index > 0
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: detail.drama.title,
+            MPMediaItemPropertyArtist: "第 \(episode.index) 集 / 共 \(detail.episodes.count) 集",
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, position),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(holding ? holdSpeed : app.speed) : 0.0,
+        ]
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        #endif
     }
 }

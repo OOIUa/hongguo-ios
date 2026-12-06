@@ -295,9 +295,16 @@ func checkDanmakuLogic(signer: ProtocolSigner) async throws {
     defaults.set(25, forKey: "danmaku_opacity")
     let legacy = DanmakuSettings.load(from: defaults)
     precondition(legacy.font == 0 && legacy.opacity == 25 && legacy.density == DanmakuPrefs.densityDefault)
-    let customized = DanmakuSettings(enabled: false, coverage: 3, font: 4, opacity: 100, effect: 2, speed: 0, density: 0)
+    let customized = DanmakuSettings(enabled: false, coverage: 3, font: 4, opacity: 100, effect: 2, speed: 0, density: 0, blockedWords: ["剧透", "Spoiler", "spoiler", " 水军 "])
     customized.store(in: defaults)
-    precondition(DanmakuSettings.load(from: defaults) == customized)
+    let loaded = DanmakuSettings.load(from: defaults)
+    precondition(loaded == customized.normalized() && loaded.blockedWords == ["剧透", "Spoiler", "水军"])
+    precondition(DanmakuPrefs.parseBlockedInput("剧透，Spoiler、广告;水军\n结尾") == ["剧透", "Spoiler", "广告", "水军", "结尾"])
+    precondition(DanmakuPrefs.isBlocked("这里有个大剧透", words: loaded.blockedWords))
+    precondition(DanmakuPrefs.isBlocked("NO SPOILER", words: loaded.blockedWords))
+    precondition(!DanmakuPrefs.isBlocked("正常评论", words: loaded.blockedWords))
+    let capped = DanmakuSettings(blockedWords: (1...250).map { "w\($0)" }).normalized().blockedWords
+    precondition(capped.count == DanmakuPrefs.maxBlockedWords && capped.first == "w1" && capped.last == "w200")
 
     print("PASS danmaku badges, density, clock units, late opening comments, resize progress and preferences")
     print("PASS danmaku logic: emoji expansion and clusters, dedupe order, cooldown parsing, backoff ladder, settings clamps, permille round trip")

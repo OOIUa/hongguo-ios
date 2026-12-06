@@ -34,6 +34,7 @@ struct DanmakuControl: View {
 /// 弹幕设置在窄屏和横屏时也可以滚动访问。
 struct DanmakuSettingsPanel: View {
     @ObservedObject var model: AppModel
+    @State private var blockInput = ""
     private var settings: DanmakuSettings { model.danmaku }
 
     var body: some View {
@@ -76,17 +77,107 @@ struct DanmakuSettingsPanel: View {
             HStack {
                 Spacer()
                 Button {
-                    // 只重置显示参数，开关状态保持用户当前的选择。
-                    model.setDanmaku(DanmakuSettings(enabled: settings.enabled))
+                    // 只重置显示参数，开关状态和屏蔽词列表保持用户当前的选择。
+                    model.setDanmaku(DanmakuSettings(enabled: settings.enabled, blockedWords: settings.blockedWords))
                 } label: {
                     Text("恢复默认设置").font(.caption).foregroundStyle(.white.opacity(0.7))
                         .padding(.horizontal, 8).padding(.vertical, 5)
                 }
                 .accessibilityIdentifier("player.danmakuReset")
             }
+            Divider().overlay(.white.opacity(0.12))
+            blocklistSection
         }
         .padding(20)
         .accessibilityIdentifier("player.danmakuPanel")
+    }
+
+    private var blocklistSection: some View {
+        let words = settings.blockedWords
+        let canAdd = !blockInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && words.count < DanmakuPrefs.maxBlockedWords
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                HStack(spacing: 6) {
+                    Text("屏蔽词")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(settings.enabled ? 0.94 : 0.48))
+                    Text("\(words.count)/\(DanmakuPrefs.maxBlockedWords)")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                Spacer()
+                if !words.isEmpty {
+                    Button("清空") {
+                        model.setDanmaku(settings.copy(blockedWords: []))
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("player.danmakuBlockClear")
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("输入关键词（逗号分隔可批量添加）", text: $blockInput)
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .tint(Color(hex: 0xF08058))
+                    .submitLabel(.done)
+                    .onSubmit(addBlockedWords)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(.white.opacity(0.14), lineWidth: 1))
+                    .accessibilityIdentifier("player.danmakuBlockInput")
+                Button(action: addBlockedWords) {
+                    Text("添加")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(canAdd ? .white : .white.opacity(0.4))
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(canAdd ? Color(hex: 0xF08058) : .white.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAdd)
+                .accessibilityIdentifier("player.danmakuBlockAdd")
+            }
+            if words.isEmpty {
+                Text("包含屏蔽词的弹幕会自动隐藏，不区分大小写，最多支持 \(DanmakuPrefs.maxBlockedWords) 条。")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.48))
+            } else {
+                WrapFlowLayout(spacing: 6) {
+                    ForEach(words, id: \.self) { word in
+                        Button {
+                            model.setDanmaku(settings.copy(blockedWords: words.filter { $0 != word }))
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(word)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.6))
+                            }
+                            .padding(.leading, 10)
+                            .padding(.trailing, 7)
+                            .padding(.vertical, 5)
+                            .background(.white.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除屏蔽词 \(word)")
+                    }
+                }
+                .accessibilityIdentifier("player.danmakuBlockList")
+            }
+        }
+    }
+
+    private func addBlockedWords() {
+        let parsed = DanmakuPrefs.parseBlockedInput(blockInput)
+        guard !parsed.isEmpty else { return }
+        model.setDanmaku(settings.copy(blockedWords: DanmakuPrefs.normalizeBlockedWords(settings.blockedWords + parsed)))
+        blockInput = ""
     }
 }
 
@@ -125,9 +216,10 @@ private struct DanmakuChoiceRow: View {
 }
 
 private extension DanmakuSettings {
-    func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil, density: Int? = nil) -> DanmakuSettings {
+    func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil, density: Int? = nil, blockedWords: [String]? = nil) -> DanmakuSettings {
         DanmakuSettings(enabled: enabled ?? self.enabled, coverage: coverage ?? self.coverage, font: font ?? self.font,
-                        opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed, density: density ?? self.density)
+                        opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed,
+                        density: density ?? self.density, blockedWords: blockedWords ?? self.blockedWords)
     }
 }
 

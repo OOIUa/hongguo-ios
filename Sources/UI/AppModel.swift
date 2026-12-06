@@ -83,6 +83,8 @@ final class AppModel: ObservableObject {
     @Published var feedOnScreen = false
     @Published var autoNext: Bool { didSet { UserDefaults.standard.set(autoNext, forKey: "autoNext") } }
     @Published var automaticPictureInPicture: Bool { didSet { UserDefaults.standard.set(automaticPictureInPicture, forKey: "automaticPictureInPicture") } }
+    @Published var backgroundPlayback: Bool { didSet { UserDefaults.standard.set(backgroundPlayback, forKey: "backgroundPlayback") } }
+    @Published var portraitHideStatusBar: Bool { didSet { UserDefaults.standard.set(portraitHideStatusBar, forKey: "portraitHideStatusBar") } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     @Published var playbackQuality: String {
@@ -96,6 +98,9 @@ final class AppModel: ObservableObject {
     @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
     /// 横屏播放手势偏好；竖屏保持原有上下滑切集与长按后拖动调进度。
     @Published var playerGestures: PlayerGestureSettings { didSet { playerGestures.store(in: .standard) } }
+    @Published private(set) var searchHistory: [String] {
+        didSet { UserDefaults.standard.set(searchHistory, forKey: "search_history") }
+    }
     let tabSelection = TabSelection()
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published var playback: PlaybackRequest?
@@ -142,12 +147,35 @@ final class AppModel: ObservableObject {
         appearanceMode = defaults.string(forKey: "appearanceMode").flatMap(AppearanceMode.init) ?? (defaults.bool(forKey: "followSystemDark") ? .system : nil)
         autoNext = defaults.object(forKey: "autoNext") as? Bool ?? true
         automaticPictureInPicture = defaults.bool(forKey: "automaticPictureInPicture")
+        backgroundPlayback = defaults.bool(forKey: "backgroundPlayback")
+        portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
         playerGestures = PlayerGestureSettings.load(from: defaults)
+        searchHistory = (defaults.stringArray(forKey: "search_history") ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .prefix(15)
+            .map { $0 }
+    }
+
+    func recordSearchHistory(_ query: String) {
+        let clean = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !clean.isEmpty else { return }
+        var next = searchHistory.filter { $0.caseInsensitiveCompare(clean) != .orderedSame }
+        next.insert(clean, at: 0)
+        searchHistory = Array(next.prefix(15))
+    }
+
+    func removeSearchHistory(_ term: String) {
+        searchHistory.removeAll { $0 == term }
+    }
+
+    func clearSearchHistory() {
+        searchHistory = []
     }
 
     /// Stores every danmaku preference at once; values are clamped before they reach disk.

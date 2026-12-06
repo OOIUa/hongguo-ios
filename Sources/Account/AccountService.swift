@@ -182,6 +182,12 @@ final class AccountService: ObservableObject {
     func clearMessage() { message = nil }
     func flushPendingUploads() { scheduleUploads(force: true) }
 
+    /// Automatically refreshes when cached cloud favorites contain placeholder titles or missing posters.
+    func backfillPlaceholderFavoritesIfNeeded() async {
+        guard authenticated, !busy, favorites.contains(where: AccountRules.needsMetadata) else { return }
+        await refresh()
+    }
+
     func importCookie(_ cookie: String, source: String = "WEBSITE", deviceID: String = "", installID: String = "") async {
         guard !busy else { return }
         guard cookie.count <= 131072, !cookie.isEmpty,
@@ -470,6 +476,8 @@ final class AccountService: ObservableObject {
         favoriteOptimistic[drama.id] = (drama, add)
         favorites = mergingOptimisticFavorites(favorites)
         message = nil
+        var submitted = false
+        var acknowledged = false
         defer {
             if ticket == generation {
                 favoriteBusyIDs.remove(drama.id)
@@ -477,7 +485,7 @@ final class AccountService: ObservableObject {
             }
         }
         do {
-            let before = try await fetchFavorites(candidate)
+            let before = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
             guard ticket == generation else { return }
             if before.contains(where: { $0.id == drama.id }) == add {
                 favoriteOptimistic.removeValue(forKey: drama.id)
@@ -490,10 +498,18 @@ final class AccountService: ObservableObject {
             if !add { entry["group_name"] = "" }
             var body: [String: Any] = ["is_cancelled": false, "update_bookshelf_video_list": [entry]]
             if add { body["shark_extra"] = ["enter_from": "MainFragmentActivity", "previous_page": "", "page_list": "MainFragmentActivity", "is_active_behavior": "true", "inactive_type": "0"] }
+            submitted = true
             pendingFavorites.insert(drama.id)
             _ = try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/update/v1/", body: ProtocolJSON.data(body))
-            let confirmed = try await fetchFavorites(candidate)
+            acknowledged = true
+            var confirmed = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
             guard ticket == generation else { return }
+            if confirmed.contains(where: { $0.id == drama.id }) != add {
+                try? await Task.sleep(for: .milliseconds(600))
+                guard ticket == generation else { return }
+                confirmed = (try? await fetchFavoriteShelf(candidate, extraKnown: [drama])) ?? confirmed
+                guard ticket == generation else { return }
+            }
             favoriteOptimistic.removeValue(forKey: drama.id)
             favorites = mergingOptimisticFavorites(confirmed)
             guard confirmed.contains(where: { $0.id == drama.id }) == add else {
@@ -503,6 +519,16 @@ final class AccountService: ObservableObject {
         } catch {
             guard ticket == generation else { return }
             favoriteOptimistic.removeValue(forKey: drama.id)
+            if submitted, !acknowledged, let refusal = error as? AccountFailure, !refusal.expired {
+                pendingFavorites.remove(drama.id)
+                if wasPresent {
+                    if !favorites.contains(where: { $0.id == drama.id }) { favorites.insert(drama, at: 0) }
+                } else {
+                    favorites.removeAll { $0.id == drama.id }
+                }
+                message = AccountRules.favoriteRefusal(code: refusal.code)
+                return
+            }
             if !pendingFavorites.contains(drama.id) {
                 if wasPresent {
                     if !favorites.contains(where: { $0.id == drama.id }) { favorites.insert(drama, at: 0) }
@@ -586,29 +612,47 @@ final class AccountService: ObservableObject {
         return (json,response)
     }
 
-    /// Current official clients read the light `video/list` shelf and name it from the detail batch; `video/info`
-    /// stays as the fallback when the light list fails, or is empty for an account still on the old logic.
-    private func fetchFavorites(_ candidate: AccountCredentials) async throws -> [Drama] {
+    /// Lightweight shelf read without multi-detail enrichment, used by favorite write confirmation.
+    private func fetchFavoriteShelf(_ candidate: AccountCredentials, extraKnown: [Drama] = []) async throws -> [Drama] {
         let ticket = generation
         let light: [String]?
         do { light = try AccountRules.favoriteList(try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/list/v1/").0) }
         catch let failure as AccountFailure where failure.expired { throw failure }
         catch is CancellationError { throw CancellationError() }
         catch { light = nil }
-        guard let ids = light else { return try await fetchLegacyFavorites(candidate, ticket: ticket) }
-        if ids.isEmpty {
-            // The light list already answered; the legacy shelf can only add rows, never turn that answer into an error.
-            do { return try await fetchLegacyFavorites(candidate, ticket: ticket) }
-            catch let failure as AccountFailure where failure.expired { throw failure }
-            catch is CancellationError { throw CancellationError() }
-            catch { return [] }
+        let rawRows: [Drama]
+        if let ids = light {
+            if ids.isEmpty {
+                do { rawRows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket) }
+                catch let failure as AccountFailure where failure.expired { throw failure }
+                catch is CancellationError { throw CancellationError() }
+                catch { rawRows = [] }
+            } else {
+                rawRows = Array(ids.prefix(200)).map { Drama(id: $0, title: "剧集 \($0)", coverURL: "", summary: "", episodeCount: 0) }
+            }
+        } else {
+            rawRows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket)
         }
-        let shown = Array(ids.prefix(200))
-        return try await enrich(shown.map { Drama(id: $0, title: "剧集 \($0)", coverURL: "", summary: "", episodeCount: 0) },
-                                candidate: candidate, ticket: ticket)
+        var known = [String: Drama]()
+        for item in favorites + history.map(\.drama) + likes + reservations.map(\.drama) + extraKnown {
+            known[item.id] = known[item.id].map { AccountRules.mergingMetadata(item, update: $0) } ?? item
+        }
+        return rawRows.map { AccountRules.mergingMetadata(known[$0.id] ?? $0, update: $0) }
     }
 
-    private func fetchLegacyFavorites(_ candidate: AccountCredentials, ticket: UUID) async throws -> [Drama] {
+    /// Current official clients read the light `video/list` shelf and name it from the detail batch; `video/info`
+    /// stays as the fallback when the light list fails, or is empty for an account still on the old logic.
+    private func fetchFavorites(_ candidate: AccountCredentials) async throws -> [Drama] {
+        let ticket = generation
+        let shelf = try await fetchFavoriteShelf(candidate)
+        let missing = shelf.filter(AccountRules.needsMetadata)
+        guard !missing.isEmpty else { return shelf }
+        let filled = try await enrich(missing, candidate: candidate, ticket: ticket)
+        let byID = Dictionary(uniqueKeysWithValues: filled.map { ($0.id, $0) })
+        return shelf.map { AccountRules.mergingMetadata($0, update: byID[$0.id]) }
+    }
+
+    private func fetchLegacyFavoriteShelf(_ candidate: AccountCredentials, ticket: UUID) async throws -> [Drama] {
         guard ticket == generation else { throw CancellationError() }
         let (raw,_) = try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/info/v1/")
         let data = ProtocolJSON.dictionary(raw["data"])
@@ -619,7 +663,7 @@ final class AccountService: ObservableObject {
             return drama(row: row, video: video)
         }
         guard rows.isEmpty || !result.isEmpty else { throw HGError.message("账户收藏条目格式发生变化") }
-        return try await enrich(unique(result), candidate: candidate, ticket: ticket)
+        return unique(result)
     }
     /// The endpoint intermittently answers with an empty body, so one read is repeated once.
     private func fetchLikes(_ candidate: AccountCredentials) async throws -> [Drama] {
@@ -665,21 +709,68 @@ final class AccountService: ObservableObject {
         }
     }
     private func fetchReservations(_ candidate: AccountCredentials, online: Bool) async throws -> [CloudReservation] {
-        let (raw,_) = try await appJSON(candidate, path: "/reading/user/subscribe/list/v0/", params: ["offset":"0","limit":"20","is_online":String(online),"tab_type":"13","subscribe_order_type":"0","swipe_type":"0","need_calendar_schema":"false","subscribe_offset":"0"])
-        let data = ProtocolJSON.dictionary(raw["data"])
-        guard data["subscribe_items"] != nil else { throw HGError.message("预约数据格式发生变化") }
-        return ProtocolJSON.array(data["subscribe_items"]).compactMap { value in
-            let row = ProtocolJSON.dictionary(value)
-            let video = ProtocolJSON.dictionary(row["subscribe_data"] ?? row["video_data"] ?? row)
-            var item = drama(row: row, video: video)
-            if item == nil, !online, let id = ProtocolJSON.identifier(row["item_id"]) {
-                let title = ProtocolJSON.text(row["name"])
-                item = Drama(id: "reservation:" + id, title: title, coverURL: ProtocolJSON.text(row["thumb_url"]), summary: ProtocolJSON.text(row["item_desc"]), episodeCount: 0)
+        var collected: [CloudReservation] = []
+        var seen = Set<String>()
+        let pageSize = 20
+        for page in 0..<5 {
+            let offset = page * pageSize
+            let raw: [String: Any]
+            do {
+                raw = try await appJSON(candidate, path: "/reading/user/subscribe/list/v0/", params: [
+                    "offset": String(offset), "limit": String(pageSize), "is_online": String(online), "tab_type": "13",
+                    "subscribe_order_type": "0", "swipe_type": "0", "need_calendar_schema": "false", "subscribe_offset": String(offset)
+                ]).0
+            } catch let failure as AccountFailure where failure.expired { throw failure }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                if page == 0 { throw error }
+                break
             }
-            guard let item, !item.title.isEmpty else { return nil }
-            return CloudReservation(drama: item, online: online, publishText: ProtocolJSON.text(row["expected_rec_text"]),
-                                    publishAt: DramaAPI.publishMilliseconds(row["schedule_publish_time"]))
+            let data = ProtocolJSON.dictionary(raw["data"])
+            guard data["subscribe_items"] != nil else {
+                if page == 0 { throw HGError.message("预约数据格式发生变化") }
+                break
+            }
+            let rows = ProtocolJSON.array(data["subscribe_items"])
+            var added = 0
+            for value in rows {
+                let row = ProtocolJSON.dictionary(value)
+                let video = ProtocolJSON.dictionary(row["subscribe_data"] ?? row["video_data"] ?? row)
+                var item = drama(row: row, video: video)
+                if item == nil, !online, let id = ProtocolJSON.identifier(row["item_id"]) {
+                    let title = ProtocolJSON.text(row["name"])
+                    item = Drama(id: "reservation:" + id, title: title, coverURL: ProtocolJSON.text(row["thumb_url"]), summary: ProtocolJSON.text(row["item_desc"]), episodeCount: 0)
+                }
+                guard let item, !item.title.isEmpty, seen.insert(item.id).inserted else { continue }
+                let publishText = [
+                    row["expected_rec_text"], video["expected_rec_text"],
+                    row["sub_info"], video["sub_info"],
+                    row["release_time_text"], video["release_time_text"],
+                    row["online_time_text"], video["online_time_text"],
+                ].map { ProtocolJSON.text($0).trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
+                let publishAt = [
+                    row["schedule_publish_time"], video["schedule_publish_time"],
+                    row["expected_publish_time"], video["expected_publish_time"],
+                    row["publish_time"], video["publish_time"],
+                    row["online_time"], video["online_time"],
+                ].map { DramaAPI.publishMilliseconds($0) }.first { $0 > 0 } ?? 0
+                collected.append(CloudReservation(drama: item, online: online, publishText: publishText, publishAt: publishAt))
+                added += 1
+            }
+            if rows.count < pageSize || added == 0 { break }
         }
+        guard !online else { return collected }
+        var enriched = 0
+        for index in collected.indices {
+            if (collected[index].publishAt ?? 0) > 0 || !collected[index].publishText.isEmpty || enriched >= 12 { continue }
+            let rawID = collected[index].drama.id.replacingOccurrences(of: "reservation:", with: "")
+            guard ProtocolJSON.identifier(rawID) != nil else { continue }
+            enriched += 1
+            if let text = try? await DramaAPI.shared.upcomingRelease(id: rawID, title: collected[index].drama.title), !text.isEmpty {
+                collected[index] = CloudReservation(drama: collected[index].drama, online: false, publishText: text, publishAt: collected[index].publishAt)
+            }
+        }
+        return collected
     }
 
     private func drama(row: [String:Any], video: [String:Any]) -> Drama? {
@@ -747,4 +838,118 @@ private struct AccountFailure: LocalizedError {
     let expired: Bool
     let code: Int
     var errorDescription: String? { expired ? "登录会话已失效，请重新登录。" : "账号验证未完成（错误码 \(code)），请稍后重试。" }
+}
+
+extension AccountService {
+    func episodeComments(seriesID: String, episodeID: String, cursor: String?) async throws -> EpisodeCommentPage {
+        let body = try EpisodeCommentProtocol.listBody(seriesID: seriesID, episodeID: episodeID, cursor: cursor)
+        let account = authenticated ? credentials : nil
+        let ticket = generation
+        let path = EpisodeCommentProtocol.listPath(episodeID: episodeID)
+        let root = try await episodeCommentJSON(path: path, body: body, account: account, ticket: ticket)
+        try checkEpisodeCommentAccount(account, ticket: ticket)
+        do {
+            return try EpisodeCommentProtocol.page(root, seriesID: seriesID, episodeID: episodeID, cursor: cursor)
+        } catch EpisodeCommentError.loginExpired {
+            if account != nil { expire() }
+            throw EpisodeCommentError.loginExpired
+        }
+    }
+
+    func sendEpisodeComment(seriesID: String, episodeID: String, text: String) async throws -> EpisodeComment? {
+        guard authenticated, let account = credentials else { throw EpisodeCommentError.notSignedIn }
+        let body = try EpisodeCommentProtocol.sendBody(seriesID: seriesID, episodeID: episodeID, text: text)
+        let path = EpisodeCommentProtocol.sendPath
+        let ticket = generation
+        let root = try await episodeCommentJSON(path: path, body: body, account: account, ticket: ticket)
+        try checkEpisodeCommentAccount(account, ticket: ticket)
+        do {
+            return try EpisodeCommentProtocol.postedComment(root, seriesID: seriesID, episodeID: episodeID)
+        } catch EpisodeCommentError.loginExpired {
+            expire()
+            throw EpisodeCommentError.loginExpired
+        }
+    }
+
+    private func episodeCommentJSON(path: String, body: Data, account: AccountCredentials?, ticket: UUID) async throws -> [String: Any] {
+        let session = self.session
+        let sending = path == EpisodeCommentProtocol.sendPath
+        let device: [String: String]
+        let cookie: String
+        if let account {
+            var profile = PlaybackRequestProfile.parameters
+            for key in ["cdid", "klink_egdi"] { profile[key] = account.device[key] }
+            profile["device_id"] = account.deviceID; profile["iid"] = account.installID
+            device = profile
+            cookie = appCookie(account)
+        } else {
+            guard let identity = try await GuessIdentity.shared.identity(session: session) else {
+                throw HGError.message("暂时无法连接匿名评论服务，请稍后重试。")
+            }
+            device = identity.device
+            cookie = identity.appDeviceCookie
+        }
+        try checkEpisodeCommentAccount(account, ticket: ticket)
+        guard let deviceID = ProtocolJSON.identifier(device["device_id"]), ProtocolJSON.identifier(device["iid"]) != nil else {
+            throw HGError.message("评论服务的设备资料无效，请稍后重试。")
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let query = device.sorted { $0.key < $1.key }.map { [$0.key, $0.value] }
+        let host = EpisodeCommentProtocol.host
+        let signed = try await ProtocolSigner.shared.signedPlaybackV5(baseURL: "https://" + host + path,
+                                                                          query: query, body: body, device: device, now: now)
+        try checkEpisodeCommentAccount(account, ticket: ticket)
+        guard let components = URLComponents(url: signed.url, resolvingAgainstBaseURL: false),
+              components.scheme == "https", components.host == host, components.path == path,
+              components.port == nil, components.user == nil, components.password == nil,
+              let encodedQuery = components.percentEncodedQuery,
+              let requestTicket = components.queryItems?.first(where: { $0.name == "_rticket" })?.value else {
+            throw EpisodeCommentError.invalidResponse
+        }
+
+        var headers = try PlayerSign.headers(query: encodedQuery, body: body, nowMs: now, deviceID: deviceID)
+        headers.merge(signed.headers) { $1 }
+        headers["x-ss-req-ticket"] = requestTicket
+        headers["x-xs-from-web"] = "0"
+
+        var request = URLRequest(url: signed.url)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.httpShouldHandleCookies = false
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        request.setValue(PlaybackRequestProfile.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("4", forHTTPHeaderField: "Comment-Source")
+        request.setValue("18", forHTTPHeaderField: "Server-Channel")
+        request.setValue("2", forHTTPHeaderField: "Sdk-Version")
+        if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+
+        // There is no fallback host or replay here. The server may already have accepted a send whose response we lost.
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            try checkEpisodeCommentAccount(account, ticket: ticket)
+            guard let response = response as? HTTPURLResponse else { throw EpisodeCommentError.invalidResponse }
+            guard response.statusCode == 200 else { throw EpisodeCommentError.http(response.statusCode) }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < EpisodeCommentProtocol.maximumResponseBytes else { throw EpisodeCommentError.invalidResponse }
+                data.append(byte)
+            }
+            try checkEpisodeCommentAccount(account, ticket: ticket)
+            return try ProtocolJSON.object(data)
+        } catch {
+            try checkEpisodeCommentAccount(account, ticket: ticket)
+            if !sending { throw error }
+            if case .http(let status)? = error as? EpisodeCommentError, [400, 401, 403, 404, 429].contains(status) { throw error }
+            throw EpisodeCommentError.sendUnconfirmed
+        }
+    }
+
+    private func checkEpisodeCommentAccount(_ account: AccountCredentials?, ticket: UUID) throws {
+        try Task.checkCancellation()
+        guard ticket == generation, (authenticated ? credentials?.cookie : nil) == account?.cookie else {
+            throw CancellationError()
+        }
+    }
 }

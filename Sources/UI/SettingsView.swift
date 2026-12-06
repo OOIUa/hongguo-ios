@@ -420,10 +420,14 @@ struct PlaybackSettingsView: View {
                     .accessibilityIdentifier("settings.preloadNext")
                 Toggle("离开应用时自动进入画中画", isOn: $model.automaticPictureInPicture)
                     .accessibilityIdentifier("settings.autoPiP")
+                Toggle("后台播放（息屏听剧）", isOn: $model.backgroundPlayback)
+                    .accessibilityIdentifier("settings.backgroundPlayback")
+                Toggle("竖屏默认隐藏状态栏", isOn: $model.portraitHideStatusBar)
+                    .accessibilityIdentifier("settings.portraitHideStatusBar")
             } header: {
                 Text("播放行为")
             } footer: {
-                Text("预加载会在当前集缓存完成后提前准备下一集，可能使用较多流量和存储空间，默认关闭。开启自动画中画后，离开应用时可在小窗继续播放，也可在播放页手动开启小窗。")
+                Text("预加载会在当前集缓存完成后提前准备下一集，可能使用较多流量和存储空间，默认关闭。开启后台播放后，切出应用或锁屏时可继续播放音频并支持锁屏控制。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
             }
 
             Section {

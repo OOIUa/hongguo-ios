@@ -119,3 +119,9 @@ https://github.com/Amor5207/lvguo-core/commit/59c02cc19c07a6aa740c02cd7a64e213ef
 
 单集与批量接口的请求格式、尝试顺序和分集匹配参考 Amor5207/lvguo-core 1.1.9（GPL-3.0）。
 https://github.com/Amor5207/lvguo-core/commit/98e13a601012d70a87ef0aaf409e4c25f727148d
+
+## iOS 本集评论
+
+普通分集评论的读取、文本发布和回执字段参考 Amor5207/lvguo-core faa878c3（GPL-3.0），游标与分集匹配规则参考 tsukiyo-zero/hongguoTV（GPL-3.0-only）。iOS 端沿用本项目的账号会话和本机签名。发表请求只发送一次，并通过服务器回执确认结果。
+https://github.com/Amor5207/lvguo-core/tree/faa878c3c781b830c0781114751e5bb0f8dbbcdc/core/src
+https://github.com/tsukiyo-zero/hongguoTV/blob/e51038899efb559a8911f4ca7354a7b8767ecdf1/kotlin-tv/core/src/main/kotlin/com/hongguotv/core/AppCommentPages.kt

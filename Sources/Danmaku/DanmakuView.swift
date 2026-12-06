@@ -91,6 +91,9 @@ final class DanmakuView: UIView {
         }
         let styleChanged = previous.font != settings.font || previous.effect != settings.effect || previous.opacity != settings.opacity
         if styleChanged { updateTextStyle() }
+        if previous.blockedWords != settings.blockedWords && !settings.blockedWords.isEmpty {
+            active.removeAll { DanmakuPrefs.isBlocked($0.rawText, words: settings.blockedWords) }
+        }
         layoutTracks(at: now, restyle: styleChanged)
         setNeedsDisplay()
     }
@@ -321,6 +324,7 @@ final class DanmakuView: UIView {
     }
 
     private func emit(_ comment: Danmaku, at now: Int64) {
+        guard !DanmakuPrefs.isBlocked(comment.text, words: settings.blockedWords) else { return }
         let text = styled(comment.text)
         let size = text.size()
         let textWidth = size.width

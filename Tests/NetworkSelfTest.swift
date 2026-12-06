@@ -70,6 +70,7 @@ import JavaScriptCore
         }
         let signer = ProtocolSigner(resourceDirectory: resources)
         try await checkDanmakuLogic(signer: signer)
+        try checkEpisodeComments()
         try checkPublicEpisodes()
         let precise = try ProtocolJSON.object(Data(#"{"id":18446744073709551615,"larger":123456789012345678901234567890,"text":"12345678901234567890","fraction":1234567890123456.5,"exponent":1234567890123456e2}"#.utf8))
         precondition(precise["id"] as? String == "18446744073709551615")
@@ -617,6 +618,9 @@ import JavaScriptCore
         let releaseNow = Date(timeIntervalSince1970: 1_794_300_000) // 2026-11-10 Beijing
         precondition(releaseLabel(" 预计11月21日上线 ", publishAtMs: 0, now: releaseNow) == "预计11月21日上线")
         precondition(releaseLabel("", publishAtMs: 1_795_190_400_000, now: releaseNow) == "预计11月21日上线")
+        precondition(releaseLabel("", publishAtMs: 1_795_190_400_000 + (10 * 3600 + 30 * 60) * 1000, now: releaseNow) == "预计11月21日 10:30上线")
+        precondition(releaseDateHeading("", publishAtMs: 1_795_190_400_000, now: releaseNow) == "11天后 · 11月21日")
+        precondition(releaseDateHeading("", publishAtMs: 0, now: releaseNow) == "上线时间待公布")
         precondition(releaseLabel("", publishAtMs: 1_798_819_200_000, now: releaseNow) == "预计2027年1月2日上线")
         precondition(releaseLabel("  ", publishAtMs: 0, now: releaseNow).isEmpty)
         precondition(DramaAPI.publishMilliseconds(1_795_190_400) == 1_795_190_400_000 && DramaAPI.publishMilliseconds("1795190400000") == 1_795_190_400_000

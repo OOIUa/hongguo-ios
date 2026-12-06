@@ -10,7 +10,7 @@ struct PlaybackRequest {
     var recordsLocalHistory = true
 }
 @MainActor final class AppModel {
-    var preloadNext = true, autoNext = true
+    var preloadNext = true, autoNext = true, backgroundPlayback = false
     var speed: Float = 1.5
     var playbackQuality = "auto"
     let library: LibraryStore
@@ -288,5 +288,28 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         let utc = TimeZone(secondsFromGMT: 0)!
         let date = Date(timeIntervalSince1970: 9 * 3600 + 5 * 60)
         precondition(PlayerGestureRules.formatClock(date, locale: Locale(identifier: "en_US_POSIX"), timeZone: utc) == "09:05")
+
+        // Sleep timer rules: duration clamping, clock rollover, countdown formatting, and finish-episode policy.
+        let dur = SleepTimerRules.durationDeadline(from: date, hours: 1, minutes: 20)
+        precondition(dur.totalMinutes == 80 && dur.label == "1小时20分")
+        precondition(SleepTimerRules.clampCustomDuration(hours: 0, minutes: 0).totalMinutes == 1)
+        precondition(SleepTimerRules.clampCustomDuration(hours: 9, minutes: 0).totalMinutes == 300)
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = utc
+        let sameDay = SleepTimerRules.clockDeadline(from: date, hour: 10, minute: 0, calendar: utcCal)
+        precondition(!sameDay.isTomorrow && sameDay.label == "10:00" && SleepTimerRules.remainingSeconds(until: sameDay.deadline, from: date) == 55 * 60)
+        let nextDay = SleepTimerRules.clockDeadline(from: date, hour: 9, minute: 0, calendar: utcCal)
+        precondition(nextDay.isTomorrow && nextDay.label == "次日 09:00")
+        precondition(SleepTimerRules.formatCountdown(75) == "01:15")
+        precondition(SleepTimerRules.formatCountdown(3665) == "1:01:05")
+        precondition(SleepTimerRules.expiryAction(finishCurrentEpisode: true, isActivelyPlaying: true) == .waitForEpisodeEnd)
+        precondition(SleepTimerRules.expiryAction(finishCurrentEpisode: true, isActivelyPlaying: false) == .pauseImmediately)
+        precondition(SleepTimerRules.expiryAction(finishCurrentEpisode: false, isActivelyPlaying: true) == .pauseImmediately)
+
+        let timer = SleepTimerController()
+        timer.setEndOfEpisode()
+        precondition(timer.blocksAutoAdvance && timer.badgeText == "播完本集")
+        precondition(timer.consumeEpisodeEnded() == true && !timer.isActive && !timer.blocksAutoAdvance)
+        timer.stop()
     }
 }

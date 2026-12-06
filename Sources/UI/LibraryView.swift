@@ -95,6 +95,9 @@ private struct LibraryGrid: View {
                 if owner == nil && !entries.isEmpty { Text("未登录时收藏与历史各最多保留 200 部，登录红果账号后可跨设备同步。").font(.caption).lineSpacing(4).foregroundStyle(model.appearance.muted).padding(.top, 12) }
         }
         .onChange(of: entries.isEmpty) { empty in if empty { editing = false } }
+        .task(id: "\(favorites)-\(owner ?? "")") {
+            if favorites, owner != nil { await account.backfillPlaceholderFavoritesIfNeeded() }
+        }
     }
 
     private func libraryCell(_ entry: LibraryEntry) -> some View {
@@ -182,7 +185,21 @@ struct FavoritesView: View {
         ScrollView {
             LibraryGrid(favorites: true, owner: account.historyOwner, editing: $editing).padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
         }
+        .refreshable { if account.authenticated { await account.refresh() } }
         .appBackground(model.appearance).navigationTitle("我的收藏").navigationBarTitleDisplayMode(.inline).secondaryPage()
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { LibraryActions(favorites: true, owner: account.historyOwner, editing: $editing) } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 12) {
+                    if account.authenticated {
+                        Button { Task { await account.refresh() } } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(account.busy)
+                        .accessibilityLabel("刷新云端收藏")
+                    }
+                    LibraryActions(favorites: true, owner: account.historyOwner, editing: $editing)
+                }
+            }
+        }
     }
 }

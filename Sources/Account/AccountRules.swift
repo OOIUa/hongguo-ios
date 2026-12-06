@@ -39,8 +39,17 @@ enum AccountRules {
                      episodeCount: update.episodeCount > 0 ? update.episodeCount : fallback.episodeCount)
     }
 
+    /// Whether a cached or raw drama still lacks a real title or cover and should be enriched.
+    static func needsMetadata(_ drama: Drama) -> Bool {
+        let title = drama.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty || title == "剧集" || title == "剧集 \(drama.id)" ||
+            drama.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Retain only the current list's IDs and order. Never resurrect removed rows from cached metadata.
+    /// Uses 20-ID batches (larger batches can exceed response limits or be dropped) and splits a failed batch in half.
     static func enrichDramas(_ values: [Drama], previous: [Drama],
+                             batchSize: Int = 20,
                              load: ([String]) async throws -> [String: Any]) async throws -> [Drama] {
         var known = [String: Drama]()
         for drama in previous {
@@ -49,19 +58,33 @@ enum AccountRules {
         var result = values.map { mergingMetadata(known[$0.id] ?? $0, update: $0) }
         var seen = Set<String>()
         let ids = values.map(\.id).filter { ProtocolJSON.identifier($0) != nil && seen.insert($0).inserted }
-        for start in stride(from: 0, to: ids.count, by: 50) {
+        let step = max(1, batchSize)
+
+        func applyBatch(_ batch: [String], depth: Int) async throws {
             try Task.checkCancellation()
-            let batch = Array(ids[start..<min(start + 50, ids.count)]), requested = Set(batch)
+            let requested = Set(batch)
             let raw = try await load(batch)
             try Task.checkCancellation()
+            var matched = 0
             for value in ProtocolJSON.array(raw["data"]) {
                 let row = ProtocolJSON.dictionary(value)
                 let video = ProtocolJSON.dictionary(row["video_data"] ?? row)
                 guard let drama = metadataDrama(row: row, video: video), requested.contains(drama.id) else { continue }
+                matched += 1
                 for index in result.indices where result[index].id == drama.id {
                     result[index] = mergingMetadata(result[index], update: drama)
                 }
             }
+            if matched == 0, batch.count > 1, depth < 2 {
+                let mid = batch.count / 2
+                try await applyBatch(Array(batch[..<mid]), depth: depth + 1)
+                try await applyBatch(Array(batch[mid...]), depth: depth + 1)
+            }
+        }
+
+        for start in stride(from: 0, to: ids.count, by: step) {
+            let batch = Array(ids[start..<min(start + step, ids.count)])
+            try await applyBatch(batch, depth: 0)
         }
         return result
     }
@@ -106,6 +129,11 @@ enum AccountRules {
     static func reserveRefusal(code: Int) -> String {
         code == 101144 ? "红果风控拒绝了本次预约（错误码 101144），未写入账号；可稍后重试或在官方 App 预约"
             : "红果拒绝了本次预约（错误码 \(code)），未写入账号"
+    }
+
+    static func favoriteRefusal(code: Int) -> String {
+        code == 101144 ? "红果风控拒绝了本次收藏操作（错误码 101144），未写入账号；可稍后重试或在官方 App 操作"
+            : "红果拒绝了本次收藏操作（错误码 \(code)），未写入账号"
     }
 
     /// Protocol reference: charlie901208/HGTV AccountParser.likes.
@@ -201,12 +229,7 @@ enum AccountRules {
         return nil
     }
     static func safeImageURL(_ raw: Any?) -> String? {
-        guard var value = raw as? String, value.count <= 2048,
-              !value.unicodeScalars.contains(where: whitespaceAndControls.contains) else { return nil }
-        if value.hasPrefix("//") { value = "https:" + value }
-        else if value.lowercased().hasPrefix("http://") { value = "https://" + value.dropFirst(7) }
-        guard let url = URL(string: value), url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty, url.user == nil else { return nil }
-        return url.absoluteString
+        ProtocolJSON.safeImageURL(raw)
     }
     static func domainMatches(cookieDomain: String, targetHost: String) -> Bool {
         let domain = cookieDomain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()

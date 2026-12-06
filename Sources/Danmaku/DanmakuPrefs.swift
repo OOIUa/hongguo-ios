@@ -68,6 +68,43 @@ enum DanmakuPrefs {
     static func fontScale(_ value: Int) -> Double { fontScales[font(value)] }
     /// 跨屏时长倍数；数字越大滚得越慢。
     static func speedScale(_ value: Int) -> Double { speedScales[speed(value)] }
+
+    static let maxBlockedWords = 200
+    private static let maxWordLength = 40
+    private static let blockedSeparators = CharacterSet(charactersIn: ",，、;；\r\n")
+
+    static func parseBlockedInput(_ raw: String) -> [String] {
+        raw.components(separatedBy: blockedSeparators)
+            .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxWordLength)) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func normalizeBlockedWords(_ words: [String]) -> [String] {
+        guard !words.isEmpty else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(min(words.count, maxBlockedWords))
+        for raw in words {
+            let clean = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxWordLength))
+            guard !clean.isEmpty else { continue }
+            let key = clean.lowercased()
+            if seen.insert(key).inserted {
+                result.append(clean)
+                if result.count >= maxBlockedWords { break }
+            }
+        }
+        return result
+    }
+
+    static func isBlocked(_ text: String, words: [String]) -> Bool {
+        guard !words.isEmpty, !text.isEmpty else { return false }
+        for word in words where !word.isEmpty {
+            if text.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 /// 一次完整的弹幕参数快照，随 AppModel 在进程内流转并落盘。
@@ -79,18 +116,20 @@ struct DanmakuSettings: Equatable, Sendable {
     var effect: Int = DanmakuPrefs.effectDefault
     var speed: Int = DanmakuPrefs.speedDefault
     var density: Int = DanmakuPrefs.densityDefault
+    var blockedWords: [String] = []
 
     /// 把每一项夹回支持的档位；持久化里可能有旧版本写入的任意整数。
     func normalized() -> DanmakuSettings {
         DanmakuSettings(enabled: enabled, coverage: DanmakuPrefs.coverage(coverage), font: DanmakuPrefs.font(font),
                         opacity: DanmakuPrefs.opacity(opacity), effect: DanmakuPrefs.effect(effect), speed: DanmakuPrefs.speed(speed),
-                        density: DanmakuPrefs.density(density))
+                        density: DanmakuPrefs.density(density), blockedWords: DanmakuPrefs.normalizeBlockedWords(blockedWords))
     }
 }
 
 extension DanmakuSettings {
     static func load(from defaults: UserDefaults) -> Self {
         let permille = defaults.integer(forKey: "danmaku_coverage_permille")
+        let blocked = defaults.stringArray(forKey: "danmaku_blocked_words") ?? []
         return Self(
             enabled: defaults.object(forKey: "danmaku_enabled") as? Bool ?? true,
             coverage: permille > 0 ? DanmakuPrefs.coverageFromPermille(permille) : DanmakuPrefs.coverageDefault,
@@ -98,7 +137,8 @@ extension DanmakuSettings {
             opacity: defaults.object(forKey: "danmaku_opacity") as? Int ?? DanmakuPrefs.opacityDefault,
             effect: defaults.object(forKey: "danmaku_effect") as? Int ?? DanmakuPrefs.effectDefault,
             speed: defaults.object(forKey: "danmaku_speed") as? Int ?? DanmakuPrefs.speedDefault,
-            density: defaults.object(forKey: "danmaku_density_v2") as? Int ?? DanmakuPrefs.densityDefault
+            density: defaults.object(forKey: "danmaku_density_v2") as? Int ?? DanmakuPrefs.densityDefault,
+            blockedWords: blocked
         ).normalized()
     }
 
@@ -111,6 +151,7 @@ extension DanmakuSettings {
         defaults.set(settings.effect, forKey: "danmaku_effect")
         defaults.set(settings.speed, forKey: "danmaku_speed")
         defaults.set(settings.density, forKey: "danmaku_density_v2")
+        defaults.set(settings.blockedWords, forKey: "danmaku_blocked_words")
     }
 }
 

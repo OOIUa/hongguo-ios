@@ -2,6 +2,8 @@
 import Foundation
 
 enum ProtocolJSON {
+    private static let whitespaceAndControls = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+
     /// Quote long integer tokens before Foundation parsing; content IDs must never pass through Double.
     static func object(_ data: Data) throws -> [String: Any] {
         guard data.count <= 8 * 1024 * 1024 else { throw HGError.message("服务返回的数据过大") }
@@ -63,5 +65,14 @@ enum ProtocolJSON {
     static func identifier(_ value: Any?) -> String? {
         let value = text(value)
         return !value.isEmpty && value.count <= 30 && value.utf8.allSatisfy { (48...57).contains($0) } && value.contains(where: { $0 != "0" }) ? value : nil
+    }
+
+    static func safeImageURL(_ raw: Any?) -> String? {
+        guard var value = raw as? String, value.count <= 2048,
+              !value.unicodeScalars.contains(where: whitespaceAndControls.contains) else { return nil }
+        if value.hasPrefix("//") { value = "https:" + value }
+        else if value.lowercased().hasPrefix("http://") { value = "https://" + value.dropFirst(7) }
+        guard let url = URL(string: value), url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty, url.user == nil else { return nil }
+        return url.absoluteString
     }
 }

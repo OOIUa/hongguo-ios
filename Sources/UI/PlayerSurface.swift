@@ -10,14 +10,20 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     let view = PlayerLayerHost()
     @Published private(set) var pipPossible = false
     @Published private(set) var pipActive = false
-    /// Between the system's decision to start and the small window being up; leaving the app must not pause then.
+    /// Keep playback running while a manual or system request is opening the small window.
     private(set) var pipStarting = false
-    /// Called when the small window closes while the app is in the background (its × button).
+    /// Pause playback if PiP stops or fails to open while the app is in the background.
     var closedInBackground: (() -> Void)?
     private var pip: AVPictureInPictureController?
-    private var observations: [NSKeyValueObservation] = []
+    private var layerObservation: NSKeyValueObservation?
+    private var pipObservation: NSKeyValueObservation?
     private var automaticPiPSubscription: AnyCancellable?
+    private var backgroundPlaybackSubscription: AnyCancellable?
     private var playerSubscription: AnyCancellable?
+    private var automaticPiPEnabled = false
+    private var videoLayerAttached = true
+    private var manualPiPWaitingForAvailability = false
+    private var manualPiPStartTimeout: Task<Void, Never>?
     private weak var session: PlayerSession?
 
     override init() {
@@ -26,59 +32,172 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         view.playerLayer.videoGravity = .resizeAspect
     }
 
-    var pipSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+    private let pipSupported = AVPictureInPictureController.isPictureInPictureSupported()
 
     func bind(_ session: PlayerSession) {
         guard self.session !== session else { return }
+        if playerSubscription != nil { unbind() }
         self.session = session
-        playerSubscription = session.$player.sink { [weak self] player in self?.view.playerLayer.player = player }
-        observations = [view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
+        playerSubscription = session.$player.sink { [weak self] player in
+            guard let self else { return }
+            self.view.playerLayer.player = self.videoLayerAttached ? player : nil
+            self.updatePiPAvailability()
+        }
+        layerObservation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in
                 guard let self, let session = self.session else { return }
                 let ready = self.view.playerLayer.isReadyForDisplay && session.player === self.view.playerLayer.player
                 session.surfaceDisplayChanged(ready)
+                self.updatePiPAvailability()
             }
-        }]
-        guard pip == nil, pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return }
-        controller.delegate = self
-        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak controller] enabled in
-            controller?.canStartPictureInPictureAutomaticallyFromInline = enabled
         }
-        pip = controller
-        observations.append(controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
-            let possible = controller.isPictureInPicturePossible
-            Task { @MainActor in self?.pipPossible = possible }
-        })
+        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak self] _ in
+            self?.refreshAutomaticPiP()
+        }
+        backgroundPlaybackSubscription = session.app.$backgroundPlayback.sink { [weak self] _ in
+            self?.refreshAutomaticPiP()
+        }
     }
 
     func unbind() {
+        clearManualPiPRequest()
         pip?.stopPictureInPicture()
-        pip?.delegate = nil; pip = nil
-        observations.removeAll(); playerSubscription = nil; automaticPiPSubscription = nil
+        releasePiPController()
+        layerObservation = nil
+        playerSubscription = nil
+        automaticPiPSubscription = nil
+        backgroundPlaybackSubscription = nil
         view.playerLayer.player = nil
+        videoLayerAttached = true
+        automaticPiPEnabled = false
         pipActive = false; pipStarting = false; pipPossible = false; session = nil
+        closedInBackground = nil
     }
 
-    func startPictureInPicture() { pip?.startPictureInPicture() }
+    /// Detaches AVPlayerLayer in background audio mode so iOS keeps AVPlayer audio running when locked or backgrounded.
+    func setVideoLayerAttached(_ attached: Bool) {
+        guard videoLayerAttached != attached else { return }
+        videoLayerAttached = attached
+        view.playerLayer.player = attached ? session?.player : nil
+        if attached, let session {
+            let ready = view.playerLayer.isReadyForDisplay && session.player === view.playerLayer.player
+            session.surfaceDisplayChanged(ready)
+        }
+        updatePiPAvailability()
+    }
+
+    private func refreshAutomaticPiP() {
+        guard let app = session?.app else { return }
+        setAutomaticPiP(app.automaticPictureInPicture && !app.backgroundPlayback)
+    }
+
+    private func setAutomaticPiP(_ enabled: Bool) {
+        automaticPiPEnabled = enabled
+        pip?.canStartPictureInPictureAutomaticallyFromInline = enabled
+        if enabled {
+            _ = preparePiPController()
+        } else if !pipStarting && !pipActive {
+            // AVKit's inline flag alone does not veto automatic entry for all layouts.
+            releasePiPController()
+        }
+        updatePiPAvailability()
+    }
+
+    private func preparePiPController() -> AVPictureInPictureController? {
+        if let pip { return pip }
+        guard pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return nil }
+        controller.delegate = self
+        controller.canStartPictureInPictureAutomaticallyFromInline = automaticPiPEnabled
+        pip = controller
+        pipObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] controller, _ in
+            Task { @MainActor [weak controller] in
+                guard let self, let controller, self.pip === controller else { return }
+                self.updatePiPAvailability()
+                self.startManualPiPIfPossible(controller)
+            }
+        }
+        return controller
+    }
+
+    private func releasePiPController() {
+        pipObservation = nil
+        pip?.delegate = nil
+        pip?.contentSource = nil
+        pip = nil
+    }
+
+    private func updatePiPAvailability() {
+        // In manual mode the button must be usable before a controller is registered with AVKit.
+        let layer = view.playerLayer
+        let possible = pipActive || (pip?.isPictureInPicturePossible ?? (pipSupported && layer.player != nil && layer.isReadyForDisplay))
+        if pipPossible != possible { pipPossible = possible }
+    }
+
+    func startPictureInPicture() {
+        guard pipPossible, !pipStarting, !pipActive, let controller = preparePiPController() else { return }
+        pipStarting = true
+        manualPiPWaitingForAvailability = true
+        // A new controller may report readiness later. Release it if AVKit never starts the transition.
+        manualPiPStartTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.finishPictureInPicture()
+        }
+        startManualPiPIfPossible(controller)
+    }
+
     func stopPictureInPicture() { pip?.stopPictureInPicture() }
 
+    private func startManualPiPIfPossible(_ controller: AVPictureInPictureController) {
+        guard manualPiPWaitingForAvailability, controller.isPictureInPicturePossible else { return }
+        manualPiPWaitingForAvailability = false
+        controller.startPictureInPicture()
+    }
+
+    private func clearManualPiPRequest() {
+        manualPiPWaitingForAvailability = false
+        manualPiPStartTimeout?.cancel()
+        manualPiPStartTimeout = nil
+    }
+
+    private func finishPictureInPicture() {
+        clearManualPiPRequest()
+        pipStarting = false
+        if pipActive {
+            pipActive = false
+            session?.setPictureInPicture(false)
+        }
+        if !automaticPiPEnabled { releasePiPController() }
+        updatePiPAvailability()
+        if UIApplication.shared.applicationState == .background { closedInBackground?() }
+    }
+
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in self.pipStarting = true }
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller, self.pip === controller else { return }
+            self.clearManualPiPRequest()
+            self.pipStarting = true
+        }
     }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller, self.pip === controller else { return }
+            self.clearManualPiPRequest()
             self.pipStarting = false; self.pipActive = true
             self.session?.setPictureInPicture(true)
+            self.updatePiPAvailability()
         }
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        Task { @MainActor in self.pipStarting = false; self.pipActive = false }
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller, self.pip === controller else { return }
+            self.finishPictureInPicture()
+        }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in
-            self.pipStarting = false; self.pipActive = false
-            self.session?.setPictureInPicture(false)
-            if UIApplication.shared.applicationState == .background { self.closedInBackground?() }
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller, self.pip === controller else { return }
+            self.finishPictureInPicture()
         }
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,

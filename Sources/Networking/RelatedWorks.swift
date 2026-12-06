@@ -19,13 +19,35 @@ struct RelatedWork: Identifiable, Sendable {
 /// Empty when neither is known.
 func releaseLabel(_ text: String, publishAtMs: Int64, now: Date = Date()) -> String {
     let clean = String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40))
-    if !clean.isEmpty { return clean }
+    if !clean.isEmpty && (publishAtMs <= 0 || clean.contains(where: \.isNumber)) { return clean }
     guard publishAtMs > 0 else { return "" }
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
-    let at = calendar.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: Double(publishAtMs) / 1000))
+    let at = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: Date(timeIntervalSince1970: Double(publishAtMs) / 1000))
     let year = at.year != calendar.component(.year, from: now) ? "\(at.year ?? 0)年" : ""
-    return "预计\(year)\(at.month ?? 0)月\(at.day ?? 0)日上线"
+    let hour = at.hour ?? 0, minute = at.minute ?? 0
+    let clock = (hour != 0 || minute != 0) ? String(format: " %02d:%02d", hour, minute) : ""
+    return "预计\(year)\(at.month ?? 0)月\(at.day ?? 0)日\(clock)上线"
+}
+
+func releaseDateHeading(_ text: String, publishAtMs: Int64, now: Date = Date()) -> String {
+    if publishAtMs > 0 {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let targetDate = Date(timeIntervalSince1970: Double(publishAtMs) / 1000)
+        let targetDay = calendar.startOfDay(for: targetDate)
+        let today = calendar.startOfDay(for: now)
+        let days = calendar.dateComponents([.day], from: today, to: targetDay).day ?? 0
+        let parts = calendar.dateComponents([.year, .month, .day], from: targetDate)
+        let dateStr = "\(parts.month ?? 0)月\(parts.day ?? 0)日"
+        if days < 0 { return "\(dateStr) · 即将上线" }
+        if days == 0 { return "今日上线 · \(dateStr)" }
+        if days == 1 { return "明日上线 · \(dateStr)" }
+        if days <= 30 { return "\(days)天后 · \(dateStr)" }
+        return parts.year != calendar.component(.year, from: now) ? "\(parts.year ?? 0)年\(dateStr)" : dateStr
+    }
+    let clean = String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40))
+    return clean.isEmpty ? "上线时间待公布" : clean
 }
 
 /// The 相关作品 cell of the reading plan. Anonymous, signed and read-only.

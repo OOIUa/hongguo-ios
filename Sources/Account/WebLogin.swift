@@ -39,10 +39,33 @@ enum WebLoginRules {
         let digits = raw.filter { $0.isASCII && $0.isNumber }
         return String((digits.count > 11 && digits.hasPrefix("86") ? String(digits.dropFirst(2)) : digits).prefix(11))
     }
+    static func phoneDigits(_ raw: String, country: String) -> String {
+        if country == "86" { return phoneDigits(raw) }
+        let digits = raw.filter { $0.isASCII && $0.isNumber }
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("+"), digits.count > country.count, digits.hasPrefix(country) {
+            return String(digits.dropFirst(country.count).prefix(15))
+        }
+        return String(digits.prefix(15))
+    }
     static func validMainlandPhone(_ digits: String) -> Bool { digits.range(of: "^1[3-9][0-9]{9}$", options: .regularExpression) != nil }
+    static func validPhone(_ digits: String, country: String) -> Bool {
+        if country == "86" { return validMainlandPhone(digits) }
+        return digits.range(of: "^[0-9]{5,15}$", options: .regularExpression) != nil
+    }
     static func masked(_ mobile: String) -> String {
-        let digits = mobile.split(separator: " ", maxSplits: 1).last.map(String.init) ?? ""
-        return digits.count >= 7 ? String(digits.prefix(3)) + "****" + String(digits.suffix(4)) : "你的手机"
+        let parts = mobile.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1).map(String.init)
+        let country = parts.count == 2 && parts[0].hasPrefix("+") ? parts[0] : "+86"
+        let digits = parts.last ?? ""
+        let body: String
+        if digits.count >= 7 {
+            body = String(digits.prefix(3)) + "****" + String(digits.suffix(4))
+        } else if digits.count >= 5 {
+            body = String(digits.prefix(2)) + "****" + String(digits.suffix(2))
+        } else {
+            return "你的手机"
+        }
+        return country == "+86" ? body : "\(country) \(body)"
     }
     /// The website's `mix_mode` obfuscation: each UTF-8 byte XOR 5, as unpadded lowercase hex (matches Kotlin `toString(16)`).
     static func mix(_ value: String) -> String { value.utf8.map { String($0 ^ 5, radix: 16) }.joined() }

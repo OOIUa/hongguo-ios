@@ -41,15 +41,19 @@ import Foundation
         try check(merged.count == 1 && merged[0].drama == good && merged[0].episodeID == latest.episodeID && merged[0].position == 34 && merged[0].episodeIndex == 12 && merged[0].updatedAt == latest.updatedAt,
                   "older-record-fills-metadata-without-rewinding-progress")
 
-        let values = (1...120).map { drama(String($0)) }
+        let values = (1...55).map { drama(String($0)) }
         var batches = [[String]]()
-        let pages = try await AccountRules.enrichDramas(values, previous: [drama("51", title: "缓存第51部")]) { ids in
+        let pages = try await AccountRules.enrichDramas(values, previous: [drama("21", title: "缓存第21部")]) { ids in
             batches.append(ids)
-            if batches.count == 2 { return [:] } // One failed optional metadata batch.
+            if ids.count == 20 && ids.first == "21" { return [:] } // Oversized batch fails, then halves succeed.
+            if ids.contains("41") && ids.count <= 20 { return [:] } // Permanently failing tail batch.
             return ["data":ids.map { ["book_id":$0,"book_name":"第\($0)部"] }]
         }
-        try check(batches.map(\.count) == [50,50,20] && pages.map(\.id) == values.map(\.id), "all-lists-use-bounded-50-id-batches-and-keep-order")
-        try check(pages[50].title == "缓存第51部" && pages[100].title == "第101部", "failed-batch-does-not-erase-cache-or-block-next-batch")
+        try check(batches.prefix(4).map(\.count) == [20, 20, 10, 10] && pages.map(\.id) == values.map(\.id), "bounded-20-id-batches-and-split-retry-recover-order")
+        try check(pages[20].title == "第21部" && pages[39].title == "第40部", "split-retry-recovers-failed-20-id-batch")
+        try check(pages[0].title == "第1部" && pages[40].title == "剧集", "permanent-failure-does-not-block-earlier-batches")
+        let cachedPreserved = try await AccountRules.enrichDramas([drama("21")], previous: [drama("21", title: "缓存第21部")]) { _ in [:] }
+        try check(cachedPreserved[0].title == "缓存第21部", "failed-batch-does-not-erase-cache")
         let parsed = try ProtocolJSON.object(Data("{\"data\":[{\"book_id\":7702763145030290457,\"book_name\":\"长编号\"}]}".utf8))
         let longID = try await AccountRules.enrichDramas([placeholder], previous: []) { _ in parsed }
         try check(longID[0].id == id && longID[0].title == "长编号", "nineteen-digit-id-remains-exact")
@@ -62,6 +66,6 @@ import Foundation
         }
         do { _ = try await task.value; throw HGError.message("FAIL cancelled-enrichment-returned") } catch is CancellationError { }
         try check(calls == 1, "cancelled-enrichment-stops-following-batches")
-        print("PASS account metadata: partial refresh, field merging, nested/flat fields, URLs, history progress, 50-id batches, scoped IDs and cancellation")
+        print("PASS account metadata: partial refresh, field merging, nested/flat fields, URLs, history progress, 20-id batches with split-retry, scoped IDs and cancellation")
     }
 }
