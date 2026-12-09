@@ -38,7 +38,7 @@ struct PlayerScreen: View {
     @State private var portraitImmersive: Bool
     /// Landscape switches episodes in place, without the portrait paging animation.
     @State private var landscape = false
-    @State private var touchLocked = false
+    @State private var orientationBeforeTouchLock: UIInterfaceOrientationMask?
     @State private var loadingAllowedFor: PlayerLoadingPhase?
     /// Where the progress was when a hold-then-drag began; set while that drag moves the progress.
     @State private var seekDragStart: Double?
@@ -50,6 +50,7 @@ struct PlayerScreen: View {
     @State private var verticalGestureActive = false
     @State private var verticalGestureStart: Double = 0
     @State private var gestureHudHideTask: Task<Void, Never>?
+    private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
     private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
@@ -121,6 +122,7 @@ struct PlayerScreen: View {
                 volumeController.cleanup()
                 session.stop()
                 surface.unbind()
+                orientationBeforeTouchLock = nil
                 InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false)
             }
             .onChange(of: scenePhase) { phase in
@@ -144,7 +146,7 @@ struct PlayerScreen: View {
                     if UIApplication.shared.applicationState == .background, !surface.pipActive, !surface.pipStarting, !model.backgroundPlayback { session.suspend() }
                 }
             }
-            .onChange(of: landscape) { _ in touchLocked = false; cleanScreen = false; clearLandscapeGestureHud() }
+            .onChange(of: landscape) { _ in cleanScreen = false; clearLandscapeGestureHud() }
             .onChange(of: touchLocked) { _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
             .task(id: loadingPhase) { [phase = loadingPhase] in
                 guard session.switchedEpisode || session.seamlessTransition else { return }
@@ -290,8 +292,8 @@ struct PlayerScreen: View {
                 }
             }.zIndex(2)
                 .allowsHitTesting(!sliding && !touchLocked).accessibilityHidden(touchLocked)
-            if landscape, !surface.pipActive, touchLocked || !chromeHidden {
-                PlayerTouchLock(locked: $touchLocked, alwaysShow: voiceOver || switchControl)
+            if !surface.pipActive, touchLocked || (landscape && !chromeHidden) {
+                PlayerTouchLock(locked: touchLocked, alwaysShow: voiceOver || switchControl, onToggle: toggleTouchLock)
                     .zIndex(3)
             }
             chrome { playerActions }
@@ -507,9 +509,24 @@ struct PlayerScreen: View {
 
     private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(playerPanelOpen)-\(touchLocked)-\(voiceOver || switchControl)" }
 
+    private func toggleTouchLock() {
+        let current = InterfaceOrientationLock.mask
+        let target: UIInterfaceOrientationMask
+        if let previous = orientationBeforeTouchLock {
+            orientationBeforeTouchLock = nil
+            target = previous
+        } else {
+            orientationBeforeTouchLock = current
+            target = .landscape
+        }
+        if target != current {
+            InterfaceOrientationLock.lock(target, rotate: false)
+        }
+    }
+
     /// 全屏观看 holds landscape; leaving it holds portrait until the player closes, even with the phone held sideways.
     private func enterFullScreen() { InterfaceOrientationLock.lock(.landscape, rotate: true) }
-    private var manuallyFullScreen: Bool { landscape && InterfaceOrientationLock.mask == .landscape }
+    private var manuallyFullScreen: Bool { landscape && (orientationBeforeTouchLock ?? InterfaceOrientationLock.mask) == .landscape }
     private func exitFullScreen() { InterfaceOrientationLock.lock(.portrait, rotate: true) }
 
     /// Controls fade out with the screen and stop taking touches and VoiceOver focus.
@@ -1252,8 +1269,9 @@ private struct PlayerLoadingPhase: Equatable {
 }
 
 private struct PlayerTouchLock: View {
-    @Binding var locked: Bool
+    let locked: Bool
     let alwaysShow: Bool
+    let onToggle: () -> Void
     @State private var reveal = 0
     @State private var showUnlock = true
 
@@ -1266,7 +1284,7 @@ private struct PlayerTouchLock: View {
             }
             if !locked || showUnlock || alwaysShow {
                 Button {
-                    locked.toggle()
+                    onToggle()
                     showUnlock = true
                 } label: {
                     Image(systemName: locked ? "lock.open.fill" : "lock.fill")
