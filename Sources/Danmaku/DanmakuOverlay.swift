@@ -16,11 +16,11 @@ struct DanmakuOverlay: UIViewRepresentable {
         var seriesID: String?
         var episodeID: String?
         weak var item: AVPlayerItem?
-        var jumpObserver: NSObjectProtocol?
+        var seekObserver: NSObjectProtocol?
 
         func stopObserving() {
-            if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
-            jumpObserver = nil
+            if let seekObserver { NotificationCenter.default.removeObserver(seekObserver) }
+            seekObserver = nil
             item = nil
         }
     }
@@ -59,7 +59,8 @@ struct DanmakuOverlay: UIViewRepresentable {
         view.bind(loader: loader, positionMs: positionMs) { position in
             Task.detached(priority: .utility) { await loader.loadUpTo(position) }
         }
-        coordinator.jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main) { [weak view] _ in
+        // AVPlayer also posts time-jump notifications when changing rate. Only a completed seek resets the overlay here.
+        coordinator.seekObserver = NotificationCenter.default.addObserver(forName: .hongguoPlaybackSeekCompleted, object: item, queue: .main) { [weak view] _ in
             view?.seek(to: positionMs())
         }
     }

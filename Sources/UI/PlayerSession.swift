@@ -5,6 +5,10 @@ import Combine
 import MediaPlayer
 #endif
 
+extension Notification.Name {
+    static let hongguoPlaybackSeekCompleted = Notification.Name("HongguoPlaybackSeekCompleted")
+}
+
 @MainActor
 final class PlayerSession: ObservableObject {
     let detail: DramaDetail
@@ -52,6 +56,7 @@ final class PlayerSession: ObservableObject {
     private var warmStreamTicket: UUID?
     private var pictureInPicture = false
     private var queueRecovery: Task<Void, Never>?
+    private var latestSeekTicket: UUID?
     private var currentURL: URL?
     private var currentStream: ProgressivePlayback?
     private var periodic: Any?
@@ -288,9 +293,12 @@ final class PlayerSession: ObservableObject {
         qp.replaceCurrentItem(with: item)
         if startAt > 0.01 {
             let target = CMTime(seconds: startAt, preferredTimescale: 600)
-            qp.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            qp.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] completed in
                 Task { @MainActor in
                     guard let self, self.playID == ticket, !self.stopped else { return }
+                    if completed, let item, self.queuePlayer?.currentItem === item {
+                        NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
+                    }
                     if self.desiredAutoPlay { self.queuePlayer?.playImmediately(atRate: self.app.speed) }
                     else { self.queuePlayer?.pause(); self.buffering = false; if self.surfaceDisplayed, self.activeItem?.status == .readyToPlay { self.firstFrame(ticket: ticket) } }
                 }
@@ -421,8 +429,30 @@ final class PlayerSession: ObservableObject {
     func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = app.speed } }
     func setSeeking(_ editing: Bool) {
         endHold()
-        if editing { queueRecovery?.cancel(); previewPosition = position; scrubbing = true }
-        else { scrubbing = false; finished = false; endMessage = nil; player?.seek(to: CMTime(seconds: max(0, previewPosition), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero); position = previewPosition; saveProgress() }
+        if editing {
+            queueRecovery?.cancel()
+            previewPosition = position
+            scrubbing = true
+            return
+        }
+        scrubbing = false
+        finished = false
+        endMessage = nil
+        if let player, let item = player.currentItem {
+            let target = CMTime(seconds: max(0, previewPosition), preferredTimescale: 600)
+            let ticket = UUID()
+            latestSeekTicket = ticket
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] completed in
+                guard completed else { return }
+                Task { @MainActor in
+                    guard let self, let item, !self.stopped, self.latestSeekTicket == ticket,
+                          self.player?.currentItem === item else { return }
+                    NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
+                }
+            }
+        }
+        position = previewPosition
+        saveProgress()
     }
     func next() { guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }; go(to: index + 1) }
     func previous() { guard index > 0 else { endMessage = "已经是第一集"; return }; go(to: index - 1) }
