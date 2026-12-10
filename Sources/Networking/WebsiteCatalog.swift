@@ -23,13 +23,34 @@ struct RankPage: Sendable {
     let totalPages: Int
 }
 
+struct UpcomingRankEntry: Identifiable, Sendable {
+    var id: String { drama.id }
+    let drama: Drama
+    let rank: Int
+    let tags: [String]
+    let expectedPublishText: String
+    let subscribeText: String
+}
+
+struct UpcomingRankPage: Sendable {
+    let entries: [UpcomingRankEntry]
+    let page: Int
+    let totalPages: Int
+}
+
 /// Public website data. Anonymous: no account cookie is ever sent here.
 enum WebsiteCatalog {
     static let base = "https://hongguoduanju.com"
     static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
+    static let upcomingRoute = "subscribe-drama"
+
     /// The site answers ?page=1 with a redirect to the bare address, and redirects are not followed here.
     static func rankURL(_ board: RankBoard, page: Int) -> URL { URL(string: "\(base)/rank/\(board.rawValue)" + (page > 1 ? "?page=\(page)" : ""))! }
+
+    static func upcomingRankURL(page: Int) -> URL {
+        URL(string: "\(base)/rank/\(upcomingRoute)" + (page > 1 ? "?page=\(page)" : ""))!
+    }
 
     static func suggestionURL(query: String, webID: String) -> URL? {
         var components = URLComponents(string: base + "/incent_resource/suggestion")
@@ -38,18 +59,51 @@ enum WebsiteCatalog {
     }
 
     static func parseRank(_ html: String, board: RankBoard, page: Int) throws -> RankPage {
-        if let payload = inlineRankContent(html, board: board) { return try rankPage(payload, page: page) }
+        try rankPage(rankContent(html, loader: board.loader), page: page)
+    }
+
+    static func parseUpcomingRank(_ html: String, page: Int) throws -> UpcomingRankPage {
+        let payload = try rankContent(html, loader: "rank_\(upcomingRoute)/page")
+        let (rows, total) = try rankRows(payload, page: page)
+        var seen = Set<String>(), entries = [UpcomingRankEntry]()
+        for value in rows {
+            let row = ProtocolJSON.dictionary(value)
+            let series = ProtocolJSON.text(row["seriesId"])
+            let id = series.isEmpty ? ProtocolJSON.text(row["id"]) : series
+            let title = ProtocolJSON.text(row["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ProtocolJSON.bool(row["reservationOnly"]), ProtocolJSON.identifier(id) != nil,
+                  !title.isEmpty, seen.insert(id).inserted else { continue }
+            let tags = ProtocolJSON.array(row["tags"])
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(3)
+            let cover = ProtocolJSON.text(row["cover"])
+                .replacingOccurrences(of: "\\/", with: "/")
+                .replacingOccurrences(of: "\\u002F", with: "/")
+                .replacingOccurrences(of: "&amp;", with: "&")
+            entries.append(UpcomingRankEntry(
+                drama: Drama(id: id, title: title, coverURL: cover, summary: tags.joined(separator: " · "), episodeCount: 0),
+                rank: max(0, ProtocolJSON.integer(row["rank"])),
+                tags: Array(tags),
+                expectedPublishText: ProtocolJSON.text(row["expectedPublishText"]).trimmingCharacters(in: .whitespacesAndNewlines),
+                subscribeText: ProtocolJSON.text(row["subscribeText"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            ))
+        }
+        return UpcomingRankPage(entries: entries, page: page, totalPages: total)
+    }
+
+    private static func rankContent(_ html: String, loader: String) throws -> [String: Any] {
+        if let payload = inlineLoader(html, select: { ProtocolJSON.dictionary($0[loader])["content"] as? [String: Any] }) {
+            return payload
+        }
         for pattern in ["data-fn-args='([^']*)'", "data-fn-args=\"([^\"]*)\""] {
             let expression = try NSRegularExpression(pattern: pattern)
             for match in expression.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
                 guard let range = Range(match.range(at: 1), in: html), let data = decodeEntities(String(html[range])).data(using: .utf8),
                       let args = (try? JSONSerialization.jsonObject(with: data)) as? [Any], args.count >= 3,
-                      args[0] as? String == board.loader, args[1] as? String == "content" else { continue }
-                let payload: [String: Any]
-                if let object = args[2] as? [String: Any] { payload = object }
-                else if let text = args[2] as? String, let object = try? ProtocolJSON.object(Data(text.utf8)) { payload = object }
-                else { continue }
-                return try rankPage(payload, page: page)
+                      args[0] as? String == loader, args[1] as? String == "content" else { continue }
+                if let object = args[2] as? [String: Any] { return object }
+                if let text = args[2] as? String, let object = try? ProtocolJSON.object(Data(text.utf8)) { return object }
             }
         }
         throw HGError.message("榜单格式已变化")
@@ -104,11 +158,16 @@ enum WebsiteCatalog {
         return nil
     }
 
-    private static func rankPage(_ payload: [String: Any], page: Int) throws -> RankPage {
+    private static func rankRows(_ payload: [String: Any], page: Int) throws -> (rows: [Any], totalPages: Int) {
         guard ProtocolJSON.bool(payload["isSuccess"]) else { throw HGError.message("榜单暂不可用") }
         guard let rows = payload["rankList"] as? [Any] else { throw HGError.message("榜单格式已变化") }
         let paging = ProtocolJSON.dictionary(payload["pagination"]), total = ProtocolJSON.integer(paging["totalPages"])
         guard total >= 1, paging["pageNum"] == nil || ProtocolJSON.integer(paging["pageNum"]) == page else { throw HGError.message("榜单分页信息异常") }
+        return (rows, min(total, 100))
+    }
+
+    private static func rankPage(_ payload: [String: Any], page: Int) throws -> RankPage {
+        let (rows, total) = try rankRows(payload, page: page)
         var seen = Set<String>(), entries = [RankEntry]()
         for value in rows {
             let row = ProtocolJSON.dictionary(value), series = ProtocolJSON.text(row["seriesId"]), id = series.isEmpty ? ProtocolJSON.text(row["id"]) : series
@@ -118,7 +177,7 @@ enum WebsiteCatalog {
             entries.append(RankEntry(drama: Drama(id: id, title: title, coverURL: ProtocolJSON.text(row["cover"]), summary: ProtocolJSON.text(row["description"]), episodeCount: max(0, count)),
                                      rank: max(0, ProtocolJSON.integer(row["rank"])), heat: ProtocolJSON.text(row["heatText"])))
         }
-        return RankPage(entries: entries, page: page, totalPages: min(total, 100))
+        return RankPage(entries: entries, page: page, totalPages: total)
     }
 
     static func parseSuggestions(_ object: [String: Any]) -> [String] {

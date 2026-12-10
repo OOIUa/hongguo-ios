@@ -6,7 +6,7 @@ final class HongguoQATests: XCTestCase {
     func testV5PlaybackAndEpisodeSwitching() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
-        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
+        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
         app.launch()
         if app.buttons["开始发现好故事"].waitForExistence(timeout: 5) { app.buttons["开始发现好故事"].tap() }
         XCTAssertTrue(app.tabBars.buttons["发现"].waitForExistence(timeout: 15))
@@ -18,20 +18,33 @@ final class HongguoQATests: XCTestCase {
         app.buttons["搜索"].firstMatch.tap()
         let result = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "查看选集")).firstMatch
         XCTAssertTrue(result.waitForExistence(timeout: 40)); result.tap()
-        let play = app.buttons["播放第 1 集"].firstMatch
+        let play = app.buttons["detail.play"]
         XCTAssertTrue(play.waitForExistence(timeout: 30)); play.tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 60))
+        // This fixture is landscape, so the portrait full-screen action appears after its first frame.
+        let fullScreen = app.buttons["player.fullScreen"]
+        XCTAssertTrue(fullScreen.waitForExistence(timeout: 60))
         capture("v5-first-episode")
-        app.buttons["暂停"].tap()
-        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 5))
-        app.buttons["播放"].tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 10))
-        app.buttons["下一集"].tap()
-        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集 / 共")).firstMatch
+        app.buttons["视频画面"].doubleTap()
+        let resume = app.buttons["player.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5)); resume.tap()
+        let episodes = app.buttons["player.episodes"]
+        XCTAssertTrue(episodes.waitForExistence(timeout: 10)); episodes.tap()
+        XCTAssertTrue(app.buttons["2"].waitForExistence(timeout: 5)); app.buttons["2"].tap()
+        let second = app.staticTexts["第 2 集"].firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 60))
+        XCTAssertTrue(fullScreen.waitForExistence(timeout: 60))
         capture("v5-second-episode")
         app.buttons["关闭播放器"].tap()
+        let updatedPlay = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "detail.play", "播放第 2 集")).firstMatch
+        XCTAssertTrue(updatedPlay.waitForExistence(timeout: 10))
+
+        app.tabBars.buttons["我的"].tap()
+        let continueWatching = app.buttons["my.continueWatching"]
+        XCTAssertTrue(continueWatching.waitForExistence(timeout: 5)); continueWatching.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 20))
+        XCTAssertTrue(fullScreen.waitForExistence(timeout: 60))
+        app.buttons["关闭播放器"].tap()
+        XCTAssertTrue(continueWatching.waitForExistence(timeout: 10))
     }
 
     /// Anonymous live catalogue only, using a task-specific simulator with no personal account.

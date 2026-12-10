@@ -2,14 +2,27 @@
 import Foundation
 
 enum UpdateRoute: String, CaseIterable, Identifiable, Sendable {
-    case automatic, github, ghProxy = "gh-proxy", ghfast
+    case automatic, github, ghProxy = "gh-proxy", ghfast, ghMonlor = "gh-monlor"
     var id: String { rawValue }
     var title: String {
-        switch self { case .automatic: return "自动"; case .github: return "官方 GitHub"; case .ghProxy: return "gh-proxy"; case .ghfast: return "ghfast" }
+        switch self {
+        case .automatic: return "自动"
+        case .github: return "官方 GitHub"
+        case .ghProxy: return "gh-proxy"
+        case .ghfast: return "ghfast"
+        case .ghMonlor: return "gh.monlor"
+        }
     }
-    var candidates: [UpdateRoute] { self == .automatic ? [.github, .ghProxy, .ghfast] : [self] }
+    static let concreteRoutes: [UpdateRoute] = [.github, .ghProxy, .ghfast, .ghMonlor]
+    static let proxyRoutes: [UpdateRoute] = [.ghProxy, .ghfast, .ghMonlor]
+    var candidates: [UpdateRoute] { self == .automatic ? Self.concreteRoutes : [self] }
     var prefix: String {
-        switch self { case .ghProxy: return "https://gh-proxy.com/"; case .ghfast: return "https://ghfast.top/"; default: return "" }
+        switch self {
+        case .ghProxy: return "https://gh-proxy.com/"
+        case .ghfast: return "https://ghfast.top/"
+        case .ghMonlor: return "https://gh.monlor.com/"
+        default: return ""
+        }
     }
     var manifestURL: URL { URL(string: prefix + UpdateRules.manifestURL.absoluteString)! }
     var sourceURL: URL {
@@ -29,6 +42,8 @@ struct UpdateManifest: Decodable, Sendable {
     let sha256: String
     let size: Int
     let mirrors: [String: String]
+    let channel: String?
+    var isBeta: Bool { channel?.lowercased() == "beta" }
     var officialURL: URL { URL(string: downloadURL)! } // Constructed only by UpdateRules.decode.
     func assetURL(for route: UpdateRoute) -> URL {
         if let mirror = mirrors[route.rawValue], let url = URL(string: mirror) { return url }
@@ -59,7 +74,9 @@ enum UpdateError: LocalizedError {
 
 enum UpdateRules {
     static let manifestURL = URL(string: "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/update.json")!
+    static let releasesAPIURL = URL(string: "https://api.github.com/repos/OOIUa/hongguo-ios/releases?per_page=10")!
     static let maximumManifestBytes = 64 * 1024
+    static let maximumReleasesBytes = 512 * 1024
     static let maximumIPABytes = 512 * 1024 * 1024
 
     static func versionParts(_ value: String) -> [Int]? {
@@ -105,12 +122,55 @@ enum UpdateRules {
               safeComponent(String(path[5]), maximum: 128), safeComponent(String(path[6]), maximum: 200), path[6].lowercased().hasSuffix(".ipa") else { return nil }
         return url
     }
+    static func validBetaTag(_ value: String) -> Bool {
+        guard value.hasPrefix("v"), value.count <= 64, safeComponent(value, maximum: 64) else { return false }
+        let body = value.dropFirst()
+        guard let marker = body.range(of: "-beta.") else { return false }
+        let version = String(body[..<marker.lowerBound])
+        let number = String(body[marker.upperBound...])
+        return versionParts(version) != nil && !number.isEmpty && number.count <= 6
+            && number.first != "0" && number.utf8.allSatisfy { (48...57).contains($0) }
+    }
+    static func betaReleaseListRoutes(for route: UpdateRoute) -> [(route: UpdateRoute, url: URL)] {
+        let direct = (UpdateRoute.github, releasesAPIURL)
+        let proxy = (UpdateRoute.ghProxy, URL(string: UpdateRoute.ghProxy.prefix + releasesAPIURL.absoluteString)!)
+        switch route {
+        case .github: return [direct]
+        case .ghProxy: return [proxy]
+        // Only gh-proxy supports proxying api.github.com; asset proxies still apply to the manifest/IPA download.
+        default: return [direct, proxy]
+        }
+    }
+    static func betaManifestURL(tag: String, route: UpdateRoute) -> URL? {
+        guard validBetaTag(tag) else { return nil }
+        let official = "https://github.com/OOIUa/hongguo-ios/releases/download/\(tag)/update.json"
+        return URL(string: route.prefix + official)
+    }
+    static func newestBetaTag(from releasesData: Data) throws -> String? {
+        guard releasesData.count <= maximumReleasesBytes else { throw UpdateError.manifestTooLarge }
+        guard let list = try? JSONSerialization.jsonObject(with: releasesData) as? [[String: Any]] else {
+            throw UpdateError.invalidManifest
+        }
+        var best: (tag: String, publishedAt: Date)?
+        for item in list {
+            if (item["draft"] as? Bool) == true { continue }
+            guard (item["prerelease"] as? Bool) == true,
+                  let tag = item["tag_name"] as? String, validBetaTag(tag) else { continue }
+            let assets = item["assets"] as? [[String: Any]] ?? []
+            let hasManifest = assets.contains { ($0["name"] as? String) == "update.json" }
+            guard hasManifest else { continue }
+            let dateString = (item["published_at"] as? String) ?? (item["created_at"] as? String) ?? ""
+            let published = publicationDate(dateString) ?? Date.distantPast
+            if best == nil || published > best!.publishedAt { best = (tag, published) }
+        }
+        return best?.tag
+    }
     private static func safeComponent(_ value: String, maximum: Int) -> Bool {
         !value.isEmpty && value.count <= maximum && value != "." && value != ".." && value.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [UInt8(45), 46, 95].contains($0)
         }
     }
-    static func decode(_ bytes: Data) throws -> UpdateManifest {
+    static func decode(_ bytes: Data, expectedTag: String? = nil) throws -> UpdateManifest {
         guard bytes.count <= maximumManifestBytes else { throw UpdateError.manifestTooLarge }
         let manifest: UpdateManifest
         do { manifest = try JSONDecoder().decode(UpdateManifest.self, from: bytes) } catch { throw UpdateError.invalidManifest }
@@ -119,9 +179,15 @@ enum UpdateRules {
               validSHA256(manifest.sha256), manifest.releaseNotes.count <= 40,
               manifest.releaseNotes.allSatisfy({ $0.count <= 1200 }), manifest.releaseNotes.reduce(0, { $0 + $1.count }) <= 12_000,
               publicationDate(manifest.publishedAt) != nil else { throw UpdateError.invalidManifest }
-        guard officialAsset(manifest.downloadURL) != nil else { throw UpdateError.invalidAddress }
+        guard let official = officialAsset(manifest.downloadURL) else { throw UpdateError.invalidAddress }
+        if let expectedTag {
+            guard validBetaTag(expectedTag),
+                  official.path.hasPrefix("/OOIUa/hongguo-ios/releases/download/\(expectedTag)/") else {
+                throw UpdateError.invalidAddress
+            }
+        }
         for (key, value) in manifest.mirrors {
-            guard let route = UpdateRoute(rawValue: key), [.ghProxy, .ghfast].contains(route),
+            guard let route = UpdateRoute(rawValue: key), UpdateRoute.proxyRoutes.contains(route),
                   secureURL(value) != nil, value == route.prefix + manifest.downloadURL else { throw UpdateError.invalidAddress }
         }
         return manifest
@@ -135,11 +201,21 @@ enum UpdateRules {
         return formatter.date(from: value)
     }
     static func allowsManifestRedirect(_ target: URL, initial: URL) -> Bool {
-        secureURL(target.absoluteString) != nil && [UpdateRoute.github, .ghProxy, .ghfast].contains(where: { $0.manifestURL.absoluteString == initial.absoluteString }) && target.absoluteString == initial.absoluteString
+        secureURL(target.absoluteString) != nil && UpdateRoute.concreteRoutes.contains(where: { $0.manifestURL.absoluteString == initial.absoluteString }) && target.absoluteString == initial.absoluteString
+    }
+    static func allowsBetaReleaseListURL(_ url: URL) -> Bool {
+        betaReleaseListRoutes(for: .automatic).contains { $0.url.absoluteString == url.absoluteString }
+    }
+    static func allowsBetaManifestRedirect(_ target: URL, initial: URL, tag: String) -> Bool {
+        guard validBetaTag(tag), secureURL(target.absoluteString) != nil,
+              let official = betaManifestURL(tag: tag, route: .github),
+              UpdateRoute.concreteRoutes.contains(where: { betaManifestURL(tag: tag, route: $0)?.absoluteString == initial.absoluteString }) else { return false }
+        if target.absoluteString == initial.absoluteString || target.absoluteString == official.absoluteString { return true }
+        return ["release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(target.host?.lowercased() ?? "")
     }
     static func allowsAssetRedirect(_ target: URL, initial: URL, official: URL) -> Bool {
         guard secureURL(target.absoluteString) != nil, officialAsset(official.absoluteString) != nil,
-              [UpdateRoute.github, .ghProxy, .ghfast].contains(where: { $0.prefix + official.absoluteString == initial.absoluteString }) else { return false }
+              UpdateRoute.concreteRoutes.contains(where: { $0.prefix + official.absoluteString == initial.absoluteString }) else { return false }
         if target.absoluteString == initial.absoluteString || target.absoluteString == official.absoluteString { return true }
         // GitHub release downloads redirect to its signed asset CDN; only a trusted original asset may begin this transfer.
         return ["release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(target.host?.lowercased() ?? "")

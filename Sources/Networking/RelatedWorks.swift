@@ -50,6 +50,38 @@ func releaseDateHeading(_ text: String, publishAtMs: Int64, now: Date = Date()) 
     return clean.isEmpty ? "上线时间待公布" : clean
 }
 
+/// Extracts a compact two-line tear-off calendar stamp from a schedule string (mirrors Android `parseScheduleTearOff`).
+func parseScheduleTearOff(_ text: String) -> (top: String, bottom: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.contains("明天") || trimmed.contains("明日") { return ("即将", "明日") }
+    if trimmed.contains("今天") || trimmed.contains("今日") { return ("即将", "今日") }
+    if trimmed.contains("后天") { return ("即将", "后天") }
+    let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+    if let regex = try? NSRegularExpression(pattern: "(\\d{1,2})\\s*月\\s*(\\d{1,2})\\s*[日号]?"),
+       let match = regex.firstMatch(in: trimmed, range: fullRange),
+       let mRange = Range(match.range(at: 1), in: trimmed),
+       let dRange = Range(match.range(at: 2), in: trimmed),
+       let month = Int(trimmed[mRange]), (1...12).contains(month),
+       let day = Int(trimmed[dRange]), (1...31).contains(day) {
+        return ("\(month)月", String(format: "%02d", day))
+    }
+    if let regex = try? NSRegularExpression(pattern: "(?:\\d{4}[-/.])?(\\d{1,2})[-/.](\\d{1,2})"),
+       let match = regex.firstMatch(in: trimmed, range: fullRange),
+       let mRange = Range(match.range(at: 1), in: trimmed),
+       let dRange = Range(match.range(at: 2), in: trimmed),
+       let month = Int(trimmed[mRange]), (1...12).contains(month),
+       let day = Int(trimmed[dRange]), (1...31).contains(day) {
+        return ("\(month)月", String(format: "%02d", day))
+    }
+    if let regex = try? NSRegularExpression(pattern: "(\\d{1,2})\\s*月"),
+       let match = regex.firstMatch(in: trimmed, range: fullRange),
+       let mRange = Range(match.range(at: 1), in: trimmed),
+       let month = Int(trimmed[mRange]), (1...12).contains(month) {
+        return ("\(month)月", "待定")
+    }
+    return ("排期", "待定")
+}
+
 /// The 相关作品 cell of the reading plan. Anonymous, signed and read-only.
 enum RelatedWorks {
     static let hosts = ["api5-normal-sinfonlinec.fqnovel.com", "api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"]

@@ -291,4 +291,98 @@ func playbackRecoveryChecks(resources: URL) async throws {
     precondition(concurrent.registered == 2)
     entered.continuation.finish(); release.continuation.finish()
     print("PASS playback recovery: same-session retries, guest playback after empty app replies, refusals, budget, cancellation and stale concurrent failure")
+    try await playbackIdentityPersistenceChecks(resources: resources, track: track)
+}
+
+private func playbackIdentityPersistenceChecks(resources: URL, track: VideoTrack) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("saved/identity.json")
+    let store = PlaybackIdentityStore(file: file)
+    let first = RegisteredIdentity(deviceID: "71000000000000001", installID: "72000000000000001",
+        cdid: "11111111-2222-4333-8444-555555555555", appDeviceCookie: "install_id=72000000000000001; ttreq=fixture", egdi: "fixture-opaque")
+    let second = RegisteredIdentity(deviceID: "71000000000000002", installID: "72000000000000002",
+        cdid: "11111111-2222-4333-8444-666666666666", appDeviceCookie: "")
+    let noLegacy: @Sendable (DramaAPI.PlaybackRoute, RegisteredIdentity) async throws -> DramaAPI.PlaybackRead = { _,_ in
+        fatalError("Unexpected legacy playback request")
+    }
+    let cached: @Sendable () async throws -> RegisteredIdentity = { fatalError("Expected the cached identity") }
+    let api = DramaAPI(resourceDirectory: resources, playbackIdentityFile: file)
+    _ = try await api.playbackTrack(routes: [], identity: { first }, singleTab: { _ in .empty },
+        publicEpisode: { track }, read: noLegacy, use: { _ in fatalError("Unexpected native model") })
+    precondition(!FileManager.default.fileExists(atPath: file.path), "Public fallback saved an unproven identity")
+    do {
+        _ = try await api.playbackTrack(routes: [], identity: { first }, singleTab: { _ in .model([:]) },
+            read: noLegacy, use: { _ in throw HGError.message("Unusable native model") })
+        fatalError("An unusable model unexpectedly played")
+    } catch let error as HGError { precondition(error.localizedDescription == "Unusable native model") }
+    precondition(!FileManager.default.fileExists(atPath: file.path), "An unusable model saved an identity")
+    _ = try await api.playbackTrack(routes: [], identity: { first }, singleTab: { _ in .model([:]) }, read: noLegacy, use: { _ in track })
+    precondition(store.load() == first)
+    let reopened = DramaAPI(resourceDirectory: resources, playbackIdentityFile: file)
+    _ = try await reopened.playbackTrack(routes: [], identity: cached, singleTab: { identity in
+        precondition(identity == first); return .model([:])
+    }, read: noLegacy, use: { _ in track })
+
+    for error in [URLError(.cannotConnectToHost) as Error, DramaAPI.PlaybackRefusal(http: 429)] {
+        do {
+            _ = try await reopened.playbackTrack(routes: [], identity: cached, singleTab: { _ in throw error },
+                read: noLegacy, use: { _ in fatalError() })
+            fatalError("A temporary failure unexpectedly played")
+        } catch { precondition(store.load() == first, "A temporary failure removed the cached identity") }
+    }
+
+    let started = AsyncStream<Void>.makeStream(), finishSuccess = AsyncStream<Void>.makeStream(), finishRefusal = AsyncStream<Void>.makeStream()
+    let lateSuccess = Task {
+        try await reopened.playbackTrack(routes: [], identity: cached, singleTab: { identity in
+            precondition(identity == first)
+            started.continuation.yield(())
+            var iterator = finishSuccess.stream.makeAsyncIterator(); _ = await iterator.next()
+            return .model([:])
+        }, read: noLegacy, use: { _ in track })
+    }
+    let lateRefusal = Task {
+        try await reopened.playbackTrack(routes: [], identity: cached, singleTab: { identity in
+            precondition(identity == first)
+            started.continuation.yield(())
+            var iterator = finishRefusal.stream.makeAsyncIterator(); _ = await iterator.next()
+            throw DramaAPI.PlaybackRefusal(http: 403)
+        }, read: noLegacy, use: { _ in fatalError() })
+    }
+    var startedIterator = started.stream.makeAsyncIterator()
+    _ = await startedIterator.next(); _ = await startedIterator.next()
+    do {
+        _ = try await reopened.playbackTrack(routes: [], identity: cached, singleTab: { _ in throw DramaAPI.PlaybackRefusal(http: 403) },
+            read: noLegacy, use: { _ in fatalError() })
+        fatalError("A refused identity unexpectedly played")
+    } catch is DramaAPI.PlaybackRefusal { }
+    precondition(!FileManager.default.fileExists(atPath: file.path), "An explicit refusal left the identity on disk")
+    finishSuccess.continuation.finish()
+    _ = try await lateSuccess.value
+    precondition(!FileManager.default.fileExists(atPath: file.path), "A late success restored a refused identity")
+    _ = try await reopened.playbackTrack(routes: [], identity: { second }, singleTab: { identity in
+        precondition(identity == second); return .model([:])
+    }, read: noLegacy, use: { _ in track })
+    finishRefusal.continuation.finish()
+    do { _ = try await lateRefusal.value; fatalError("A late refusal was ignored") } catch is DramaAPI.PlaybackRefusal { }
+    started.continuation.finish()
+    precondition(store.load() == second, "A late refusal removed a new identity")
+    let secondLaunch = DramaAPI(resourceDirectory: resources, playbackIdentityFile: file)
+    _ = try await secondLaunch.playbackTrack(routes: [], identity: cached, singleTab: { identity in
+        precondition(identity == second); return .model([:])
+    }, read: noLegacy, use: { _ in track })
+
+    let blockedPath = root.appendingPathComponent("not-a-folder")
+    try Data().write(to: blockedPath)
+    let unwritable = DramaAPI(resourceDirectory: resources, playbackIdentityFile: blockedPath.appendingPathComponent("identity.json"))
+    _ = try await unwritable.playbackTrack(routes: [], identity: { first }, singleTab: { _ in .model([:]) }, read: noLegacy, use: { _ in track })
+    _ = try await unwritable.playbackTrack(routes: [], identity: cached, singleTab: { _ in .model([:]) }, read: noLegacy, use: { _ in track })
+    let mixedCookies = #"{"deviceID":"71000000000000001","installID":"72000000000000001","cdid":"11111111-2222-4333-8444-555555555555","appDeviceCookie":"sessionid=unexpected","egdi":""}"#
+    try Data(mixedCookies.utf8).write(to: file, options: .atomic)
+    precondition(store.load() == nil, "A non-device cookie was accepted by the anonymous cache")
+    try Data("incomplete identity".utf8).write(to: file, options: .atomic)
+    let recovery = DramaAPI(resourceDirectory: resources, playbackIdentityFile: file)
+    _ = try await recovery.playbackTrack(routes: [], identity: { first }, singleTab: { _ in .model([:]) }, read: noLegacy, use: { _ in track })
+    precondition(store.load() == first, "A corrupt file stopped persistence of a valid identity")
+    print("PASS playback identity storage: native success, restart reuse, transient failures, invalidation, stale lookups and storage failures")
 }

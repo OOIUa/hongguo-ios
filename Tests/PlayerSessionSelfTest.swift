@@ -8,6 +8,7 @@ struct PlaybackRequest {
     var index = 0
     var position = 0.0
     var recordsLocalHistory = true
+    var onClose: (@MainActor (LibraryEntry) -> Void)? = nil
 }
 @MainActor final class AppModel {
     var preloadNext = true, autoNext = true, backgroundPlayback = false
@@ -94,7 +95,9 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
             drama: Drama(id: "demo", title: "test", coverURL: "", summary: "", episodeCount: 3),
             episodes: (1...3).map { Episode(id: String($0), index: $0, title: "") })
         let app = AppModel(root: root)
-        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        var returnedProgress: [LibraryEntry] = []
+        let request = PlaybackRequest(detail: detail, onClose: { returnedProgress.append($0) })
+        let session = PlayerSession(request: request, app: app)
         session.start()
         try await until("initial item") { session.player?.currentItem != nil }
         let player = session.player as! AVQueuePlayer
@@ -122,8 +125,11 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         precondition(DramaAPI.shared.requests == ["1", "2", "3"])
         precondition(app.library.progress(for: detail.drama.id)?.episodeID == "3")
         session.stop()
+        session.stop()
+        precondition(returnedProgress.count == 1 && returnedProgress.first?.episodeID == "3")
+        precondition((returnedProgress.first?.position ?? 0) > 0)
         try await until("cache releases") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
-        print("PASS queued autoplay, early/late end notifications, speed, history and cache ownership")
+        print("PASS queued autoplay, early/late end notifications, speed, history, close progress and cache ownership")
 
         app.preloadNext = false
         let downloads = MediaPreparer.shared.downloads
@@ -246,15 +252,33 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
 
         let initial = PlayerGestureSettings.load(from: defaults)
         precondition(initial.leftVertical == .brightness)
+        precondition(initial.middleVertical == .switchEpisode)
         precondition(initial.rightVertical == .volume)
         precondition(initial.horizontal == .seek)
         precondition(initial.hasAnyEnabled)
 
-        let swapped = PlayerGestureSettings(leftVertical: .volume, rightVertical: .brightness, horizontal: .none)
+        let swapped = PlayerGestureSettings(leftVertical: .volume, middleVertical: .none, rightVertical: .brightness, horizontal: .none)
         swapped.store(in: defaults)
         precondition(PlayerGestureSettings.load(from: defaults) == swapped)
 
+        // Two-region preferences keep both custom actions and the horizontal assignment.
+        defaults.removeObject(forKey: PlayerGestureSettings.middleVerticalKey)
+        precondition(PlayerGestureSettings.load(from: defaults) == PlayerGestureSettings(
+            leftVertical: .volume, middleVertical: .switchEpisode, rightVertical: .brightness, horizontal: .none))
+
+        defaults.set(LandscapeVerticalGesture.none.rawValue, forKey: PlayerGestureSettings.leftVerticalKey)
+        defaults.set(LandscapeVerticalGesture.none.rawValue, forKey: PlayerGestureSettings.rightVerticalKey)
+        let disabled = PlayerGestureSettings.load(from: defaults)
+        precondition(disabled.middleVertical == .none)
+        precondition(!disabled.hasAnyEnabled)
+        var middleOnly = disabled
+        middleOnly.middleVertical = .switchEpisode
+        middleOnly.store(in: defaults)
+        precondition(PlayerGestureSettings.load(from: defaults) == middleOnly)
+        precondition(middleOnly.hasAnyEnabled)
+
         defaults.set("invalid", forKey: PlayerGestureSettings.leftVerticalKey)
+        defaults.set("invalid", forKey: PlayerGestureSettings.middleVerticalKey)
         defaults.set("invalid", forKey: PlayerGestureSettings.rightVerticalKey)
         defaults.set("invalid", forKey: PlayerGestureSettings.horizontalKey)
         precondition(PlayerGestureSettings.load(from: defaults) == PlayerGestureSettings())
@@ -268,8 +292,15 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 200, width: 1000, dx: 10, dy: -60, settings: initial) == .brightness)
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 800, width: 1000, dx: 10, dy: -60, settings: initial) == .volume)
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 200, width: 1000, dx: 80, dy: 12, settings: initial) == .horizontalSeek)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 299, width: 900, dx: 2, dy: -60, settings: initial) == .brightness)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 300, width: 900, dx: 2, dy: -60, settings: initial) == .switchEpisode)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 599, width: 900, dx: 2, dy: 60, settings: initial) == .switchEpisode)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 600, width: 900, dx: 2, dy: 60, settings: initial) == .volume)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 450, width: 900, dx: 60, dy: 2, settings: initial) == .horizontalSeek)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 800, width: 900, dx: -60, dy: 2, settings: initial) == .horizontalSeek)
 
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 250, width: 1000, dx: 0, dy: 50, settings: swapped) == .volume)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 500, width: 1000, dx: 0, dy: 50, settings: swapped) == nil)
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 750, width: 1000, dx: 0, dy: -50, settings: swapped) == .brightness)
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 500, width: 1000, dx: 90, dy: 10, settings: swapped) == nil)
 
@@ -300,6 +331,12 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         precondition(PlayerGestureRules.episodeDirection(translation: -30, velocity: -500, height: 400) == 1)
         precondition(PlayerGestureRules.episodeDirection(translation: 30, velocity: 500, height: 400) == -1)
         precondition(PlayerGestureRules.episodeDirection(translation: 150, velocity: -500, height: 400) == 0)
+        // Portrait sideways-seek release arbitration: sideways commits, clear vertical turn cancels seek and switches episodes, ambiguous cancels.
+        precondition(PlayerGestureRules.portraitSeekOutcome(dx: 120, dy: 20, height: 800) == .commitSeek)
+        precondition(PlayerGestureRules.portraitSeekOutcome(dx: -120, dy: -30, height: 800) == .commitSeek)
+        precondition(PlayerGestureRules.portraitSeekOutcome(dx: 40, dy: -160, height: 800) == .switchEpisode(1))
+        precondition(PlayerGestureRules.portraitSeekOutcome(dx: -30, dy: 140, height: 800) == .switchEpisode(-1))
+        precondition(PlayerGestureRules.portraitSeekOutcome(dx: 70, dy: -70, height: 800) == .cancelSeek)
 
         precondition(abs(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.5, totalDy: -65, containerHeight: 400, maxSpan: 360) - 0.75) < 0.001)
         precondition(abs(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.5, totalDy: 65, containerHeight: 400, maxSpan: 360) - 0.25) < 0.001)

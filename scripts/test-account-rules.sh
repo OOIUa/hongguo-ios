@@ -7,5 +7,5 @@ mkdir -p build/tests
 build/tests/account-rules
 /usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift Sources/Account/AccountRules.swift Tests/AccountMetadataSelfTest.swift -o build/tests/account-metadata
 build/tests/account-metadata
-/usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift Sources/Account/AccountRules.swift Sources/Account/WebLogin.swift Tests/WebLoginSelfTest.swift -o build/tests/web-login
+/usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift Sources/Account/AccountRules.swift Sources/Account/AccountDeviceIdentity.swift Sources/Account/WebLogin.swift Tests/WebLoginSelfTest.swift -o build/tests/web-login
 build/tests/web-login

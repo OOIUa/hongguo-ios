@@ -37,6 +37,19 @@ import JavaScriptCore
                 precondition(error.localizedDescription.contains(reason) && !error.localizedDescription.contains("private"))
             }
         }
+
+        let accountProfile = PlaybackRegistration.deviceProfile.merging([
+            "cdid": "account-cdid", "openudid": "account-openudid", "clientudid": "account-clientudid",
+            "apk_first_install_time": "1800000000000", "version_code": "73932", "version_name": "7.3.9.32"
+        ]) { _, account in account }
+        let account = ProtocolJSON.dictionary(PlaybackRegistration.payload(now: 1_800_000_000_100,
+            cdid: accountProfile["cdid"]!, profile: accountProfile)["header"])
+        for key in ["cdid", "openudid", "clientudid", "apk_first_install_time", "version_code", "app_version"] {
+            let profileKey = key == "app_version" ? "version_name" : key
+            precondition(ProtocolJSON.text(account[key]) == accountProfile[profileKey])
+        }
+        precondition(ProtocolJSON.text(account["device_model"]) == accountProfile["device_type"])
+        precondition(account["device_id"] == nil && account["install_id"] == nil)
     }
 
     static func main() async throws {
@@ -430,7 +443,110 @@ import JavaScriptCore
         let realSigned = try await GuessFeed.signedRequest(account: nil, cursor: GuessCursor(), identity: registered, host: GuessFeed.hosts[0],
                                                            sign: { base, query, device in try await ProtocolSigner(resourceDirectory: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("Sources/Networking")).signedRequest(baseURL: base, query: query, body: nil, device: device) })
         for header in ["x-gorgon", "x-khronos", "x-medusa", "x-helios", "x-ss-req-ticket"] { precondition(realSigned.value(forHTTPHeaderField: header) != nil, header) }
-        print("PASS: 猜你喜欢 requests, immediate first batch, pagination after partial failure, continuation, cancellation and history isolation.")
+
+        // Synchronized Android v0.9.2 recommendation upgrades:
+        // 1) filter_ids cap 540 with head+tail truncation + entry filter_ids/pullRefresh/recent_impr_gid + HTTP 414 shrink to 240.
+        let ids600 = (1...600).map { "\(7600000000000000000 + $0)" }
+        let selected540 = GuessFeed.selectFilterIDs(ids600, limit: GuessFeed.filterLimit)
+        precondition(selected540.count == 540 && selected540.first == ids600.first && selected540.last == ids600.last)
+        let selected240 = GuessFeed.selectFilterIDs(ids600, limit: GuessFeed.fallbackFilterLimit)
+        precondition(selected240.count == 240 && selected240[0] == ids600[0] && selected240[119] == ids600[119] && selected240[120] == ids600[480] && selected240[239] == ids600[599])
+
+        var pullCursor = GuessCursor()
+        pullCursor.pullRefresh = true
+        pullCursor.filterIDs = ids600
+        pullCursor.recentImprGIDs = ["90001", "90002"]
+        var shrinkAttempts = [URLRequest]()
+        let richEntry = try ProtocolJSON.object(Data(#"{"code":0,"data":{"tab_item":[{"tab_type":16,"session_id":"sess-pull","bottom_unlimited":true,"client_template":7,"bookstore_id":"8001","version_tag":"v1","cell_data":[{"cell_id":"9001","show_type":407,"cell_data":[{"video_data":[{"vid":"7700000000000000099","recommend_group_id":7800000000000000001,"recommend_info":"{\"trace\":\"t1\"}","video_detail":{"series_id":"7600000000000001001","series_title":"带集表短剧","episode_cnt":20,"video_list":[{"vid":"7700000000000000002","vid_index":2},{"vid":"7700000000000000001","vid_index":1}]}},{"vid":"7700000000000000088","video_detail":{"series_id":"7600000000000001002","series_title":"直出短剧","episode_cnt":10}}]}]}]}]}}"#.utf8))
+        let shrunkBatch = try await GuessFeed.batch(account: nil, cursor: pullCursor, identity: { registered }, sign: fakeSign) { request in
+            shrinkAttempts.append(request)
+            if shrinkAttempts.count == 1 { throw GuessHTTPStatusError(statusCode: 414) }
+            return richEntry
+        }
+        precondition(shrinkAttempts.count == 2, "HTTP 414 must retry once with 240 filter_ids")
+        let pullQ0 = URLComponents(url: shrinkAttempts[0].url!, resolvingAgainstBaseURL: false)!.queryItems!
+        let pullQ1 = URLComponents(url: shrinkAttempts[1].url!, resolvingAgainstBaseURL: false)!.queryItems!
+        precondition(value(pullQ0, "client_req_type") == "1026" && value(pullQ0, "client_template") == "7" && value(pullQ0, "recent_impr_gid") == "90001,90002")
+        precondition((value(pullQ0, "session_uuid") ?? "").isEmpty == false)
+        precondition((value(pullQ0, "filter_ids") ?? "").split(separator: ",").count == 540)
+        precondition((value(pullQ1, "filter_ids") ?? "").split(separator: ",").count == 240)
+        precondition(shrunkBatch.dramas.count == 2 && shrunkBatch.dramas[0].firstEpisodeVID == "7700000000000000001" && shrunkBatch.dramas[1].firstEpisodeVID == "7700000000000000088")
+        let imp0 = shrunkBatch.impressionsBySeriesID["7600000000000001001"]
+        precondition(imp0?.groupID == "7800000000000000001" && imp0?.recommendInfo == #"{"trace":"t1"}"# && imp0?.showType == 407)
+        // offset=0 checkpoint is valid right after entry discovers cellFlow.
+        precondition(shrunkBatch.cursor.offset == 0 && shrunkBatch.cursor.checkpoint()?.offset == 0 && shrunkBatch.cursor.checkpoint()?.session == "sess-pull")
+
+        // 2) Impression reporting posts scene=1 stat_data with signed body.
+        var reportRequests = [URLRequest]()
+        let reportedOK = await GuessFeed.reportImpressions(
+            account: account,
+            impressions: [imp0!, imp0!],
+            identity: { registered },
+            sign: { base, query, body, device in
+                precondition(body != nil && !(body!.isEmpty))
+                let text = base + "?" + query.map { $0[0] + "=" + $0[1].addingPercentEncoding(withAllowedCharacters: .alphanumerics)! }.joined(separator: "&") + "&_rticket=1"
+                return SignedProtocolRequest(url: URL(string: text)!, headers: ["x-medusa": "signed-post"])
+            },
+            clock: { 1700000000000 }
+        ) { request in
+            reportRequests.append(request)
+            return ["code": 0]
+        }
+        precondition(reportedOK && reportRequests.count == 1 && reportRequests[0].httpMethod == "POST")
+        precondition(reportRequests[0].url!.absoluteString.contains(GuessFeed.reportStatPath + "?") && reportRequests[0].value(forHTTPHeaderField: "x-medusa") == "signed-post")
+        let reportJSON = try ProtocolJSON.object(reportRequests[0].httpBody!)
+        let statData = ProtocolJSON.array(reportJSON["stat_data"])
+        precondition(ProtocolJSON.integer(reportJSON["scene"]) == 1 && statData.count == 1)
+        let statRow = ProtocolJSON.dictionary(statData[0])
+        precondition(ProtocolJSON.text(statRow["group_id"]) == "7800000000000000001" && ProtocolJSON.integer(statRow["candidate_data_type"]) == 9 && ProtocolJSON.integer(statRow["stat_item_type"]) == 1)
+
+        // 3) RecommendationHistory zero-offset checkpoint + home-cache-v1.json persistence & expiry.
+        let cacheRoot = FileManager.default.temporaryDirectory.appendingPathComponent("hongguo-home-cache-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheRoot) }
+        final class ClockBox: @unchecked Sendable { var now = Date(timeIntervalSince1970: 1_700_000_000) }
+        let clockBox = ClockBox()
+        let cacheHistory = RecommendationHistory(directory: cacheRoot, now: { clockBox.now })
+        let zeroCP = shrunkBatch.cursor.checkpoint()!
+        await cacheHistory.remember(["7600000000000001001"], checkpoint: zeroCP, for: "account:u1")
+        await cacheHistory.rememberHomeDramas(shrunkBatch.dramas, for: "account:u1")
+        let reloadedCache = RecommendationHistory(directory: cacheRoot, now: { clockBox.now.addingTimeInterval(60) })
+        let restoredZeroCP = await reloadedCache.recentCheckpoint(for: "account:u1")
+        precondition(restoredZeroCP == zeroCP)
+        let restoredHome = await reloadedCache.recentHomeDramas(for: "account:u1")
+        precondition(restoredHome.count == 2 && restoredHome[0].firstEpisodeVID == "7700000000000000001")
+        let otherHome = await reloadedCache.recentHomeDramas(for: "account:u2")
+        precondition(otherHome.isEmpty)
+        clockBox.now = clockBox.now.addingTimeInterval(24 * 60 * 60 + 5)
+        let expiredHistory = RecommendationHistory(directory: cacheRoot, now: { clockBox.now })
+        let expiredCP = await expiredHistory.recentCheckpoint(for: "account:u1")
+        let expiredHome = await expiredHistory.recentHomeDramas(for: "account:u1")
+        precondition(expiredCP == nil && expiredHome.isEmpty)
+
+        // 4) Manual refresh continues active checkpoint, reports impressions, and falls back to oldest when empty.
+        final class ImpressionBox: @unchecked Sendable { var delivered = [GuessImpression]() }
+        final class OffsetBox: @unchecked Sendable { var values = [Int]() }
+        let impBox = ImpressionBox()
+        let activeFlow = GuessFlow(cellID: "9001", planID: "8001", versionTag: "v1")
+        let firstRound = GuessPager(owner: nil, onImpressions: { impBox.delivered += $0 }, fetch: { cursor in
+            var next = cursor; next.session = "sess-live"; next.flow = activeFlow; next.offset = 6
+            let d = drama(701)
+            return GuessBatch(dramas: [d], session: "sess-live", served: 6, cursor: next,
+                              impressionsBySeriesID: [d.id: GuessImpression(groupID: "g701", recommendInfo: "r701")])
+        })
+        _ = try await firstRound.next()
+        let activeCP = await firstRound.activeCheckpoint()
+        precondition(activeCP?.session == "sess-live" && activeCP?.offset == 6 && impBox.delivered.map(\.groupID) == ["g701"])
+        let continuedOffsets = OffsetBox()
+        let manualRefreshed = GuessPager(owner: nil, previous: firstRound, initialCheckpoint: activeCP, pullRefresh: true, fallbackOldestOnEmpty: true, fetch: { cursor in
+            continuedOffsets.values.append(cursor.offset)
+            var next = cursor; next.offset += 6
+            // Return only the already-seen drama to verify oldest-fallback avoids throwing empty error.
+            return GuessBatch(dramas: [drama(701)], session: "sess-live", served: 6, cursor: next)
+        })
+        let recycledPage = try await manualRefreshed.next()
+        precondition(continuedOffsets.values.first == 6 && recycledPage.dramas.map(\.id) == [drama(701).id])
+
+        print("PASS: 猜你喜欢 requests, immediate first batch, pagination after partial failure, continuation, cancellation, impression reporting, home cache and history isolation.")
         // Related works: playable types only, season numbering, and the next season after the gap.
         func relatedRow(_ id: String, _ type: Int, _ tag: String, episodes: Int = 80, extra: String = "") -> String {
             #"{"series_id":"\#(id)","title":"作品\#(id)","content_type":\#(type),"episode_cnt":\#(episodes),"cover":"https:\/\/p.example.invalid\/\#(id).jpg","video_desc":"简介","tag_info":{"text":"\#(tag)"}\#(extra)}"#
@@ -495,7 +611,54 @@ import JavaScriptCore
         ]]
         let tieTrack = try await qualityAPI.modelTrack(tieModel, quality: "720p")
         precondition(tieTrack.definition == "900p", "Equidistant fallback prefers higher resolution")
-        print("PASS: playback speeds, manual quality selection and nearest fallback.")
+        // Android #79 auto quality: highest resolution wins when hardware HEVC is supported; ties prefer H.264;
+        // without hardware HEVC support, H.264 stays ahead of higher-resolution HEVC.
+        let hevcHigherModel: [String: Any] = ["video_list": [
+            streamRow(codec: "h264", width: 720, height: 1280, def: "720p"),
+            streamRow(codec: "hevc", width: 1080, height: 1920, def: "1080p"),
+        ]]
+        let hevcAutoAPI = DramaAPI(resourceDirectory: resources, hevcHardwareSupported: true)
+        let pickedHevcHigher = try await hevcAutoAPI.modelTrack(hevcHigherModel)
+        precondition(pickedHevcHigher.definition == "1080p" && pickedHevcHigher.url.lastPathComponent == "hevc_1080p.mp4",
+                     "Auto quality must choose higher-resolution HEVC when hardware decode is available")
+        let noHevcAutoAPI = DramaAPI(resourceDirectory: resources, hevcHardwareSupported: false)
+        let pickedH264Fallback = try await noHevcAutoAPI.modelTrack(hevcHigherModel)
+        precondition(pickedH264Fallback.definition == "720p" && pickedH264Fallback.url.lastPathComponent == "h264_720p.mp4",
+                     "Auto quality must demote HEVC behind H.264 when hardware HEVC is unavailable")
+        let sameResTieModel: [String: Any] = ["video_list": [
+            streamRow(codec: "hevc", width: 1080, height: 1920, def: "1080p"),
+            streamRow(codec: "h264", width: 1080, height: 1920, def: "1080p"),
+        ]]
+        let pickedSameResH264 = try await hevcAutoAPI.modelTrack(sameResTieModel)
+        precondition(pickedSameResH264.url.lastPathComponent == "h264_1080p.mp4", "Same resolution auto quality prefers H.264")
+
+        // Registration headers, dynamic UA, renewal payload and recommendation identity persistence.
+        var customProfile = PlaybackRequestProfile.parameters
+        customProfile["device_type"] = "V2324A"
+        customProfile["device_brand"] = "vivo"
+        customProfile["device_manufacturer"] = "vivo Corp"
+        precondition(PlaybackRequestProfile.userAgent(for: PlaybackRequestProfile.parameters) == PlaybackRequestProfile.mobileUserAgent)
+        precondition(PlaybackRequestProfile.userAgent(for: customProfile).contains("V2324A"))
+        precondition(PlaybackRegistration.appUserAgent(for: customProfile).contains("V2324A"))
+        let customID = RegisteredIdentity(deviceID: "1234567890123456", installID: "2345678901234567",
+                                          cdid: UUID().uuidString.lowercased(), appDeviceCookie: "install_id=2345678901234567",
+                                          egdi: "egdi-1", profile: customProfile)
+        let renewPayload = PlaybackRegistration.payload(now: 1700000000000, cdid: customID.cdid, profile: customProfile, existing: customID)
+        let renewHeader = ProtocolJSON.dictionary(renewPayload["header"])
+        precondition(ProtocolJSON.text(renewHeader["device_manufacturer"]) == "vivo Corp")
+        precondition(ProtocolJSON.text(renewHeader["device_id"]) == customID.deviceID && ProtocolJSON.text(renewHeader["install_id"]) == customID.installID)
+        let activateReq = PlaybackRegistration.activationRequest(customID, now: 1700000000000)
+        precondition((activateReq.value(forHTTPHeaderField: "User-Agent") ?? "").contains("V2324A"))
+        let recDir = FileManager.default.temporaryDirectory.appendingPathComponent("hongguo-rec-id-test-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: recDir) }
+        let recStore = PlaybackIdentityStore(file: recDir.appendingPathComponent("recommendation-identity-v1.json"))
+        recStore.save(customID)
+        let recIdentity = GuessIdentity(store: recStore)
+        let loadedRecID = try await recIdentity.identity(session: URLSession(configuration: .ephemeral))
+        precondition(loadedRecID?.deviceID == customID.deviceID && loadedRecID?.installID == customID.installID)
+        await recIdentity.forget(customID)
+        precondition(recStore.load() == nil)
+        print("PASS: playback speeds, manual/auto quality selection, device registration headers and recommendation identity persistence.")
         // Website boards: escaped router payload, page checks, and suggestion limits.
         func rankPage(_ route: String, number: Int = 1, success: Bool = true) -> String {
             let json = #"["rank_\#(route)/page","content",{"isSuccess":\#(success),"rankList":[{"id":"701","seriesId":"701","rank":21,"title":"甲&乙","cover":"https://p.example.invalid/1.jpg","heatText":"9万热度","description":"it's","episodeCount":80},{"seriesId":"702","rank":22,"title":"丙","episodeVids":["1","2"]},{"seriesId":"bad","title":"无效"},{"seriesId":"701","title":"重复"}],"pagination":{"pageNum":\#(number),"totalPages":5}}]"#
@@ -521,9 +684,22 @@ import JavaScriptCore
         precondition((try? WebsiteCatalog.parseRank(inlinePage("hot-comic-drama", number: 3), board: .comic, page: 1)) == nil)
         precondition(WebsiteCatalog.rankURL(.real, page: 2).absoluteString == "https://hongguoduanju.com/rank/hot-real-drama?page=2")
         precondition(WebsiteCatalog.rankURL(.all, page: 1).absoluteString == "https://hongguoduanju.com/rank/hot-drama")
+        precondition(WebsiteCatalog.upcomingRankURL(page: 1).absoluteString == "https://hongguoduanju.com/rank/subscribe-drama")
+        precondition(WebsiteCatalog.upcomingRankURL(page: 3).absoluteString == "https://hongguoduanju.com/rank/subscribe-drama?page=3")
+        let upcomingHTML = #"<html><script>_ROUTER_DATA = {"loaderData":{"rank_subscribe-drama/page":{"content":{"isSuccess":true,"rankList":[{"id":"901","seriesId":"901","rank":1,"title":"待播甲","cover":"https:\/\/p.example.invalid\/u1.jpg","reservationOnly":true,"tags":["甜宠","都市"],"expectedPublishText":"预计12月15日上线","subscribeText":"12.3万人预约"},{"id":"902","seriesId":"902","rank":2,"title":"已上线应过滤","reservationOnly":false},{"id":"901","seriesId":"901","rank":3,"title":"重复过滤","reservationOnly":true}],"pagination":{"pageNum":1,"totalPages":3}}}}};</script></html>"#
+        let upcoming = try WebsiteCatalog.parseUpcomingRank(upcomingHTML, page: 1)
+        precondition(upcoming.entries.map(\.id) == ["901"] && upcoming.entries[0].drama.title == "待播甲" && upcoming.entries[0].drama.coverURL == "https://p.example.invalid/u1.jpg")
+        precondition(upcoming.entries[0].tags == ["甜宠", "都市"] && upcoming.entries[0].expectedPublishText == "预计12月15日上线" && upcoming.entries[0].subscribeText == "12.3万人预约" && upcoming.totalPages == 3)
+        let tomorrowStamp = parseScheduleTearOff("预计明天10:00上线")
+        let dateStamp = parseScheduleTearOff("预计12月5日上线")
+        let isoStamp = parseScheduleTearOff("2026-09-08")
+        let fallbackStamp = parseScheduleTearOff("")
+        precondition(tomorrowStamp == ("即将", "明日") && dateStamp == ("12月", "05") && isoStamp == ("9月", "08") && fallbackStamp == ("排期", "待定"))
+        precondition(DramaAPI.hasTodayTag(["sub_title_list": [["content": "甜宠"], ["content": "今日上新"]]]))
+        precondition(!DramaAPI.hasTodayTag(["sub_title_list": [["content": "甜宠"]]]))
         precondition(WebsiteCatalog.parseSuggestions(["suggest_list": (1...12).map { ["name": "剧\($0)"] }]).count == 8)
         precondition(WebsiteCatalog.parseSuggestions(["suggest_list": [["name":"甲"],["display_words":["乙"]],["name":"甲"],["name":" "]]]) == ["甲","乙"])
-        print("PASS: website boards and suggestions.")
+        print("PASS: website boards, upcoming rank, schedule stamps and suggestions.")
         // Signed playback: the full GetVideoModelRequest query, the registered identity in the query and the official
         // player's version and headers; object/string model, rejection of unusable replies.
         let identity = RegisteredIdentity(deviceID: "9999999999999999999", installID: "9999999999999999998", cdid: "offline", appDeviceCookie: "install_id=1; ttreq=2")
@@ -774,7 +950,14 @@ import JavaScriptCore
         precondition(SeriesMetricFormat.heatDisplay(hotScore: 0, heatText: "612万热度") == "612万")
         precondition(DramaAPI.heatText(from: ["series_sub_title_list": ["都市", "红果热度值8480万"]]) == "红果热度值8480万")
         precondition(DramaAPI.heatText(from: ["series_sub_title_list": ["完结", "全 80 集"]]) == "")
-        print("PASS: detail metrics formatting (heat/favorites compactWan and subtitle heat extraction).")
+        precondition(SeriesMetricFormat.railCount(0, fallback: "收藏") == "收藏")
+        precondition(SeriesMetricFormat.railCount(-3, fallback: "评论") == "评论")
+        precondition(SeriesMetricFormat.railCount(856, fallback: "评论") == "856")
+        precondition(SeriesMetricFormat.railCount(10_000, fallback: "收藏") == "1万")
+        precondition(SeriesMetricFormat.railCount(59_100, fallback: "收藏") == "5.9万")
+        precondition(SeriesMetricFormat.railCount(100_000_000, fallback: "收藏") == "1亿")
+        precondition(SeriesMetricFormat.railCount(124_000_000, fallback: "收藏") == "1.2亿")
+        print("PASS: detail metrics formatting (heat/favorites compactWan, rail counts and subtitle heat extraction).")
         try await playbackRecoveryChecks(resources: resources)
         print("PASS: 4 original Node signing vectors; exact 20/30-digit IDs; numeric-token parsing; binary/gzip body digest; URL spaces; cancelled query rejects before HTTP.")
     }
@@ -796,7 +979,7 @@ private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
         switch number {
         case 1: body = #"{"code":0,"data":{}}"#
         case 2:
-            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"video_list":[{"vid":18446744073709551615,"vid_index":2},{"vid":"1234","vid_index":1}]}}}}"#
+            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"followed_cnt":59100,"video_list":[{"vid":18446744073709551615,"vid_index":2,"comment_count":12500},{"vid":"1234","vid_index":1,"comment_count":856}]}}}}"#
         case 3: body = #"{"code":110001}"#
         case 4: body = #"{"code":0,"search_tabs":[{"data":[],"has_more":false}]}"#
         case 5...7: body = #"{"code":0,"data":{}}"#
@@ -817,6 +1000,7 @@ private func checkCatalogue(resources: URL) async throws {
     let result = try await api.detail(drama: drama("123"))
     precondition(result.drama.title == "测试剧" && result.drama.summary == "简介" && result.drama.episodeCount == 2)
     precondition(result.episodes.map(\.id) == ["1234", "18446744073709551615"])
+    precondition(result.favorites == 59_100 && result.episodes.map(\.commentCount) == [856, 12_500])
     _ = try await api.detail(drama: drama("123")) // Successful response is cached.
     do {
         _ = try await api.detail(drama: drama("456"))

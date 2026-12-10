@@ -12,8 +12,18 @@ final class UpdateService: ObservableObject {
     @Published var checksOnLaunch: Bool {
         didSet { UserDefaults.standard.set(checksOnLaunch, forKey: "updates.checkOnLaunch") }
     }
+    @Published var includeBeta: Bool {
+        didSet {
+            UserDefaults.standard.set(includeBeta, forKey: "updates.includeBeta")
+            if !includeBeta && manifestIsBeta && phase != .downloading {
+                discardFile()
+                manifest = nil; manifestIsBeta = false; usedRoute = nil; phase = .idle; message = Self.idleMessage
+            }
+        }
+    }
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var manifest: UpdateManifest?
+    @Published private(set) var manifestIsBeta = false
     @Published private(set) var message = UpdateService.idleMessage
     private static let idleMessage = "点按“检查更新”获取最新版本。"
     @Published private(set) var progress: Double = 0
@@ -47,6 +57,7 @@ final class UpdateService: ObservableObject {
         systemVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
         route = UpdateRoute(rawValue: UserDefaults.standard.string(forKey: "updates.route") ?? "automatic") ?? .automatic
         checksOnLaunch = UserDefaults.standard.object(forKey: "updates.checkOnLaunch") as? Bool ?? true
+        includeBeta = UserDefaults.standard.bool(forKey: "updates.includeBeta")
         directory = Self.cacheDirectory
         // The updater owns this folder; partial or previous-launch downloads are never offered as verified.
         if let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
@@ -56,34 +67,111 @@ final class UpdateService: ObservableObject {
     func check() {
         guard !busy else { return }
         discardFile()
-        manifest = nil; usedRoute = nil; phase = .checking; message = "正在检查更新…"
+        manifest = nil; manifestIsBeta = false; usedRoute = nil; phase = .checking; message = "正在检查更新…"
         let ticket = UUID(); generation = ticket
-        let routes = route.candidates
+        let selectedRoute = route
+        let checkBeta = includeBeta
+        let routes = selectedRoute.candidates
         operation = Task { [weak self] in
             guard let self else { return }
-            var failure: Error = UpdateError.network
+            let betaTask: Task<(UpdateManifest, UpdateRoute)?, Error>? = checkBeta ? Task {
+                try await Self.fetchBetaManifest(route: selectedRoute)
+            } : nil
+
+            var stableResult: Result<(UpdateManifest, UpdateRoute), Error> = .failure(UpdateError.network)
             for (index, line) in routes.enumerated() {
-                guard !Task.isCancelled, ticket == self.generation else { return }
+                guard !Task.isCancelled, ticket == self.generation else { betaTask?.cancel(); return }
                 if index > 0 { self.message = "上一条线路未完成检查，正在尝试\(line.title)…" }
                 do {
                     let transfer = UpdateTransfer(address: line.manifestURL, target: .manifest)
                     guard case .manifest(let data) = try await transfer.run() else { throw UpdateError.invalidManifest }
-                    let manifest = try UpdateRules.decode(data)
-                    try Task.checkCancellation()
-                    guard ticket == self.generation else { return }
-                    self.manifest = manifest; self.usedRoute = line; self.operation = nil
-                    if !UpdateRules.supports(manifest.minimumOSVersion, systemVersion: self.systemVersion) {
-                        self.phase = .unsupported; self.message = "最新版本需要 iOS \(manifest.minimumOSVersion)，当前为 iOS \(self.systemVersion)。"
-                    } else if UpdateRules.isNewer(version: manifest.version, build: manifest.build, currentVersion: self.currentVersion, currentBuild: self.currentBuild) {
-                        self.phase = .available; self.message = "发现新版本 \(manifest.version)（\(manifest.build)）。"
-                    } else { self.phase = .current; self.message = "当前已是最新版本。" }
-                    return
-                } catch is CancellationError { return }
-                catch { failure = error }
+                    let decoded = try UpdateRules.decode(data)
+                    stableResult = .success((decoded, line))
+                    break
+                } catch is CancellationError { betaTask?.cancel(); return }
+                catch { stableResult = .failure(error) }
             }
-            guard ticket == self.generation else { return }
-            self.phase = .failed; self.message = self.safeMessage(failure); self.operation = nil
+
+            var betaCandidate: (UpdateManifest, UpdateRoute)?
+            var betaFailed = false
+            if let betaTask {
+                do { betaCandidate = try await betaTask.value }
+                catch is CancellationError { return }
+                catch { betaFailed = true }
+            }
+
+            try? Task.checkCancellation()
+            guard !Task.isCancelled, ticket == self.generation else { return }
+
+            let stable = try? stableResult.get()
+            let chosenBeta: (UpdateManifest, UpdateRoute)? = betaCandidate.flatMap { candidate in
+                let m = candidate.0
+                let newerThanInstalled = UpdateRules.isNewer(version: m.version, build: m.build, currentVersion: self.currentVersion, currentBuild: self.currentBuild)
+                let supported = UpdateRules.supports(m.minimumOSVersion, systemVersion: self.systemVersion)
+                guard newerThanInstalled && supported else { return nil }
+                if let stableManifest = stable?.0,
+                   UpdateRules.supports(stableManifest.minimumOSVersion, systemVersion: self.systemVersion),
+                   !UpdateRules.isNewer(version: m.version, build: m.build, currentVersion: stableManifest.version, currentBuild: stableManifest.build) {
+                    return nil
+                }
+                return candidate
+            }
+
+            if let (betaManifest, betaRoute) = chosenBeta {
+                self.manifest = betaManifest; self.manifestIsBeta = true; self.usedRoute = betaRoute; self.operation = nil
+                self.phase = .available; self.message = "发现 Beta 版本 \(betaManifest.version)（\(betaManifest.build)）。"
+                return
+            }
+
+            switch stableResult {
+            case .success(let (stableManifest, stableRoute)):
+                self.manifest = stableManifest; self.manifestIsBeta = false; self.usedRoute = stableRoute; self.operation = nil
+                if !UpdateRules.supports(stableManifest.minimumOSVersion, systemVersion: self.systemVersion) {
+                    self.phase = .unsupported; self.message = "最新版本需要 iOS \(stableManifest.minimumOSVersion)，当前为 iOS \(self.systemVersion)。"
+                } else if UpdateRules.isNewer(version: stableManifest.version, build: stableManifest.build, currentVersion: self.currentVersion, currentBuild: self.currentBuild) {
+                    self.phase = .available; self.message = "发现新版本 \(stableManifest.version)（\(stableManifest.build)）。"
+                } else if betaFailed {
+                    self.phase = .current; self.message = "当前已是最新正式版本，暂时无法检查 Beta 更新。"
+                } else {
+                    self.phase = .current; self.message = "当前已是最新版本。"
+                }
+            case .failure(let error):
+                self.phase = .failed; self.message = self.safeMessage(error); self.operation = nil
+            }
         }
+    }
+
+    private static func fetchBetaManifest(route: UpdateRoute) async throws -> (UpdateManifest, UpdateRoute)? {
+        var listError: Error = UpdateError.network
+        var resolvedTag: String?
+        for entry in UpdateRules.betaReleaseListRoutes(for: route) {
+            try Task.checkCancellation()
+            do {
+                let transfer = UpdateTransfer(address: entry.url, target: .betaReleaseList)
+                guard case .manifest(let data) = try await transfer.run() else { throw UpdateError.invalidManifest }
+                resolvedTag = try UpdateRules.newestBetaTag(from: data)
+                listError = UpdateError.noRelease
+                break
+            } catch is CancellationError { throw CancellationError() }
+            catch { listError = error }
+        }
+        guard let tag = resolvedTag else {
+            if case UpdateError.noRelease = listError { return nil }
+            throw listError
+        }
+        var manifestError: Error = UpdateError.network
+        for line in route.candidates {
+            try Task.checkCancellation()
+            guard let url = UpdateRules.betaManifestURL(tag: tag, route: line) else { continue }
+            do {
+                let transfer = UpdateTransfer(address: url, target: .betaManifest(tag: tag))
+                guard case .manifest(let data) = try await transfer.run() else { throw UpdateError.invalidManifest }
+                let decoded = try UpdateRules.decode(data, expectedTag: tag)
+                return (decoded, line)
+            } catch is CancellationError { throw CancellationError() }
+            catch { manifestError = error }
+        }
+        throw manifestError
     }
     /// Quiet launch check: returns a newer, installable release the user has not ignored. Failures stay silent and leave the manual page idle.
     func checkOnLaunch() async -> UpdateManifest? {

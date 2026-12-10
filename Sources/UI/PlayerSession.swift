@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 #if os(iOS)
 import MediaPlayer
+import UIKit
 #endif
 
 extension Notification.Name {
@@ -74,6 +75,7 @@ final class PlayerSession: ObservableObject {
     /// Set by the player screen: manual episode changes slide like a page instead of cutting. Cleared on stop to break the cycle.
     var onSlide: (@MainActor (Int) -> Void)?
     private let initialPosition: Double
+    private let onClose: (@MainActor (LibraryEntry) -> Void)?
     private let accountToken: UUID
     private let historyOwner: String?
     private var historyStore: LibraryStore? {
@@ -88,6 +90,7 @@ final class PlayerSession: ObservableObject {
     init(request: PlaybackRequest, app: AppModel) {
         detail = request.detail; index = request.index; initialPosition = request.position
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
+        onClose = request.onClose
         accountToken = AccountService.shared.playbackToken
         historyOwner = AccountService.shared.historyOwner
         sleepTimer.isActivelyPlaying = { [weak self] in
@@ -326,7 +329,7 @@ final class PlayerSession: ObservableObject {
                         return
                     }
                     if length.isFinite && length > 0 { self.duration = length }
-                    if status == .readyToPlay, self.surfaceDisplayed, (self.isPlaying || !self.desiredAutoPlay) {
+                    if status == .readyToPlay, (self.surfaceDisplayed || self.pictureInPicture || self.app.backgroundPlayback), (self.isPlaying || !self.desiredAutoPlay) {
                         self.firstFrame(ticket: ticket)
                     }
                 }
@@ -631,6 +634,14 @@ final class PlayerSession: ObservableObject {
         updateNowPlayingInfo()
     }
 
+    private var isAppBackgrounded: Bool {
+        #if os(iOS)
+        return UIApplication.shared.applicationState == .background
+        #else
+        return false
+        #endif
+    }
+
     /// After the last episode, continues with the next season when it is on line and autoplay is on.
     private func advanceSeason() async {
         guard let works = try? await DramaAPI.shared.related(id: detail.drama.id), let next = RelatedWorks.nextSeason(works), !stopped, finished else { return }
@@ -639,7 +650,7 @@ final class PlayerSession: ObservableObject {
             guard !stopped, finished else { return }
             endMessage = "已播完最后一集，\(next.season)\(release.isEmpty ? "待上线" : release)，可在详情页预约"
         }
-        else if app.autoNext { app.play(next.drama) }
+        else if app.autoNext && (!isAppBackgrounded || !app.backgroundPlayback) { app.play(next.drama) }
         else { endMessage = "已播完最后一集，\(next.season)可在详情页观看" }
     }
 
@@ -728,10 +739,14 @@ final class PlayerSession: ObservableObject {
         warmURL = nil; warmDefinition = ""; warmEpisodeID = nil; warmQuality = ""
     }
 
+    private var currentPlaybackPosition: Double {
+        let value = rendered ? (activeItem?.currentTime().seconds ?? position) : position
+        return value.isFinite ? max(0, value) : position
+    }
+
     private func saveProgress(flush: Bool = false) {
         guard rendered, !finished else { return }
-        let value = activeItem?.currentTime().seconds ?? position
-        let current = value.isFinite ? max(0, value) : position
+        let current = currentPlaybackPosition
         if let historyStore {
             historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current)
             if flush { historyStore.flush() }
@@ -774,7 +789,10 @@ final class PlayerSession: ObservableObject {
 
     func stop() {
         guard !stopped else { return }
+        // The queue can advance before its observation reaches the main actor.
+        if let queuedItem, queuePlayer?.currentItem === queuedItem { adoptQueuedNext() }
         saveProgress(flush: true)
+        let closingPosition = finished ? 0 : currentPlaybackPosition
         stopped = true; onSlide = nil; resumeAfterGesture = false
         sleepTimer.stop()
         teardownRemoteCommands()
@@ -784,6 +802,10 @@ final class PlayerSession: ObservableObject {
         playID = UUID()
         releasePlayer()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if let onClose, historyOwner == AccountService.shared.historyOwner, accountToken == AccountService.shared.playbackToken {
+            onClose(LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
+                                 position: closingPosition, updatedAt: Date(), completed: finished))
+        }
     }
 
     private func setupRemoteCommands() {

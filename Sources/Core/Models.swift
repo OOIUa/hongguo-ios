@@ -7,12 +7,78 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
     let coverURL: String
     let summary: String
     let episodeCount: Int
+    var firstEpisodeVID: String = ""
+    var commentCount: Int64 = 0
+
+    init(id: String, title: String, coverURL: String, summary: String, episodeCount: Int, firstEpisodeVID: String = "", commentCount: Int64 = 0) {
+        self.id = id
+        self.title = title
+        self.coverURL = coverURL
+        self.summary = summary
+        self.episodeCount = episodeCount
+        self.firstEpisodeVID = firstEpisodeVID
+        self.commentCount = max(0, commentCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, coverURL, summary, episodeCount, firstEpisodeVID, commentCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        title = try fields.decode(String.self, forKey: .title)
+        coverURL = try fields.decode(String.self, forKey: .coverURL)
+        summary = try fields.decode(String.self, forKey: .summary)
+        episodeCount = try fields.decode(Int.self, forKey: .episodeCount)
+        firstEpisodeVID = try fields.decodeIfPresent(String.self, forKey: .firstEpisodeVID) ?? ""
+        commentCount = max(0, try fields.decodeIfPresent(Int64.self, forKey: .commentCount) ?? 0)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(title, forKey: .title)
+        try fields.encode(coverURL, forKey: .coverURL)
+        try fields.encode(summary, forKey: .summary)
+        try fields.encode(episodeCount, forKey: .episodeCount)
+        if !firstEpisodeVID.isEmpty { try fields.encode(firstEpisodeVID, forKey: .firstEpisodeVID) }
+        if commentCount > 0 { try fields.encode(commentCount, forKey: .commentCount) }
+    }
 }
 
 struct Episode: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let index: Int
     let title: String
+    var commentCount: Int64 = 0
+
+    init(id: String, index: Int, title: String, commentCount: Int64 = 0) {
+        self.id = id
+        self.index = index
+        self.title = title
+        self.commentCount = max(0, commentCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, index, title, commentCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        index = try fields.decode(Int.self, forKey: .index)
+        title = try fields.decode(String.self, forKey: .title)
+        commentCount = max(0, try fields.decodeIfPresent(Int64.self, forKey: .commentCount) ?? 0)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(index, forKey: .index)
+        try fields.encode(title, forKey: .title)
+        if commentCount > 0 { try fields.encode(commentCount, forKey: .commentCount) }
+    }
 }
 
 /// One entry of the cast list from the upstream detail payload (`video_data.celebrities`).
@@ -54,6 +120,20 @@ enum SeriesMetricFormat {
         if text.hasPrefix("红果热度值") { text = String(text.dropFirst("红果热度值".count)) }
         if text.hasSuffix("热度") { text = String(text.dropLast("热度".count)) }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Compact count formatter for vertical action rails (e.g. `856`, `5.9万`, `1.2亿`); falls back when unavailable.
+    static func railCount(_ count: Int64, fallback: String) -> String {
+        guard count > 0 else { return fallback }
+        if count >= 100_000_000 {
+            let tenths = (count + 5_000_000) / 10_000_000
+            return tenths % 10 == 0 ? "\(tenths / 10)亿" : "\(tenths / 10).\(tenths % 10)亿"
+        }
+        if count >= 10_000 {
+            let tenths = (count + 500) / 1_000
+            return tenths % 10 == 0 ? "\(tenths / 10)万" : "\(tenths / 10).\(tenths % 10)万"
+        }
+        return "\(count)"
     }
 }
 
@@ -135,7 +215,7 @@ enum PlaybackQuality {
     }
 }
 
-/// Configurable action for left or right vertical swipe during landscape full-screen playback.
+/// Configurable action for a vertical swipe in a landscape playback region.
 enum LandscapeVerticalGesture: String, CaseIterable, Identifiable, Codable, Sendable {
     case brightness
     case volume
@@ -180,27 +260,35 @@ enum LandscapeHorizontalGesture: String, CaseIterable, Identifiable, Codable, Se
 /// Persisted landscape full-screen gesture assignments; portrait keeps vertical episode paging untouched.
 struct PlayerGestureSettings: Equatable, Sendable {
     var leftVertical: LandscapeVerticalGesture = .brightness
+    var middleVertical: LandscapeVerticalGesture = .switchEpisode
     var rightVertical: LandscapeVerticalGesture = .volume
     var horizontal: LandscapeHorizontalGesture = .seek
 
     static let leftVerticalKey = "playerGestureLeftVertical"
+    static let middleVerticalKey = "playerGestureMiddleVertical"
     static let rightVerticalKey = "playerGestureRightVertical"
     static let horizontalKey = "playerGestureHorizontal"
 
     var hasAnyEnabled: Bool {
-        leftVertical != .none || rightVertical != .none || horizontal != .none
+        leftVertical != .none || middleVertical != .none || rightVertical != .none || horizontal != .none
     }
 
     static func load(from defaults: UserDefaults) -> PlayerGestureSettings {
-        PlayerGestureSettings(
-            leftVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: leftVerticalKey), default: .brightness),
-            rightVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: rightVerticalKey), default: .volume),
+        let left = LandscapeVerticalGesture.fromStored(defaults.string(forKey: leftVerticalKey), default: .brightness)
+        let right = LandscapeVerticalGesture.fromStored(defaults.string(forKey: rightVerticalKey), default: .volume)
+        // Preserve the choice to disable vertical swipes in installations that only had two regions.
+        let middleDefault: LandscapeVerticalGesture = left == .none && right == .none ? .none : .switchEpisode
+        return PlayerGestureSettings(
+            leftVertical: left,
+            middleVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: middleVerticalKey), default: middleDefault),
+            rightVertical: right,
             horizontal: LandscapeHorizontalGesture.fromStored(defaults.string(forKey: horizontalKey), default: .seek)
         )
     }
 
     func store(in defaults: UserDefaults) {
         defaults.set(leftVertical.rawValue, forKey: Self.leftVerticalKey)
+        defaults.set(middleVertical.rawValue, forKey: Self.middleVerticalKey)
         defaults.set(rightVertical.rawValue, forKey: Self.rightVerticalKey)
         defaults.set(horizontal.rawValue, forKey: Self.horizontalKey)
     }
@@ -216,6 +304,26 @@ enum LandscapeGestureKind: Equatable, Sendable {
 
 /// Pure gesture arbitration and scaling math shared between UIKit gesture handling and offline tests.
 enum PlayerGestureRules {
+    enum PortraitSeekRelease: Equatable, Sendable {
+        case commitSeek
+        case cancelSeek
+        case switchEpisode(Int)
+    }
+
+    /// Mirrors Android `PlayerInteractionLayer` portrait sideways-seek release arbitration:
+    /// a drag that turns into a clear vertical swipe cancels seek and switches episodes; an ambiguous diagonal cancels seek.
+    static func portraitSeekOutcome(dx: Double, dy: Double, height: Double, seekSlop: Double = 32) -> PortraitSeekRelease {
+        let absX = abs(dx)
+        let absY = abs(dy)
+        if absY >= max(seekSlop, height / 8.0), absY >= absX * 1.5 {
+            return .switchEpisode(dy < 0 ? 1 : -1)
+        }
+        if absX > 0, absX >= absY * 1.3 {
+            return .commitSeek
+        }
+        return .cancelSeek
+    }
+
     static func episodeDirection(translation: Double, velocity: Double, height: Double) -> Int {
         guard height > 0 else { return 0 }
         let projected = translation + velocity * 0.18
@@ -260,7 +368,11 @@ enum PlayerGestureRules {
     ) -> LandscapeGestureKind? {
         guard width > 0 else { return nil }
         if abs(dy) >= abs(dx) {
-            let action = downX < width * 0.5 ? settings.leftVertical : settings.rightVertical
+            let boundary = width / 3
+            let action: LandscapeVerticalGesture
+            if downX < boundary { action = settings.leftVertical }
+            else if downX < boundary * 2 { action = settings.middleVertical }
+            else { action = settings.rightVertical }
             switch action {
             case .brightness: return .brightness
             case .volume: return .volume

@@ -11,6 +11,8 @@ enum UpdateTransferResult {
 final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     enum Target {
         case manifest
+        case betaReleaseList
+        case betaManifest(tag: String)
         case ipa(destination: URL, official: URL, size: Int, sha256: String)
     }
     private let address: URL
@@ -35,13 +37,21 @@ final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         self.address = address; self.target = target; self.progress = progress; self.testConfiguration = configuration
     }
     private var limit: Int64 {
-        switch target { case .manifest: return Int64(UpdateRules.maximumManifestBytes); case .ipa(_, _, let size, _): return Int64(size) }
+        switch target {
+        case .manifest, .betaManifest: return Int64(UpdateRules.maximumManifestBytes)
+        case .betaReleaseList: return Int64(UpdateRules.maximumReleasesBytes)
+        case .ipa(_, _, let size, _): return Int64(size)
+        }
     }
     func run() async throws -> UpdateTransferResult {
         try Task.checkCancellation()
         switch target {
         case .manifest:
-            guard [UpdateRoute.github, .ghProxy, .ghfast].contains(where: { $0.manifestURL.absoluteString == address.absoluteString }) else { throw UpdateError.invalidAddress }
+            guard UpdateRoute.concreteRoutes.contains(where: { $0.manifestURL.absoluteString == address.absoluteString }) else { throw UpdateError.invalidAddress }
+        case .betaReleaseList:
+            guard UpdateRules.allowsBetaReleaseListURL(address) else { throw UpdateError.invalidAddress }
+        case .betaManifest(let tag):
+            guard UpdateRules.allowsBetaManifestRedirect(address, initial: address, tag: tag) else { throw UpdateError.invalidAddress }
         case .ipa(_, let official, let size, let hash):
             guard size > 0, size <= UpdateRules.maximumIPABytes, UpdateRules.validSHA256(hash) else { throw UpdateError.invalidManifest }
             guard UpdateRules.allowsAssetRedirect(address, initial: address, official: official) else { throw UpdateError.invalidAddress }
@@ -80,6 +90,8 @@ final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         let allowed: Bool
         switch target {
         case .manifest: allowed = UpdateRules.allowsManifestRedirect(next, initial: address)
+        case .betaReleaseList: allowed = false
+        case .betaManifest(let tag): allowed = UpdateRules.allowsBetaManifestRedirect(next, initial: address, tag: tag)
         case .ipa(_, let official, _, _): allowed = UpdateRules.allowsAssetRedirect(next, initial: address, official: official)
         }
         guard allowed else { failure = UpdateError.invalidAddress; completionHandler(nil); return }
@@ -107,7 +119,9 @@ final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             completionHandler(.allow)
         } catch { failure = UpdateError.storage; completionHandler(.cancel) }
     }
-    private var targetIsManifest: Bool { if case .manifest = target { return true }; return false }
+    private var targetIsManifest: Bool {
+        switch target { case .manifest, .betaReleaseList, .betaManifest: return true; case .ipa: return false }
+    }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard failure == nil else { return }
         received += Int64(data.count)
@@ -131,7 +145,7 @@ final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         if let failure { finish(.failure(failure)); return }
         if error != nil { finish(.failure(UpdateError.network)); return }
         switch target {
-        case .manifest:
+        case .manifest, .betaReleaseList, .betaManifest:
             finish(.success(.manifest(bytes)))
         case .ipa(let destination, _, let size, let expectedHash):
             guard received == Int64(size) else { finish(.failure(UpdateError.wrongSize)); return }

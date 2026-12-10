@@ -157,7 +157,7 @@ struct AccountView: View {
             }
             if !account.authenticated {
                 AccountLoginMethods(login: webLogin, disabled: account.busy, openWebsite: { webLogin.cancel(); showLogin = true },
-                                    completedPhone: { phone in Task { await account.importCookie(phone.cookie, source: "APP", deviceID: phone.deviceID, installID: phone.installID); webLogin.clearProgress() } }) { cookie in Task { await account.importCookie(cookie); webLogin.clearProgress() } }
+                                    completedPhone: { credentials in Task { await account.importCredentials(credentials); webLogin.clearProgress() } }) { cookie in Task { await account.importCookie(cookie); webLogin.clearProgress() } }
             }
             Section {
                 Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy)
@@ -341,17 +341,26 @@ final class WebLoginModel: ObservableObject {
     }
     func sendSMS(_ phone: String) {
         guard !busy, Date() >= retryAt else { return }
-        retryAt = Date().addingTimeInterval(60); startSMSCountdown()
-        let session = phoneLogin ?? AppPhoneLogin(profile: PlaybackRegistration.deviceProfile) { base, query, body, device in
-            let signed = try await ProtocolSigner.shared.signedRequest(baseURL: base, query: query, body: body, device: device)
-            return (signed.url, signed.headers)
-        }
-        phoneLogin = session
         busy = true; message = nil; needsWebsite = false
         task = Task { [weak self] in
             do {
+                guard let self else { return }
+                let session: AppPhoneLogin
+                if let existing = self.phoneLogin {
+                    session = existing
+                } else {
+                    let identity = try await AccountService.smsDevice()
+                    try Task.checkCancellation()
+                    session = AppPhoneLogin(identity: identity) { base, query, body, device in
+                        let signed = try await ProtocolSigner.shared.signedRequest(baseURL: base, query: query, body: body, device: device)
+                        return (signed.url, signed.headers)
+                    }
+                    self.phoneLogin = session
+                }
+                try Task.checkCancellation()
+                self.retryAt = Date().addingTimeInterval(60); self.startSMSCountdown()
                 let sent = try await session.send(phone)
-                guard let self, !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }
                 self.busy = false; self.phoneStep = .codeSent; self.phoneMasked = sent.masked
                 self.retryAt = max(self.retryAt, Date().addingTimeInterval(TimeInterval(sent.retry))); self.startSMSCountdown()
             } catch is CancellationError {
@@ -362,7 +371,7 @@ final class WebLoginModel: ObservableObject {
             }
         }
     }
-    func verifySMS(_ code: String, onSuccess: @escaping (AppPhoneCredentials) -> Void) {
+    func verifySMS(_ code: String, onSuccess: @escaping (AccountCredentials) -> Void) {
         guard !busy, let session = phoneLogin else { return }
         busy = true; message = nil
         task = Task { [weak self] in
@@ -413,7 +422,7 @@ private struct AccountLoginMethods: View {
     @ObservedObject var login: WebLoginModel
     let disabled: Bool
     let openWebsite: () -> Void
-    let completedPhone: (AppPhoneCredentials) -> Void
+    let completedPhone: (AccountCredentials) -> Void
     let completed: (String) -> Void
     @EnvironmentObject private var model: AppModel
     @State private var method = LoginMethod.phone

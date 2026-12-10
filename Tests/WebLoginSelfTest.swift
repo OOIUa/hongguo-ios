@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Offline only: mirrors hongguo-android AccountProtocolTest WebLogin cases with a scripted URLProtocol.
 import Foundation
+import CryptoKit
 
 final class ScriptedProtocol: URLProtocol {
     struct Reply { var status = 200; var headers: [String: String] = [:]; var body = "" }
@@ -123,19 +124,26 @@ struct WebLoginSelfTest {
         try await fails("sms-expired", containing: "会话已失效") { _ = try await session.send("13800138000") }; pass()
 
         // App passport SMS channel.
+        let deviceIdentity = AccountDeviceIdentity(deviceID: "7012345678901234", installID: "8012345678901234", profile: [
+            "device_type": "OfflinePhone", "cdid": "account-cdid", "openudid": "account-openudid",
+            "clientudid": "account-clientudid", "apk_first_install_time": "1800000000000"
+        ], appDeviceCookie: "install_id=8012345678901234; ttreq=registered-ttreq; sessionid=should-not-override")
         func appLogin() -> AppPhoneLogin {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [ScriptedProtocol.self]
-            return AppPhoneLogin(base: URL(string: "https://passport.test/")!, profile: ["device_type": "OfflinePhone"], configuration: configuration) { base, query, body, device in
-                precondition(device["device_id"] == AppPhoneLogin.deviceID && device["iid"] == AppPhoneLogin.installID && device["version_code"] == "73932")
+            return AppPhoneLogin(base: URL(string: "https://passport.test/")!, identity: deviceIdentity, configuration: configuration) { base, query, body, device in
+                precondition(device["device_id"] == deviceIdentity.deviceID && device["iid"] == deviceIdentity.installID && device["version_code"] == "73932")
+                for (name, value) in deviceIdentity.profile { precondition(device[name] == value) }
                 var components = URLComponents(string: base)!
                 components.queryItems = query.map { URLQueryItem(name: $0[0], value: $0[1]) }
                 return (components.url!, ["x-gorgon": "signed"])
             }
         }
-        let codeSent = json(#"{"message":"success","data":{"mobile":"138******00","retry_time":45,"mobile_ticket":"tk1"}}"#, ["Set-Cookie": "passport_csrf_token=x; Path=/"])
+        let codeSent = json(#"{"message":"success","data":{"mobile":"138******00","retry_time":45,"mobile_ticket":"tk1"}}"#, ["Set-Cookie": "sessionid=send-stage-cookie; Path=/"])
         let error = { (code: Int) in json("{\"message\":\"error\",\"data\":{\"error_code\":\(code),\"description\":\"raw-secret\"}}") }
-        ScriptedProtocol.reset([codeSent, json(#"{"message":"success","data":{}}"#, ["Set-Cookie": "sessionid=abc; Path=/"])])
+        let loginResponse = json(#"{"message":"success","data":{}}"#,
+                                 ["Set-Cookie": "sessionid=abc; Path=/, sessionid_ss=abc-secure; Path=/, passport_csrf_token=verification-only; Path=/"])
+        ScriptedProtocol.reset([codeSent, loginResponse])
         var phone = appLogin()
         let phoneSent = try await phone.send("138 0013-8000")
         try check(phoneSent.masked == "138****8000" && phoneSent.retry == 45, "passport-sent"); pass()
@@ -144,9 +152,16 @@ struct WebLoginSelfTest {
         try check(ScriptedProtocol.requests[0].httpMethod == "GET" && ScriptedProtocol.requests[0].url!.path == "/passport/mobile/send_code/v1", "passport-send-path"); pass()
         try check(item(sendItems, "mobile") == "13800138000" && item(sendItems, "type") == "24", "passport-mainland-number"); pass()
         try check(item(sendItems, "device_id") == nil && item(sendItems, "iid") == nil, "passport-no-device-in-query"); pass()
+        try check(item(sendItems, "openudid") == "account-openudid" && item(sendItems, "apk_first_install_time") == "1800000000000", "passport-registered-profile-in-query"); pass()
         try await fails("passport-cooldown", containing: "冷却") { _ = try await phone.send("13800138000") }; pass()
         let phoneCredentials = try await phone.verify("123456")
-        try check(phoneCredentials.cookie.contains("sessionid=abc") && phoneCredentials.deviceID == AppPhoneLogin.deviceID && phoneCredentials.installID == AppPhoneLogin.installID, "passport-credentials"); pass()
+        try check(phoneCredentials.cookie == "sessionid=abc; sessionid_ss=abc-secure" && phoneCredentials.deviceID == deviceIdentity.deviceID && phoneCredentials.installID == deviceIdentity.installID &&
+                  phoneCredentials.device == deviceIdentity.profile && phoneCredentials.appDeviceCookie == deviceIdentity.appDeviceCookie, "passport-credentials"); pass()
+        let appDevice = phoneCredentials.appDevice(base: ["device_type": "PlaybackPhone"])
+        try check(appDevice["device_id"] == deviceIdentity.deviceID && appDevice["iid"] == deviceIdentity.installID &&
+                  appDevice["device_type"] == "OfflinePhone" && appDevice["cdid"] == "account-cdid", "passport-cloud-device-binding"); pass()
+        try check(AccountCredentials.cookiePairs(phoneCredentials.appRequestCookie) == ["sessionid": "abc", "sessionid_ss": "abc-secure",
+                  "install_id": deviceIdentity.installID, "ttreq": "registered-ttreq"], "passport-cloud-cookie-binding"); pass()
         try check(ScriptedProtocol.requests.count == 2 && ScriptedProtocol.requests[1].httpMethod == "POST" && ScriptedProtocol.requests[1].url!.path == "/passport/mobile/sms_login", "passport-first-endpoint"); pass()
         try check(ScriptedProtocol.bodies[1].contains("code=123456") && ScriptedProtocol.bodies[1].contains("mobile_ticket=tk1"), "passport-form"); pass()
         try check(ScriptedProtocol.requests[1].value(forHTTPHeaderField: "Cookie") == nil, "passport-no-cookie-replay"); pass()
@@ -160,22 +175,33 @@ struct WebLoginSelfTest {
         phone = appLogin()
         do { _ = try await phone.send("13800138000"); throw HGError.message("captcha-not-reported") }
         catch let failure as WebLoginFailure { try check(failure.needsWebsite && !failure.message.contains("image-data"), "passport-captcha"); pass() }
-        // error_code 1 moves on with the latest ticket; all endpoints expired ends the attempt.
-        ScriptedProtocol.reset([codeSent, json(#"{"message":"error","data":{"error_code":1,"mobile_ticket":"tk2"}}"#), json(#"{"message":"success","data":{}}"#, ["Set-Cookie": "sessionid=abc; Path=/"])])
-        phone = appLogin(); _ = try await phone.send("13800138000"); _ = try await phone.verify("123456")
-        try check(ScriptedProtocol.requests[2].url!.path == "/passport/mobile/sms_login_only" && ScriptedProtocol.bodies[2].contains("mobile_ticket=tk2"), "passport-next-endpoint-latest-ticket"); pass()
-        ScriptedProtocol.reset([codeSent, error(1), error(1), error(1), error(1), error(1)])
+        // Closed and rejected sessions stop after a single verification request.
+        ScriptedProtocol.reset([codeSent, error(1)])
         phone = appLogin(); _ = try await phone.send("13800138000")
         try await fails("passport-all-expired", containing: "会话已失效") { _ = try await phone.verify("123456") }; pass()
-        try check(ScriptedProtocol.requests.count == 6, "passport-five-endpoints"); pass()
+        try check(ScriptedProtocol.requests.count == 2, "passport-expired-one-endpoint"); pass()
         try await fails("passport-attempt-ended", containing: "重新获取") { _ = try await phone.verify("654321") }; pass()
+        ScriptedProtocol.reset([codeSent, json(#"{"message":"success","data":{"error_code":2046}}"#, ["Set-Cookie": "sessionid=rejected; Path=/"])])
+        phone = appLogin(); _ = try await phone.send("13800138000")
+        try await fails("passport-device-rejection", containing: "2046") { _ = try await phone.verify("123456") }; pass()
+        try await fails("passport-device-rejection-ended", containing: "重新获取") { _ = try await phone.verify("654321") }; pass()
+        try check(ScriptedProtocol.requests.count == 2, "passport-device-rejection-one-endpoint"); pass()
+        ScriptedProtocol.reset([codeSent, json(#"{"message":"success","data":{"verify_center_decision_conf":{}}}"#, ["Set-Cookie": "sessionid=challenged; Path=/"])])
+        phone = appLogin(); _ = try await phone.send("13800138000")
+        do { _ = try await phone.verify("123456"); throw HGError.message("verify-slider-not-reported") }
+        catch let failure as WebLoginFailure { try check(failure.needsWebsite && !failure.canRetryCode, "passport-verify-slider-stops"); pass() }
+        try check(ScriptedProtocol.requests.count == 2, "passport-slider-one-endpoint"); pass()
+        ScriptedProtocol.reset([codeSent, json(#"{"message":"success","data":{}}"#)])
+        phone = appLogin(); _ = try await phone.send("13800138000")
+        try await fails("passport-no-session-from-send", containing: "没有下发登录态") { _ = try await phone.verify("123456") }; pass()
         // A wrong code stops at once, allows only a different code; 1203 ends the attempt.
-        ScriptedProtocol.reset([codeSent, error(1202), json(#"{"message":"success","data":{}}"#, ["Set-Cookie": "sessionid=abc; Path=/"])])
+        ScriptedProtocol.reset([codeSent, json(#"{"message":"error","data":{"error_code":1202,"mobile_ticket":"tk2"}}"#), json(#"{"message":"success","data":{}}"#, ["Set-Cookie": "sessionid=abc; Path=/"])])
         phone = appLogin(); _ = try await phone.send("13800138000")
         try await fails("passport-wrong-code", containing: "验证码有误") { _ = try await phone.verify("123456") }; pass()
         try check(ScriptedProtocol.requests.count == 2, "passport-wrong-code-stops"); pass()
         try await fails("passport-same-code", containing: "已提交过") { _ = try await phone.verify("123456") }; pass()
-        _ = try await phone.verify("654321"); pass()
+        _ = try await phone.verify("654321")
+        try check(ScriptedProtocol.requests[2].url!.path == "/passport/mobile/sms_login" && ScriptedProtocol.bodies[2].contains("mobile_ticket=tk2"), "passport-corrected-code-same-endpoint"); pass()
         ScriptedProtocol.reset([codeSent, error(1203)])
         phone = appLogin(); _ = try await phone.send("13800138000")
         try await fails("passport-too-many", containing: "错误次数过多") { _ = try await phone.verify("123456") }; pass()
@@ -186,7 +212,54 @@ struct WebLoginSelfTest {
         try await fails("passport-redirect", containing: "HTTP 302") { _ = try await phone.verify("123456") }; pass()
         try check(!ScriptedProtocol.requests.contains { $0.url?.host == "elsewhere.test" }, "passport-no-redirect-request"); pass()
 
+        let legacyJSON = #"{"cookie":"sessionid=legacy","source":"APP","deviceID":"1905892595378490","installID":"1905892595382586","device":{},"appDeviceCookie":""}"#
+        let legacy = try JSONDecoder().decode(AccountCredentials.self, from: Data(legacyJSON.utf8))
+        let reopened = try JSONDecoder().decode(AccountCredentials.self, from: JSONEncoder().encode(legacy))
+        try check(reopened.appDevice(base: appDevice)["device_id"] == legacy.deviceID && reopened.appDevice(base: appDevice)["iid"] == legacy.installID &&
+                  AccountCredentials.cookiePairs(reopened.appRequestCookie) == ["sessionid": "legacy", "install_id": legacy.installID], "legacy-session-retains-binding"); pass()
+
+        let storeDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storeDirectory) }
+        let identityFile = storeDirectory.appendingPathComponent("identity.enc")
+        let key = SymmetricKey(size: .bits256)
+        let store = AccountDeviceStore(file: identityFile) { _ in key }
+        let registration = TestRegistration(identity: deviceIdentity)
+        async let first = store.identity { try await registration.issue() }
+        async let second = store.identity { try await registration.issue() }
+        let (firstIdentity, secondIdentity) = try await (first, second)
+        let attempts = await registration.attempts
+        try check(firstIdentity == deviceIdentity && secondIdentity == deviceIdentity && attempts == 1, "device-store-single-registration"); pass()
+        let reloadedStore = AccountDeviceStore(file: identityFile) { _ in key }
+        let fromDisk = try await reloadedStore.identity { throw HGError.message("unexpected re-registration") }
+        let storedBytes = try Data(contentsOf: identityFile)
+        try check(fromDisk == deviceIdentity && storedBytes.range(of: Data(deviceIdentity.deviceID.utf8)) == nil, "device-store-encrypted-reuse"); pass()
+        let lockedStore = AccountDeviceStore(file: identityFile) { _ in throw HGError.message("账号安全存储暂不可用") }
+        try await fails("device-store-keychain-unavailable", containing: "账号安全存储暂不可用") {
+            _ = try await lockedStore.identity { throw HGError.message("unexpected re-registration") }
+        }; pass()
+        let preservedBytes = try Data(contentsOf: identityFile)
+        try check(preservedBytes == storedBytes, "device-store-keychain-failure-preserves-file"); pass()
+        let unavailableStore = AccountDeviceStore(file: storeDirectory.appendingPathComponent("locked.enc")) {
+            _ in throw HGError.message("账号安全存储暂不可用")
+        }
+        try await fails("device-store-no-registration-without-key", containing: "账号安全存储暂不可用") {
+            _ = try await unavailableStore.identity { throw HGError.message("unexpected registration") }
+        }; pass()
+
         print("PASS web login: \(cases) offline cases (phone rules, mix encoding, error codes, QR decode/expiry, redirects, CSRF, one-shot SMS codes, App passport channel)")
+    }
+}
+
+private actor TestRegistration {
+    private let identity: AccountDeviceIdentity
+    private(set) var attempts = 0
+
+    init(identity: AccountDeviceIdentity) { self.identity = identity }
+
+    func issue() async throws -> AccountDeviceIdentity {
+        attempts += 1
+        try await Task.sleep(for: .milliseconds(25))
+        return identity
     }
 }
 

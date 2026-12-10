@@ -54,9 +54,32 @@ import CryptoKit
         try rejected(["mirrors":["ghfast":"https://ghfast.top.evil.example/" + asset]], "proxy host lookalike")
         try check(manifest.assetURL(for:.ghProxy).absoluteString == "https://gh-proxy.com/" + asset, "gh-proxy asset route")
         try check(manifest.assetURL(for:.ghfast).absoluteString == "https://ghfast.top/" + asset, "ghfast asset route")
-        try check(UpdateRoute.automatic.candidates == [.github,.ghProxy,.ghfast] && UpdateRoute.ghfast.candidates == [.ghfast], "fallback order and manual route")
+        try check(manifest.assetURL(for:.ghMonlor).absoluteString == "https://gh.monlor.com/" + asset, "gh.monlor asset route")
+        try check(UpdateRoute.automatic.candidates == [.github,.ghProxy,.ghfast,.ghMonlor] && UpdateRoute.ghfast.candidates == [.ghfast], "fallback order and manual route")
         try check(UpdateRoute.ghProxy.sourceURL.absoluteString.hasSuffix("/distribution/source-cn.json"), "primary proxy source")
         try check(UpdateRoute.ghfast.sourceURL.absoluteString.hasSuffix("/distribution/source-cn-backup.json"), "backup proxy source")
+        try check(UpdateRules.validBetaTag("v0.2.1-beta.1") && !UpdateRules.validBetaTag("v0.2.1") && !UpdateRules.validBetaTag("v0.2.1-beta.0") && !UpdateRules.validBetaTag("v0.2.1-beta.1/../x"), "beta tag validation")
+        try check(UpdateRules.betaReleaseListRoutes(for: .automatic).map(\.route) == [.github, .ghProxy], "beta API routes")
+        try check(UpdateRules.betaReleaseListRoutes(for: .ghMonlor).map(\.route) == [.github, .ghProxy], "beta API fallback for asset-only proxy")
+        let releasesPayload = try JSONSerialization.data(withJSONObject: [
+            ["tag_name": "v0.2.1-beta.1", "prerelease": true, "draft": false, "published_at": "2026-12-01T10:00:00Z", "assets": [["name": "update.json"]]],
+            ["tag_name": "v0.2.1-beta.2", "prerelease": true, "draft": false, "published_at": "2026-12-02T10:00:00Z", "assets": [["name": "update.json"]]],
+            ["tag_name": "v0.2.1-beta.3", "prerelease": true, "draft": true, "published_at": "2026-12-03T10:00:00Z", "assets": [["name": "update.json"]]],
+            ["tag_name": "v0.2.1", "prerelease": false, "draft": false, "published_at": "2026-12-04T10:00:00Z", "assets": [["name": "update.json"]]],
+        ])
+        let newestBeta = try UpdateRules.newestBetaTag(from: releasesPayload)
+        try check(newestBeta == "v0.2.1-beta.2", "newest non-draft beta tag")
+        let betaAsset = "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.1-beta.2/Hongguo-iOS-0.2.1-unsigned.ipa"
+        let betaManifestData = try JSONSerialization.data(withJSONObject: base.merging([
+            "version": "0.2.1", "build": 5, "downloadURL": betaAsset, "channel": "beta",
+            "mirrors": ["gh-proxy": "https://gh-proxy.com/" + betaAsset, "ghfast": "https://ghfast.top/" + betaAsset, "gh-monlor": "https://gh.monlor.com/" + betaAsset],
+        ]) { _, r in r })
+        let decodedBeta = try UpdateRules.decode(betaManifestData, expectedTag: "v0.2.1-beta.2")
+        try check(decodedBeta.isBeta && decodedBeta.build == 5, "beta manifest with matching tag")
+        do { _ = try UpdateRules.decode(betaManifestData, expectedTag: "v0.2.1-beta.1"); throw NSError(domain: "expected-tag-mismatch", code: 4) }
+        catch UpdateError.invalidAddress { count += 1 }
+        let betaURL = UpdateRules.betaManifestURL(tag: "v0.2.1-beta.2", route: .ghMonlor)!
+        try check(UpdateRules.allowsBetaManifestRedirect(URL(string: "https://objects.githubusercontent.com/signed-beta-manifest")!, initial: betaURL, tag: "v0.2.1-beta.2"), "beta manifest CDN redirect")
         let official = URL(string:asset)!
         try check(UpdateRules.allowsAssetRedirect(URL(string:"https://release-assets.githubusercontent.com/signed-file?token=synthetic")!,initial:official,official:official), "GitHub signed CDN redirect")
         try check(!UpdateRules.allowsAssetRedirect(URL(string:"https://evil.example/file.ipa")!,initial:official,official:official), "external redirect")

@@ -36,11 +36,17 @@ struct HomeView: View {
     @StateObject private var loader = CatalogLoader()
     @State private var feed = "guess"
     @State private var guessPager: GuessPager?
+    @State private var loadedRecommendationOwners = Set<String>()
+    @State private var startupCacheActive = false
+    @State private var startupCacheHistoryKey: String?
+    @State private var lastViewedGuessID: String?
+    @State private var startupTask: Task<Void, Never>?
+    @Namespace private var homeTabNamespace
     // 推荐 is the default channel and sits at the far right; the row opens scrolled to it.
     private let feeds = [("recommend", "热度精选"), ("latest", "最新短剧"), ("comic", "漫剧榜单"), ("guess", "推荐")]
     private var recentHistory: [LibraryEntry] { library.visibleHistory(owner: account.historyOwner, cloud: account.history) }
     private var gridDramas: [Drama] {
-        let featuredCount = model.theme == .warm ? 1 : model.theme == .cards ? 3 : 0
+        let featuredCount = model.theme == .warm ? 1 : model.theme == .cards ? min(5, max(0, loader.dramas.count - 1)) : 0
         return Array(loader.dramas.dropFirst(featuredCount))
     }
 
@@ -48,17 +54,25 @@ struct HomeView: View {
         Group {
             if model.appearance == .immersive {
                 ImmersiveFeed(loader: loader, feed: $feed, feeds: [("recommend", "热度"), ("latest", "最新"), ("comic", "漫剧"), ("guess", "推荐")],
-                              load: { load(reset: $0) }).toolbar(.hidden, for: .navigationBar)
+                              load: { load(reset: $0) }, onViewed: { onGuessViewed($0) }).toolbar(.hidden, for: .navigationBar)
             } else {
                 classicHome.appBackground(model.appearance).tabRoot(model.appearance)
             }
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if loader.dramas.isEmpty { load(reset: true) } }
+        .task {
+            guard loader.dramas.isEmpty else { return }
+            if feed == "guess" { startInitialGuessLoad() }
+            else { load(reset: true) }
+        }
         .onChange(of: feed) { _ in load(reset: true) }
         // Login, logout or switching account changes whose feed 猜你喜欢 shows.
-        .onChange(of: account.guessOwner) { _ in if feed == "guess" { load(reset: true) } }
+        .onChange(of: account.guessOwner) { _ in
+            guard feed == "guess" else { return }
+            if guessPager != nil && guessPager?.owner != account.guessOwner { load(reset: true) }
+            else if startupCacheActive && account.guessHistoryKey != startupCacheHistoryKey { load(reset: true) }
+        }
     }
 
     private var refreshButton: some View {
@@ -105,11 +119,38 @@ struct HomeView: View {
 
     private var feedSelectorScroll: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 9) {
+            HStack(spacing: 20) {
                 ForEach(feeds, id: \.0) { value, name in
-                    ChoiceChip(title: name, selected: feed == value) { feed = value }.id(value)
+                    let selected = feed == value
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            feed = value
+                        }
+                    } label: {
+                        VStack(spacing: 5) {
+                            Text(name)
+                                .font(.system(size: selected ? 16.5 : 15, weight: selected ? .bold : .medium))
+                                .foregroundStyle(selected ? model.appearance.ink : model.appearance.muted)
+                                .fixedSize()
+                            ZStack {
+                                Capsule().fill(Color.clear).frame(width: 28, height: 2.5)
+                                if selected {
+                                    Capsule()
+                                        .fill(model.appearance.accent)
+                                        .frame(width: 28, height: 2.5)
+                                        .matchedGeometryEffect(id: "classicHomeTabIndicator", in: homeTabNamespace)
+                                }
+                            }
+                        }
+                        .frame(minHeight: 38)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .id(value)
                 }
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -147,25 +188,128 @@ struct HomeView: View {
     }
 
     private var ranking: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            SectionHeading(title: feed == "guess" ? "为你推荐" : "热度榜", subtitle: feed == "guess" ? "猜你喜欢" : "大家都在追")
-            ForEach(Array(loader.dramas.prefix(3).enumerated()), id: \.element.id) { index, drama in
-                NavigationLink { DetailView(drama: drama) } label: { HStack(spacing: 12) { Text("\(index + 1)").font(.title2.bold().italic()).foregroundStyle(model.appearance.accent).frame(width: 24); Text(drama.title).font(.subheadline.weight(.medium)).foregroundStyle(model.appearance.ink).lineLimit(1); Spacer(); Image(systemName: "chevron.right").font(.caption).foregroundStyle(model.appearance.muted) }.frame(minHeight: 38).contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityIdentifier("home.ranking.\(drama.id)")
+        let topDramas = Array(loader.dramas.prefix(5))
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 6) {
+                Image(systemName: "flame.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(model.appearance.accent)
+                SectionHeading(title: feed == "guess" ? "为你推荐" : "热度榜", subtitle: feed == "guess" ? "猜你喜欢" : "大家都在追")
             }
-        }.padding(16).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 18))
+            EditorialRankPosterStrip(dramas: topDramas, cardWidth: 104, showEpisodeBadge: true, identifierPrefix: "home.ranking")
+        }
+    }
+
+    private func startInitialGuessLoad() {
+        startupTask?.cancel()
+        startupTask = Task {
+            let cacheKey = account.guessCacheHistoryKey
+            let cached = await RecommendationHistory.shared.recentHomeDramas(for: cacheKey)
+            guard !Task.isCancelled, feed == "guess" else { return }
+            if !cached.isEmpty && loader.dramas.isEmpty {
+                startupCacheActive = true
+                startupCacheHistoryKey = cacheKey
+                loader.hydrateStartupCache(Array(cached.prefix(1)))
+            }
+            // Wait briefly for saved-account verification so cold start sends one signed-in request instead of anonymous -> cancel -> signed-in.
+            await account.waitForInitialVerificationIfNeeded(timeout: 2.5)
+            guard !Task.isCancelled, feed == "guess" else { return }
+            if startupCacheActive {
+                if account.guessHistoryKey != startupCacheHistoryKey {
+                    startupCacheActive = false
+                    startupCacheHistoryKey = nil
+                    load(reset: true)
+                } else {
+                    let owner = account.guessOwner
+                    let historyKey = account.guessHistoryKey
+                    let pager = makeGuessPager(owner: owner, historyKey: historyKey, previous: guessPager, initialCheckpoint: nil, isFirstLoad: loadedRecommendationOwners.insert(historyKey).inserted)
+                    guessPager = pager
+                    loader.loadBehindStartupCache(onComplete: { combined in
+                        startupCacheActive = false
+                        startupCacheHistoryKey = nil
+                        if let combined { persistUnviewedHomeCache(historyKey: historyKey, dramas: combined) }
+                    }) {
+                        try await pager.next()
+                    }
+                }
+            } else if loader.dramas.isEmpty && !loader.isLoading {
+                load(reset: true)
+            }
+        }
+    }
+
+    private func makeGuessPager(owner: UUID?, historyKey: String, previous: GuessPager?,
+                                initialCheckpoint: GuessCheckpoint?, isFirstLoad: Bool) -> GuessPager {
+        GuessPager(
+            owner: owner,
+            previous: previous,
+            history: .shared,
+            historyKey: historyKey,
+            restoreCheckpoint: isFirstLoad,
+            initialCheckpoint: initialCheckpoint,
+            pullRefresh: !isFirstLoad,
+            fallbackOldestOnEmpty: true,
+            onImpressions: { impressions in
+                Task { await AccountService.shared.reportRecommendationImpressions(owner: owner, impressions: impressions) }
+            },
+            fetch: { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor) },
+            direct: { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor, direct: true) }
+        )
+    }
+
+    private func onGuessViewed(_ dramaID: String) {
+        guard feed == "guess", !dramaID.isEmpty, dramaID != lastViewedGuessID else { return }
+        lastViewedGuessID = dramaID
+        guard loader.dramas.count > 1 else { return }
+        persistUnviewedHomeCache(historyKey: account.guessHistoryKey, dramas: loader.dramas)
+    }
+
+    private func persistUnviewedHomeCache(historyKey: String, dramas: [Drama]) {
+        guard !dramas.isEmpty else { return }
+        let toCache: [Drama]
+        if let viewedID = lastViewedGuessID, let idx = dramas.firstIndex(where: { $0.id == viewedID }), idx < dramas.count - 1 {
+            toCache = Array(dramas[(idx + 1)...].prefix(RecommendationHistory.homeCacheLimit))
+        } else {
+            toCache = Array(dramas.prefix(RecommendationHistory.homeCacheLimit))
+        }
+        guard !toCache.isEmpty else { return }
+        Task { await RecommendationHistory.shared.rememberHomeDramas(toCache, for: historyKey) }
     }
 
     private func load(reset: Bool = false) {
         let selected = feed
+        if reset {
+            startupTask?.cancel()
+            startupCacheActive = false
+            startupCacheHistoryKey = nil
+        }
         guard selected == "guess" else { loader.load(reset: reset) { try await DramaAPI.shared.home(feed: selected, offset: $0) }; return }
         // Signed in: the account's own feed; otherwise the anonymous one. A changed owner restarts the round.
         let owner = account.guessOwner
+        let historyKey = account.guessHistoryKey
         let restart = reset || guessPager == nil || guessPager?.owner != owner
-        if restart { guessPager = GuessPager(owner: owner, previous: guessPager, history: .shared, historyKey: account.guessHistoryKey,
-            fetch: { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor) },
-            direct: { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor, direct: true) }) }
+        if restart {
+            let previous = guessPager
+            let firstLoad = loadedRecommendationOwners.insert(historyKey).inserted
+            if let previous, previous.owner == owner {
+                // Capture the active session checkpoint asynchronously so manual refresh continues the current server session.
+                let capturedOwner = owner
+                loader.load(reset: true, onSuccess: { dramas in
+                    persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas)
+                }) { _ in
+                    let activeCP = await previous.activeCheckpoint()
+                    let pager = makeGuessPager(owner: capturedOwner, historyKey: historyKey, previous: previous, initialCheckpoint: activeCP, isFirstLoad: firstLoad)
+                    guessPager = pager
+                    return try await pager.next()
+                }
+                return
+            }
+            guessPager = makeGuessPager(owner: owner, historyKey: historyKey, previous: previous, initialCheckpoint: nil, isFirstLoad: firstLoad)
+        }
         guard let pager = guessPager else { return }
-        loader.load(reset: restart) { _ in try await pager.next() }
+        loader.load(reset: restart, onSuccess: { dramas in
+            persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas)
+        }) { _ in try await pager.next() }
     }
 }
 
@@ -182,12 +326,14 @@ private struct ImmersiveFeed: View {
     @Binding var feed: String
     let feeds: [(String, String)]
     let load: (Bool) -> Void
+    let onViewed: (String) -> Void
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.colorScheme) private var colorScheme
     @State private var current: String?
     @State private var legacyDetail: Drama?
     @State private var discussion: PreviewDiscussion?
+    @Namespace private var immersiveTabNamespace
     @StateObject private var preview = FeedPreview()
     @State private var visible = false
     @Environment(\.scenePhase) private var scenePhase
@@ -206,16 +352,6 @@ private struct ImmersiveFeed: View {
                     let videoAreaHeight = discussion == nil ? size.height : max(0, size.height - drawerHeight - insets.bottom)
                     VStack(spacing: 0) {
                         ZStack(alignment: .top) {
-                            if discussion != nil {
-                                // The playback area stays in the accessibility tree while the pager is locked.
-                                Color.black
-                                    .frame(height: max(0, videoAreaHeight - insets.top))
-                                    .accessibilityElement(children: .ignore)
-                                    .accessibilityLabel("试播画面")
-                                    .accessibilityAddTraits(.isImage)
-                                    .accessibilityIdentifier("immersive.commentVideo")
-                                    .padding(.top, insets.top)
-                            }
                             // Keep the pager at full snap height and resize the picture inside the current card.
                             pages(size: size, insets: insets, videoAreaHeight: videoAreaHeight)
                                 .frame(width: size.width, height: size.height)
@@ -224,6 +360,17 @@ private struct ImmersiveFeed: View {
                                 .allowsHitTesting(discussion == nil)
                                 .accessibilityHidden(discussion != nil)
                                 .accessibilityIdentifier("immersive_feed")
+                            if discussion != nil {
+                                // Tapping the shrunk preview closes the comments drawer without toggling playback (#86).
+                                Button(action: closeComments) {
+                                    Color.clear.contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .frame(height: max(0, videoAreaHeight - insets.top))
+                                .padding(.top, insets.top)
+                                .accessibilityLabel("关闭评论")
+                                .accessibilityIdentifier("immersive.commentVideo")
+                            }
                         }
                         if let discussion {
                             VStack(spacing: 0) {
@@ -255,11 +402,14 @@ private struct ImmersiveFeed: View {
                 guard let id else { return }
                 if discussion.drama.id != id { closeComments() }
             }
+            if let id { onViewed(id) }
             prefetch(); syncPreview()
         }
         .onChange(of: loader.dramas.first?.id) { first in
             closeComments()
-            current = first; syncPreview()
+            current = first
+            if let first { onViewed(first) }
+            syncPreview()
         }
         .onChange(of: feed) { _ in closeComments() }
         // Only the visible, foreground feed plays: pushing a page, switching tab, opening the full player or
@@ -400,12 +550,24 @@ private struct ImmersiveFeed: View {
             HStack(spacing: 18) {
                 ForEach(feeds, id: \.0) { value, name in
                     let selected = feed == value
-                    Button { feed = value } label: {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            feed = value
+                        }
+                    } label: {
                         VStack(spacing: 4) {
                             Text(name).font(.system(size: selected ? 17 : 15, weight: selected ? .bold : .medium))
                                 .foregroundStyle(.white.opacity(selected ? 1 : 0.72)).fixedSize()
                                 .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
-                            Capsule().fill(selected ? Color(hex: 0xFF805F) : .clear).frame(width: 16, height: 3)
+                            ZStack {
+                                Capsule().fill(Color.clear).frame(width: 18, height: 3)
+                                if selected {
+                                    Capsule()
+                                        .fill(Color(hex: 0xFF805F))
+                                        .frame(width: 18, height: 3)
+                                        .matchedGeometryEffect(id: "immersiveTabIndicator", in: immersiveTabNamespace)
+                                }
+                            }
                         }.frame(minHeight: 44)
                     }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
                 }
@@ -572,6 +734,7 @@ private struct ImmersivePage: View {
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
     @State private var summaryExpanded = false
+    @State private var initialFavorite: Bool?
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -669,8 +832,16 @@ private struct ImmersivePage: View {
             VStack(spacing: roomy ? 14 : 8) {
                 let favorite = model.isFavorite(drama)
                 let favBusy = model.isFavoriteBusy(drama)
+                let initial = initialFavorite ?? favorite
+                let favoriteDelta: Int64 = (favorite && !initial) ? 1 : ((!favorite && initial) ? -1 : 0)
+                let baseFavorites = active ? (preview.detail?.favorites ?? 0) : 0
+                let displayFavorites = baseFavorites > 0 ? max(0, baseFavorites + favoriteDelta) : 0
+                let favoriteText = SeriesMetricFormat.railCount(displayFavorites, fallback: favorite ? "已收藏" : "收藏")
+                let firstEpComments = active ? (preview.detail?.episodes.first?.commentCount ?? 0) : 0
+                let commentCount = firstEpComments > 0 ? firstEpComments : drama.commentCount
+                let commentText = SeriesMetricFormat.railCount(commentCount, fallback: "评论")
                 Button { model.toggleFavorite(drama) } label: {
-                    rail(favorite ? "star.fill" : "star", favorite ? "已收藏" : "收藏",
+                    rail(favorite ? "star.fill" : "star", favoriteText,
                          tint: favorite ? Color(hex: 0xFFC56B) : .white)
                         .opacity(favBusy ? 0.65 : 1)
                 }
@@ -678,7 +849,7 @@ private struct ImmersivePage: View {
                 .accessibilityLabel(favorite ? "取消收藏" : "收藏")
                 .accessibilityIdentifier("immersive_favorite_\(index)")
 
-                Button(action: openComments) { rail("bubble.left", "评论") }
+                Button(action: openComments) { rail("bubble.left", commentText) }
                     .accessibilityLabel("评论")
                     .accessibilityIdentifier("immersive_comments_\(index)")
 
@@ -688,6 +859,8 @@ private struct ImmersivePage: View {
                 .accessibilityIdentifier("immersive_episodes_\(index)")
             }
             .buttonStyle(.plain)
+            .onAppear { initialFavorite = model.isFavorite(drama) }
+            .onChange(of: drama.id) { _ in initialFavorite = model.isFavorite(drama) }
         }
         .frame(maxWidth: wide ? 560 : .infinity)
         .padding(.leading, 16 + insets.leading)
@@ -823,6 +996,9 @@ private struct ImmersivePage: View {
             model.playback = PlaybackRequest(detail: detail, index: 1, position: 0, recordsLocalHistory: true)
         } else if active, let detail = preview.detail, !preview.ended {
             model.playback = PlaybackRequest(detail: detail, index: 0, position: preview.position, recordsLocalHistory: true)
+        } else if active, !preview.ended, !drama.firstEpisodeVID.isEmpty {
+            let resume = LibraryEntry(drama: drama, episodeID: drama.firstEpisodeVID, episodeIndex: 1, position: preview.position, updatedAt: Date())
+            model.play(drama, resume: resume)
         } else { model.play(drama) }
     }
 
@@ -853,31 +1029,77 @@ struct DiscoverView: View {
     @State private var filtersVisible = false
     @State private var filtersError: String?
     @State private var filtersLoading = false
-    private let genres = [("short_play", "短剧"), ("comic_series", "漫剧"), ("ai_series", "AI 剧")]
+    private let genres = ["short_play", "comic_series", "ai_series"]
+
+    private func genreTitle(_ value: String) -> String {
+        switch value {
+        case "short_play": return "短剧"
+        case "comic_series": return "漫剧"
+        case "ai_series": return "AI 剧"
+        default: return value
+        }
+    }
 
     var body: some View {
-        CatalogColumns(spacing: 20) {
-            TabHeader(title: "发现")
-            HStack(spacing: 8) {
-                SearchEntry(title: "搜索剧名或关键词")
-                NavigationLink { NewDramaCalendarView() } label: {
-                    Label("上新", systemImage: "calendar").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.accent)
-                        .padding(.horizontal, 11).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
-                }.buttonStyle(.plain).accessibilityLabel("新剧上新日历")
-                NavigationLink { RankView() } label: {
-                    Label("榜单", systemImage: "chart.bar.fill").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.accent)
-                        .padding(.horizontal, 11).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
-                }.buttonStyle(.plain).accessibilityLabel("榜单")
+        CatalogColumns(spacing: 16) {
+            HStack(spacing: 10) {
+                EditorialSlidingPillBar(items: genres, selection: $genre, title: genreTitle)
+                Spacer(minLength: 4)
+                NavigationLink { SearchView() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("搜索")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundStyle(model.appearance.ink)
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 40)
+                    .background(model.appearance.surface, in: Capsule())
+                    .overlay(Capsule().stroke(EditorialPalette.cardBorder(dark: model.appearance.dark), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("搜索短剧")
             }
-            HStack(spacing: 10) { ForEach(genres, id: \.0) { value, name in ChoiceChip(title: name, selected: genre == value) { genre = value } }; Spacer(minLength: 0) }
-            Button { draft = selection; filtersVisible = true } label: {
-                HStack(spacing: 12) { Image(systemName: "slider.horizontal.3").font(.title3); VStack(alignment: .leading, spacing: 4) { Text("筛选条件").font(.subheadline.weight(.semibold)); Text(selection.isEmpty ? "按题材、排序等条件查找" : "已应用 \(selection.count) 项条件").font(.caption).foregroundStyle(model.appearance.muted) }; Spacer(); Text("筛选").font(.subheadline.weight(.medium)); Image(systemName: "chevron.down").font(.caption) }.foregroundStyle(model.appearance.ink).padding(17).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 17))
-            }.buttonStyle(.plain)
+
+            HStack(spacing: 10) {
+                NavigationLink { NewDramaCalendarView() } label: {
+                    DiscoverQuickEntryCard(
+                        symbol: "calendar",
+                        title: "上新日历",
+                        subtitle: "新剧排期 & 预约",
+                        tint: Color(hex: 0xE25B33)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("新剧上新日历")
+
+                NavigationLink { RankView() } label: {
+                    DiscoverQuickEntryCard(
+                        symbol: "chart.bar.fill",
+                        title: "热门榜单",
+                        subtitle: "热播榜 & 演员榜",
+                        tint: Color(hex: 0xD9822B)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("榜单")
+            }
+
+            quickFilterBar
         } results: {
             if model.appearance == .cards {
                 LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .immersive ? 100 : 140), spacing: 12)], spacing: 20) { ForEach(loader.dramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).onAppear { loader.itemAppeared(drama) { load() } } } }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .immersive ? 100 : 112), spacing: 11, alignment: .top)], spacing: 16) {
+                    ForEach(loader.dramas) { drama in
+                        NavigationLink { DetailView(drama: drama) } label: {
+                            EditorialPosterTile(drama: drama)
+                        }
+                        .buttonStyle(.plain)
+                        .onAppear { loader.itemAppeared(drama) { load() } }
+                    }
+                }
             }
             if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "没有符合条件的剧集", message: "试试减少筛选条件，或切换内容类型。") }
             LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
@@ -886,6 +1108,43 @@ struct DiscoverView: View {
             .refreshable { load(reset: true) }
             .task(id: genre) { selection = [:]; draft = [:]; load(reset: true); await loadFilters() }
             .sheet(isPresented: $filtersVisible) { filterSheet }
+    }
+
+    private var quickFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                EditorialTagChip(
+                    title: "筛选",
+                    selected: !selection.isEmpty,
+                    leadingSymbol: "slider.horizontal.3",
+                    badgeCount: selection.count
+                ) {
+                    draft = selection
+                    filtersVisible = true
+                }
+
+                if let primary = groups.first {
+                    let options = primary.options.filter { !$0.id.isEmpty }.prefix(10)
+                    if !options.isEmpty {
+                        EditorialTagChip(title: "全部", selected: selection[primary.id] == nil) {
+                            if selection[primary.id] != nil {
+                                selection.removeValue(forKey: primary.id)
+                                load(reset: true)
+                            }
+                        }
+                        ForEach(Array(options), id: \.id) { option in
+                            let active = selection[primary.id] == option.id
+                            EditorialTagChip(title: option.name, selected: active) {
+                                if active { selection.removeValue(forKey: primary.id) }
+                                else { selection[primary.id] = option.id }
+                                load(reset: true)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 1)
+        }
     }
 
     private var filterSheet: some View {
@@ -899,8 +1158,13 @@ struct DiscoverView: View {
                             Text(group.name).font(.headline).foregroundStyle(model.appearance.ink)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ChoiceChip(title: "全部", selected: draft[group.id] == nil) { draft.removeValue(forKey: group.id) }
-                                    ForEach(group.options.filter { !$0.id.isEmpty }, id: \.id) { option in ChoiceChip(title: option.name, selected: draft[group.id] == option.id) { if draft[group.id] == option.id { draft.removeValue(forKey: group.id) } else { draft[group.id] = option.id } } }
+                                    EditorialTagChip(title: "全部", selected: draft[group.id] == nil) { draft.removeValue(forKey: group.id) }
+                                    ForEach(group.options.filter { !$0.id.isEmpty }, id: \.id) { option in
+                                        EditorialTagChip(title: option.name, selected: draft[group.id] == option.id) {
+                                            if draft[group.id] == option.id { draft.removeValue(forKey: group.id) }
+                                            else { draft[group.id] = option.id }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -924,11 +1188,13 @@ struct DiscoverView: View {
 
 struct SearchView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var loader = CatalogLoader()
     @State private var query = ""
     @State private var submitted = ""
     @State private var initialSearchPending: Bool
     @State private var suggestions: [String] = []
+    @State private var trending: [Drama] = []
     @FocusState private var focused: Bool
     init(initialQuery: String = "") {
         let term = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -936,86 +1202,239 @@ struct SearchView: View {
         _submitted = State(initialValue: term)
         _initialSearchPending = State(initialValue: !term.isEmpty)
     }
+
+    private var canSubmit: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
-        CatalogColumns(spacing: 18) {
-            HStack(spacing: 10) {
-                HStack { Image(systemName: "magnifyingglass").foregroundStyle(model.appearance.muted); TextField("搜索剧名或关键词", text: $query).submitLabel(.search).focused($focused).onSubmit(submit); if !query.isEmpty { Button { query = ""; submitted = ""; suggestions = [] } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted) }.accessibilityLabel("清空搜索词") } }.padding(13).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
-                Button("搜索", action: submit).font(.subheadline.bold()).disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).buttonStyle(.borderedProminent).tint(model.appearance.accent)
-            }
-            if !suggestions.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(suggestions, id: \.self) { suggestion in
-                        Button { query = suggestion; submit() } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "magnifyingglass").font(.footnote).foregroundStyle(model.appearance.muted)
-                                Text(suggestion).font(.subheadline).foregroundStyle(model.appearance.ink).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }.frame(minHeight: 44).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+        VStack(spacing: 0) {
+            searchHeroHeader
+            CatalogColumns(spacing: 16) {
+                if !suggestions.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(suggestions.enumerated()), id: \.element) { idx, suggestion in
+                            if idx > 0 { Divider().overlay(EditorialPalette.cardBorder(dark: model.appearance.dark)) }
+                            Button { query = suggestion; submit() } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "magnifyingglass").font(.footnote).foregroundStyle(model.appearance.muted)
+                                    Text(suggestion).font(.subheadline).foregroundStyle(model.appearance.ink).lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }.frame(minHeight: 44).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
                     }
-                }.padding(.horizontal, 12).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
-            }
-            if submitted.isEmpty && suggestions.isEmpty && !model.searchHistory.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("最近搜索").font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
-                        Spacer()
-                        Button("清空") { model.clearSearchHistory() }
-                            .font(.caption)
-                            .foregroundStyle(model.appearance.muted)
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("search.historyClear")
-                    }
-                    WrapFlowLayout(spacing: 8) {
-                        ForEach(model.searchHistory, id: \.self) { term in
-                            HStack(spacing: 4) {
-                                Button { query = term; submit() } label: {
-                                    Text(term).font(.caption).foregroundStyle(model.appearance.ink).lineLimit(1)
-                                }.buttonStyle(.plain)
-                                Button { model.removeSearchHistory(term) } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(model.appearance.muted)
-                                        .frame(width: 18, height: 18)
-                                }.buttonStyle(.plain).accessibilityLabel("删除搜索记录 \(term)")
+                    .padding(.horizontal, 14)
+                    .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(EditorialPalette.cardBorder(dark: model.appearance.dark), lineWidth: 1))
+                }
+                if submitted.isEmpty && suggestions.isEmpty && !model.searchHistory.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("最近搜索").font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
+                            Spacer()
+                            Button("清空") { model.clearSearchHistory() }
+                                .font(.caption)
+                                .foregroundStyle(model.appearance.muted)
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("search.historyClear")
+                        }
+                        WrapFlowLayout(spacing: 8) {
+                            ForEach(model.searchHistory, id: \.self) { term in
+                                HStack(spacing: 4) {
+                                    Button { query = term; submit() } label: {
+                                        Text(term).font(.caption.weight(.medium)).foregroundStyle(model.appearance.ink).lineLimit(1)
+                                    }.buttonStyle(.plain)
+                                    Button { model.removeSearchHistory(term) } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(model.appearance.muted)
+                                            .frame(width: 18, height: 18)
+                                    }.buttonStyle(.plain).accessibilityLabel("删除搜索记录 \(term)")
+                                }
+                                .padding(.leading, 12)
+                                .padding(.trailing, 6)
+                                .padding(.vertical, 6)
+                                .background(model.appearance.surface, in: Capsule())
+                                .overlay(Capsule().stroke(EditorialPalette.cardBorder(dark: model.appearance.dark), lineWidth: 1))
                             }
-                            .padding(.leading, 11)
-                            .padding(.trailing, 5)
-                            .padding(.vertical, 5)
-                            .background(model.appearance.surface, in: Capsule())
+                        }
+                    }
+                    .accessibilityIdentifier("search.history")
+                }
+            } results: {
+                if submitted.isEmpty {
+                    if !trending.isEmpty {
+                        searchTrendingSection
+                    } else if model.searchHistory.isEmpty {
+                        EmptyStateView(symbol: "magnifyingglass", title: "寻找你的下一部好剧", message: "输入剧名或关键词，发现喜欢的故事。")
+                    }
+                } else {
+                    SectionHeading(title: "“\(submitted)”的结果", subtitle: "\(loader.dramas.count) 部")
+                    LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
+                    if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "doc.text.magnifyingglass", title: "没有找到相关短剧", message: "换一个关键词再试试。") }
+                    LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
+                }
+            }
+        }
+        .background(model.appearance.background.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .secondaryPage()
+        .onDisappear { focused = false }
+        .onAppear {
+            guard initialSearchPending else { return }
+            initialSearchPending = false
+            load(reset: true)
+        }
+        .task {
+            guard trending.isEmpty else { return }
+            if let page = try? await DramaAPI.shared.home(feed: "recommend", offset: 0), !Task.isCancelled {
+                trending = Array(page.dramas.prefix(13))
+            }
+        }
+        // Optional help while typing: a failure simply shows no suggestions.
+        .task(id: query) {
+            let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, value != submitted else { suggestions = []; return }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            let rows = (try? await DramaAPI.shared.suggestions(query: value)) ?? []
+            if !Task.isCancelled { suggestions = rows }
+        }
+    }
+
+    private var searchHeroHeader: some View {
+        let dark = model.appearance.dark
+        return HStack(spacing: 10) {
+            Button {
+                focused = false
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.16), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Color(hex: 0x6B625C))
+                TextField(
+                    "",
+                    text: $query,
+                    prompt: Text("搜索剧名或关键词").foregroundColor(Color(hex: 0x8A817A))
+                )
+                .font(.system(size: 14.5))
+                .foregroundStyle(Color(hex: 0x292421))
+                .tint(Color(hex: 0xC94426))
+                .submitLabel(.search)
+                .focused($focused)
+                .onSubmit(submit)
+
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        submitted = ""
+                        suggestions = []
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Color(hex: 0x9B9088))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索词")
+                }
+
+                Button(action: submit) {
+                    Text("搜索")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(canSubmit ? .white : Color(hex: 0x8A817A))
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(canSubmit ? Color(hex: 0xD14626) : Color(hex: 0xEEE8E2), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSubmit)
+            }
+            .padding(.leading, 13)
+            .padding(.trailing, 4)
+            .frame(minHeight: 40)
+            .background(Color.white, in: Capsule())
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background {
+            ZStack(alignment: .topTrailing) {
+                LinearGradient(
+                    colors: [EditorialPalette.heroStart(dark: dark), EditorialPalette.heroEnd(dark: dark)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                RadialGradient(
+                    colors: [EditorialPalette.heroGlow(dark: dark), .clear],
+                    center: .topTrailing,
+                    startRadius: 8,
+                    endRadius: 200
+                )
+            }
+            .ignoresSafeArea(edges: .top)
+        }
+    }
+
+    private var searchTrendingSection: some View {
+        let topRail = Array(trending.prefix(5))
+        let moreTitles = Array(trending.dropFirst(5))
+        return VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "flame.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(model.appearance.accent)
+                    Text("热门搜剧榜")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(model.appearance.ink)
+                    Spacer()
+                    Text("滑动看更多")
+                        .font(.system(size: 11))
+                        .foregroundStyle(model.appearance.muted)
+                }
+                EditorialRankPosterStrip(dramas: topRail, cardWidth: 98, showEpisodeBadge: false, identifierPrefix: "search.trending")
+            }
+
+            if !moreTitles.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("更多热搜剧名")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(model.appearance.ink)
+                    WrapFlowLayout(spacing: 8) {
+                        ForEach(moreTitles) { drama in
+                            NavigationLink { DetailView(drama: drama) } label: {
+                                Text(drama.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(model.appearance.ink)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(EditorialPalette.cardBorder(dark: model.appearance.dark), lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
-                .accessibilityIdentifier("search.history")
             }
-        } results: {
-            if submitted.isEmpty {
-                if model.searchHistory.isEmpty {
-                    EmptyStateView(symbol: "magnifyingglass", title: "寻找你的下一部好剧", message: "输入剧名或关键词，发现喜欢的故事。")
-                }
-            }
-            else {
-                SectionHeading(title: "“\(submitted)”的结果", subtitle: "\(loader.dramas.count) 部")
-                LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
-                if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "doc.text.magnifyingglass", title: "没有找到相关短剧", message: "换一个关键词再试试。") }
-                LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
-            }
-        }.navigationTitle("搜索").navigationBarTitleDisplayMode(.inline).appBackground(model.appearance).onDisappear { focused = false }
-            .onAppear {
-                guard initialSearchPending else { return }
-                initialSearchPending = false
-                load(reset: true)
-            }
-            // Optional help while typing: a failure simply shows no suggestions.
-            .task(id: query) {
-                let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !value.isEmpty, value != submitted else { suggestions = []; return }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled else { return }
-                let rows = (try? await DramaAPI.shared.suggestions(query: value)) ?? []
-                if !Task.isCancelled { suggestions = rows }
-            }
+        }
+        .accessibilityIdentifier("search.trending")
     }
+
     private func submit() { let value = query.trimmingCharacters(in: .whitespacesAndNewlines); guard !value.isEmpty else { return }; suggestions = []; focused = false; submitted = value; model.recordSearchHistory(value); load(reset: true) }
     private func load(reset: Bool = false) { let value = submitted; loader.load(reset: reset) { try await DramaAPI.shared.search(query: value, offset: $0) } }
 }

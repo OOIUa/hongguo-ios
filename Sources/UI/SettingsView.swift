@@ -460,12 +460,21 @@ struct PlaybackSettingsView: View {
             }
 
             Section {
+                LandscapeGestureDiagram(settings: model.playerGestures, tint: model.appearance.accent)
+
                 Picker("左侧上下滑动", selection: $model.playerGestures.leftVertical) {
                     ForEach(LandscapeVerticalGesture.allCases) { option in
                         Text(option.label).tag(option)
                     }
                 }
                 .accessibilityIdentifier("settings.gesture.left")
+
+                Picker("中间上下滑动", selection: $model.playerGestures.middleVertical) {
+                    ForEach(LandscapeVerticalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.middle")
 
                 Picker("右侧上下滑动", selection: $model.playerGestures.rightVertical) {
                     ForEach(LandscapeVerticalGesture.allCases) { option in
@@ -483,7 +492,7 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("横屏手势设置")
             } footer: {
-                Text("左右两侧可分别设置。选择「切换剧集」后，在该侧上滑播放下一集，下滑播放上一集。竖屏始终支持上下滑切集。长按可临时加速，长按后左右拖动可调节进度。")
+                Text("左侧、中间、右侧可分别设置。在设为「切换剧集」的区域，上滑播放下一集，下滑播放上一集。竖屏始终支持上下滑切集。长按可临时加速，长按后左右拖动可调节进度。")
             }
         }
         .scrollContentBackground(.hidden)
@@ -492,6 +501,56 @@ struct PlaybackSettingsView: View {
         .navigationTitle("播放设置")
         .navigationBarTitleDisplayMode(.inline)
         .secondaryPage()
+    }
+}
+
+private struct LandscapeGestureDiagram: View {
+    let settings: PlayerGestureSettings
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 1) {
+            region("左侧", action: settings.leftVertical, identifier: "left")
+            region("中间", action: settings.middleVertical, identifier: "middle")
+            region("右侧", action: settings.rightVertical, identifier: "right")
+        }
+        .frame(maxWidth: .infinity)
+        .aspectRatio(2.25, contentMode: .fit)
+        .background(Color.primary.opacity(0.14))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(4)
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("横屏手势分区示意图")
+        .accessibilityIdentifier("settings.gesture.diagram")
+    }
+
+    private func region(_ title: String, action: LandscapeVerticalGesture, identifier: String) -> some View {
+        let symbol: String
+        switch action {
+        case .brightness: symbol = "sun.max"
+        case .switchEpisode: symbol = "rectangle.stack"
+        case .volume: symbol = "speaker.wave.2"
+        case .none: symbol = "minus.circle"
+        }
+        let color = action == .none ? Color.secondary : tint
+        return VStack(spacing: 6) {
+            Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            Image(systemName: symbol).font(.title3.weight(.semibold)).foregroundStyle(color)
+            Text(action.label).font(.caption.weight(.medium))
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .padding(.horizontal, 4)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .background(color.opacity(0.10))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title)，\(action.label)")
+        .accessibilityIdentifier("settings.gesture.diagram.\(identifier)")
     }
 }
 

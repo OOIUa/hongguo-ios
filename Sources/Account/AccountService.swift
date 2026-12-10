@@ -3,7 +3,6 @@
 import Foundation
 import Combine
 import CryptoKit
-import Security
 
 struct CloudReservation: Identifiable, Codable {
     var id: String { drama.id }
@@ -12,15 +11,6 @@ struct CloudReservation: Identifiable, Codable {
     let publishText: String
     /// `schedule_publish_time` in milliseconds; absent in data saved before 0.1.22.
     var publishAt: Int64?
-}
-
-struct AccountCredentials: Codable {
-    var cookie: String
-    var source: String
-    var deviceID: String = ""
-    var installID: String = ""
-    var device: [String: String] = [:]
-    var appDeviceCookie: String = ""
 }
 
 private struct AccountSnapshot: Codable {
@@ -74,25 +64,10 @@ private enum AccountVault {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Hongguo/account-v1.enc")
     }
-    static func key(create: Bool) throws -> SymmetricKey {
-        let query: [String: Any] = [kSecClass as String:kSecClassGenericPassword,
-                                   kSecAttrService as String:keyService, kSecAttrAccount as String:"encryption-v1"]
-        var read = query
-        read[kSecReturnData as String] = true; read[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(read as CFDictionary, &result)
-        if status == errSecSuccess, let bytes = result as? Data, bytes.count == 32 { return SymmetricKey(data: bytes) }
-        guard create, status == errSecItemNotFound else { throw HGError.message("账号安全存储暂不可用") }
-        let bytes = HGCrypto.random(32)
-        var add = query
-        add[kSecValueData as String] = bytes
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw HGError.message("账号加密密钥保存失败") }
-        return SymmetricKey(data: bytes)
-    }
     static func save(_ snapshot: AccountSnapshot) throws {
         let plaintext = try JSONEncoder().encode(snapshot)
-        guard let data = try AES.GCM.seal(plaintext, using: key(create: true)).combined else { throw HGError.message("账号加密失败") }
+        let key = try AccountStorageKey.key(service: keyService, create: true)
+        guard let data = try AES.GCM.seal(plaintext, using: key).combined else { throw HGError.message("账号加密失败") }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
         var file = url; var values = URLResourceValues(); values.isExcludedFromBackup = true
@@ -105,21 +80,23 @@ private enum AccountVault {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data = try Data(contentsOf: url)
         guard data.count <= 8 * 1024 * 1024 else { throw HGError.message("账号缓存文件过大") }
-        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key(create: false))
+        let key = try AccountStorageKey.key(service: keyService, create: false)
+        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key)
         return try JSONDecoder().decode(AccountSnapshot.self, from: clear)
     }
     static func clear() throws {
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        let query: [String:Any] = [kSecClass as String:kSecClassGenericPassword,
-                                  kSecAttrService as String:keyService,kSecAttrAccount as String:"encryption-v1"]
-        let result = SecItemDelete(query as CFDictionary)
-        guard result == errSecSuccess || result == errSecItemNotFound else { throw HGError.message("账号密钥清理失败") }
+        try AccountStorageKey.clear(service: keyService)
     }
 }
 
 @MainActor
 final class AccountService: ObservableObject {
     static let shared = AccountService()
+    private static let smsDeviceStore = AccountDeviceStore(
+        file: AccountVault.url.deletingLastPathComponent().appendingPathComponent("AccountDevice/identity-v1.enc"),
+        key: { try AccountStorageKey.key(service: "com.ooiua.hongguo.ios.account-device-key", create: $0) }
+    )
     static let website = URL(string: "https://hongguoduanju.com")!
     static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     @Published private(set) var state = "未登录"
@@ -156,6 +133,8 @@ final class AccountService: ObservableObject {
     private var uploadWaiting = false
     private var forceUploadPending = false
     private var lastUpload = Date.distantPast
+    private var initialVerifyDone = false
+    private var initialVerifyWaiters: [CheckedContinuation<Void, Never>] = []
     private var session: URLSession { AccountTransport.shared.session }
 
     private init() {
@@ -189,12 +168,27 @@ final class AccountService: ObservableObject {
     }
 
     func importCookie(_ cookie: String, source: String = "WEBSITE", deviceID: String = "", installID: String = "") async {
+        await importCredentials(AccountCredentials(cookie: cookie, source: source, deviceID: deviceID, installID: installID))
+    }
+
+    static func smsDevice() async throws -> AccountDeviceIdentity {
+        let session = AccountTransport.shared.session
+        return try await smsDeviceStore.identity {
+            let identity = try await PlaybackRegistration.registerAccount(session: session)
+            return AccountDeviceIdentity(deviceID: identity.deviceID, installID: identity.installID,
+                                         profile: identity.profile, appDeviceCookie: identity.appDeviceCookie)
+        }
+    }
+
+    func importCredentials(_ candidate: AccountCredentials) async {
         guard !busy else { return }
+        let cookie = candidate.cookie
         guard cookie.count <= 131072, !cookie.isEmpty,
               !cookie.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             message = "登录态格式无效"; return
         }
-        guard source == "WEBSITE" || (source == "APP" && ProtocolJSON.identifier(deviceID) != nil && ProtocolJSON.identifier(installID) != nil) else {
+        guard candidate.source == "WEBSITE" || (candidate.source == "APP" &&
+                ProtocolJSON.identifier(candidate.deviceID) != nil && ProtocolJSON.identifier(candidate.installID) != nil) else {
             message = "App 登录态需提供有效且对应的设备和安装标识。"; return
         }
         do { try AccountVault.clear() } catch { message = "旧账号安全存储无法清理，请稍后重试。"; return }
@@ -202,7 +196,7 @@ final class AccountService: ObservableObject {
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
         profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
-        credentials = AccountCredentials(cookie: cookie, source: source, deviceID: deviceID, installID: installID)
+        credentials = candidate
         await verify()
     }
 
@@ -213,7 +207,10 @@ final class AccountService: ObservableObject {
         busy = true; message = nil; state = "正在验证账号"
         var websiteVerified = false
         var website: (avatar: String?, name: String?) = (nil, nil)
-        defer { if ticket == generation { busy = false } }
+        defer {
+            if ticket == generation { busy = false }
+            finishInitialVerificationWaiters()
+        }
         do {
             if candidate.source == "WEBSITE" {
                 website = try await validateWebsite(candidate)
@@ -327,6 +324,38 @@ final class AccountService: ObservableObject {
     /// Whose 猜你喜欢 a new round shows: the verified app account's session, or nil for the anonymous feed.
     var guessOwner: UUID? { authenticated && credentials != nil ? generation : nil }
     var guessHistoryKey: String { authenticated && !profileID.isEmpty ? "account:" + profileID : "anonymous" }
+    /// Cache key available immediately on cold start before network verification completes.
+    var guessCacheHistoryKey: String { !profileID.isEmpty ? "account:" + profileID : "anonymous" }
+
+    /// Waits briefly for the cold-start account verification to finish so HomeView issues one signed-in
+    /// recommendation request instead of firing an anonymous request that gets cancelled moments later.
+    func waitForInitialVerificationIfNeeded(timeout: TimeInterval = 2.5) async {
+        guard hasCredentials, !authenticated, !initialVerifyDone else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                guard self.hasCredentials, !self.authenticated, !self.initialVerifyDone else { return }
+                await withCheckedContinuation { continuation in
+                    if !self.hasCredentials || self.authenticated || self.initialVerifyDone {
+                        continuation.resume()
+                    } else {
+                        self.initialVerifyWaiters.append(continuation)
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func finishInitialVerificationWaiters() {
+        initialVerifyDone = true
+        let waiters = initialVerifyWaiters
+        initialVerifyWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
 
     /// One 猜你喜欢 batch, or the continuation-first form when `direct` is set. A non-nil owner carries that account's
     /// login cookie only while the same login session is still active, so an old round's pagination never mixes into a
@@ -345,10 +374,37 @@ final class AccountService: ObservableObject {
             let (bytes, response) = try await session.data(for: request)
             try Task.checkCancellation()
             if let owner, owner != generation { throw CancellationError() }
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                throw HGError.message("猜你喜欢暂时不可用（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）")
+            guard let http = response as? HTTPURLResponse else {
+                throw GuessHTTPStatusError(statusCode: 0)
+            }
+            guard http.statusCode == 200 else {
+                throw GuessHTTPStatusError(statusCode: http.statusCode)
             }
             guard !bytes.isEmpty else { throw GuessEmptyResponse() }
+            return try ProtocolJSON.object(bytes)
+        }
+    }
+
+    /// 尽力异步上报已展示的推荐卡片曝光过滤信号；账号已变化或失败时静默忽略。
+    func reportRecommendationImpressions(owner: UUID?, impressions: [GuessImpression]) async {
+        guard !impressions.isEmpty else { return }
+        var account: GuessAccount?
+        if let owner {
+            guard owner == generation, authenticated, let candidate = credentials else { return }
+            account = GuessAccount(cookie: candidate.cookie, device: candidate.device)
+        }
+        let session = self.session
+        await GuessFeed.reportImpressions(
+            account: account,
+            impressions: impressions,
+            identity: { try await GuessIdentity.shared.identity(session: session) }
+        ) { request in
+            let (bytes, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            if let owner, owner != self.generation { throw CancellationError() }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, !bytes.isEmpty else {
+                throw HGError.message("推荐曝光上报未确认")
+            }
             return try ProtocolJSON.object(bytes)
         }
     }
@@ -562,7 +618,7 @@ final class AccountService: ObservableObject {
         request.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
         request.setValue(Self.website.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue(Self.website.absoluteString + "/", forHTTPHeaderField: "Referer")
-        let cookies = cookiePairs(candidate.cookie)
+        let cookies = AccountCredentials.cookiePairs(candidate.cookie)
         request.setValue(cookies["passport_csrf_token"] ?? cookies["passport_csrf_token_default"], forHTTPHeaderField: "x-tt-passport-csrf-token")
         let (bytes, response) = try await session.data(for: request)
         try Task.checkCancellation()
@@ -579,8 +635,7 @@ final class AccountService: ObservableObject {
         let body = gzip ? try plainBody.map(HGCrypto.gzip) : plainBody
         let ticket = generation
         try Task.checkCancellation()
-        var device = PlaybackRegistration.deviceProfile.merging(candidate.device) { _,new in new }
-        device["device_id"] = candidate.deviceID; device["iid"] = candidate.installID
+        var device = candidate.appDevice(base: PlaybackRegistration.deviceProfile)
         for key in ["version_code","manifest_version_code","update_version_code","pv_player"] { device[key] = body == nil ? "72232" : "73932" }
         device["version_name"] = body == nil ? "7.2.2.32" : "7.3.9.32"
         device["ts"] = String(Int64(Date().timeIntervalSince1970))
@@ -597,7 +652,7 @@ final class AccountService: ObservableObject {
         request.setValue("application/json; charset=utf-8,application/x-protobuf", forHTTPHeaderField: "Accept")
         for (key,value) in ["x-tt-request-tag":"t=0;n=0","sdk-version":"2","passport-sdk-version":"50561","x-xs-from-web":"0","x-tt-dt":""] { request.setValue(value,forHTTPHeaderField:key) }
         if body != nil { request.setValue("3.7.2.cn",forHTTPHeaderField:"x-vc-bdturing-sdk-version") }
-        request.setValue(appCookie(candidate), forHTTPHeaderField: "Cookie")
+        request.setValue(candidate.appRequestCookie, forHTTPHeaderField: "Cookie")
         if body != nil { request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type") }
         if gzip { request.setValue("gzip", forHTTPHeaderField: "Content-Encoding") }
         let (bytes,response) = try await session.data(for: request)
@@ -796,21 +851,6 @@ final class AccountService: ObservableObject {
     private func unique(_ values: [Drama]) -> [Drama] {
         var seen = Set<String>(); return Array(values.filter { seen.insert($0.id).inserted }.prefix(200))
     }
-    /// Website session plus the registered app-device cookies; the account's stable iid is authoritative.
-    private func appCookie(_ candidate: AccountCredentials) -> String {
-        var cookie = cookiePairs(candidate.cookie)
-        for (key,value) in cookiePairs(candidate.appDeviceCookie) where ["install_id","ttreq","store-region","store-region-src"].contains(key) { cookie[key] = value }
-        cookie["install_id"] = candidate.installID
-        return cookie.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-    }
-    private func cookiePairs(_ value: String) -> [String:String] {
-        var result = [String:String]()
-        for part in value.split(separator: ";") {
-            let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty { result[pair[0]] = pair[1] }
-        }
-        return result
-    }
     private func persist() throws {
         guard let credentials else { return }
         try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL, favorites: favorites, history: history, reservations: reservations, pendingProgress:Array(pendingProgress.values), likes: likes))
@@ -881,7 +921,7 @@ extension AccountService {
             for key in ["cdid", "klink_egdi"] { profile[key] = account.device[key] }
             profile["device_id"] = account.deviceID; profile["iid"] = account.installID
             device = profile
-            cookie = appCookie(account)
+            cookie = account.appRequestCookie
         } else {
             guard let identity = try await GuessIdentity.shared.identity(session: session) else {
                 throw HGError.message("暂时无法连接匿名评论服务，请稍后重试。")

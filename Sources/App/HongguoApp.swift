@@ -56,10 +56,22 @@ private struct RootTabView: View {
 
     var body: some View {
         TabView(selection: $selection.index) {
-            stack { HomeView() }.tabItem { Label("首页", systemImage: "house") }.tag(0)
-            stack { DiscoverView() }.tabItem { Label("发现", systemImage: "safari") }.tag(1)
-            stack { LibraryView() }.tabItem { Label("片单", systemImage: "rectangle.stack") }.tag(2)
-            stack { MyView() }.tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
+            stack { HomeView() }.tabItem {
+                Image(uiImage: AppTabIcons.image(for: .home, selected: selection.index == 0, theme: model.theme))
+                Text("首页")
+            }.tag(0)
+            stack { DiscoverView() }.tabItem {
+                Image(uiImage: AppTabIcons.image(for: .explore, selected: selection.index == 1, theme: model.theme))
+                Text("发现")
+            }.tag(1)
+            stack { LibraryView() }.tabItem {
+                Image(uiImage: AppTabIcons.image(for: .videoLibrary, selected: selection.index == 2, theme: model.theme))
+                Text("片单")
+            }.tag(2)
+            stack { MyView() }.tabItem {
+                Image(uiImage: AppTabIcons.image(for: .person, selected: selection.index == 3, theme: model.theme))
+                Text("我的")
+            }.tag(3)
         }
         .tint(model.appearance.accent)
         .toolbarBackground(model.appearance.background, for: .tabBar)
@@ -97,6 +109,11 @@ private struct LaunchUpdatePrompt: ViewModifier {
                 NavigationStack { UpdateView().toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { sheetVisible = false } } } }
                     .environmentObject(model)
             }
-            .task { release = await UpdateService.shared.checkOnLaunch() }
+            .task {
+                // Delay automatic launch update check so cold-start feed and preview playback get full network priority.
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                release = await UpdateService.shared.checkOnLaunch()
+            }
     }
 }

@@ -36,7 +36,6 @@ struct PlayerScreen: View {
     @State private var cleanScreen = false
     /// 竖屏沉浸: hides top status bar in portrait (pinch-out to enter, pinch-in to exit); stays active across episode swipes.
     @State private var portraitImmersive: Bool
-    /// Landscape switches episodes in place, without the portrait paging animation.
     @State private var landscape = false
     @State private var orientationBeforeTouchLock: UIInterfaceOrientationMask?
     @State private var loadingAllowedFor: PlayerLoadingPhase?
@@ -50,10 +49,14 @@ struct PlayerScreen: View {
     @State private var verticalGestureActive = false
     @State private var verticalGestureStart: Double = 0
     @State private var gestureHudHideTask: Task<Void, Never>?
+    @State private var initialFavorite: Bool?
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
     private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
+    private var canDragEpisode: Bool {
+        scenePhase == .active && !touchLocked && !playerPanelOpen && !surface.pipActive && !surface.pipStarting && !session.scrubbing
+    }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
     private var showsLoading: Bool { (!session.switchedEpisode && !session.seamlessTransition) || loadingAllowedFor == loadingPhase }
     /// Just under a picture wider than tall, as in the official app.
@@ -128,6 +131,7 @@ struct PlayerScreen: View {
             .onChange(of: scenePhase) { phase in
                 if phase == .active {
                     surface.setVideoLayerAttached(true)
+                    if !dragging && !sliding { session.releaseGesture() }
                     return
                 }
                 guard phase == .background, !surface.pipActive, !surface.pipStarting else { return }
@@ -146,7 +150,12 @@ struct PlayerScreen: View {
                     if UIApplication.shared.applicationState == .background, !surface.pipActive, !surface.pipStarting, !model.backgroundPlayback { session.suspend() }
                 }
             }
-            .onChange(of: landscape) { _ in cleanScreen = false; clearLandscapeGestureHud() }
+            .onChange(of: landscape) { _ in
+                dragCancelled()
+                cleanScreen = false
+                clearLandscapeGestureHud()
+            }
+            .onChange(of: canDragEpisode) { allowed in if !allowed { dragCancelled() } }
             .onChange(of: touchLocked) { _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
             .task(id: loadingPhase) { [phase = loadingPhase] in
                 guard session.switchedEpisode || session.seamlessTransition else { return }
@@ -155,10 +164,14 @@ struct PlayerScreen: View {
             }
             // An episode that changes mid-drag (autoplay at the end of a 2× hold, for example) ends that drag. The
             // gesture view's own cancellation can arrive during a view update, where its state change is dropped.
-            .onChange(of: session.index) { _ in if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true } }
+            .onChange(of: session.index) { _ in
+                dragCancelled()
+                if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true }
+            }
             // In full screen the controls step aside after a few seconds of playback.
             .task(id: autoHideKey) {
-                guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying, !session.scrubbing, !verticalGestureActive, !playerPanelOpen else { return }
+                guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying,
+                      !session.scrubbing, !verticalGestureActive, !dragging, !sliding, !playerPanelOpen else { return }
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { cleanScreen = true }
             }
@@ -192,16 +205,11 @@ struct PlayerScreen: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             if commentsVisible {
-                Button(action: session.toggle) {
-                    Color.clear.overlay {
-                        if session.rendered, !session.isPlaying, session.error == nil {
-                            RoundedPlayIcon(size: 50)
-                        }
-                    }.contentShape(Rectangle())
+                Button(action: closeComments) {
+                    Color.clear.contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(session.player == nil)
-                .accessibilityLabel(session.isPlaying ? "暂停播放" : "继续播放")
+                .accessibilityLabel("关闭评论")
                 .accessibilityIdentifier("player.commentVideo")
             } else {
                 playbackControls(in: geometry)
@@ -329,7 +337,10 @@ struct PlayerScreen: View {
             seekChanged: seekDragChanged,
             seekEnded: seekDragEnded,
             seekCancelled: seekDragCancelled,
-            landscapeEpisodeEnded: landscapeEpisodeEnded,
+            portraitEpisodeDirection: { direction in
+                guard !landscape, !touchLocked, !surface.pipActive else { return }
+                if direction > 0 { session.next() } else if direction < 0 { session.previous() }
+            },
             landscapeVerticalBegan: landscapeVerticalBegan,
             landscapeVerticalChanged: landscapeVerticalChanged,
             landscapeVerticalEnded: landscapeVerticalEnded,
@@ -389,15 +400,6 @@ struct PlayerScreen: View {
         guard let start = seekDragStart else { return }
         seekDragStart = nil
         session.endDragSeek(from: start, commit: false)
-    }
-
-    private func landscapeEpisodeEnded(_ translation: CGFloat, _ velocity: CGFloat) {
-        guard landscape, !touchLocked, !surface.pipActive, !session.scrubbing else { return }
-        switch PlayerGestureRules.episodeDirection(translation: translation, velocity: velocity, height: pageHeight) {
-        case 1: session.next()
-        case -1: session.previous()
-        default: break
-        }
     }
 
     private func landscapeVerticalBegan(_ kind: LandscapeGestureKind) {
@@ -507,7 +509,7 @@ struct PlayerScreen: View {
         return "双击" + action + "，可通过辅助功能操作切换上一集或下一集"
     }
 
-    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(playerPanelOpen)-\(touchLocked)-\(voiceOver || switchControl)" }
+    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(dragging || sliding)-\(playerPanelOpen)-\(touchLocked)-\(voiceOver || switchControl)" }
 
     private func toggleTouchLock() {
         let current = InterfaceOrientationLock.mask
@@ -593,22 +595,27 @@ struct PlayerScreen: View {
         ZStack { Color.black; EpisodePlaceholder(number: session.detail.episodes[index].index, title: session.detail.drama.title) }
     }
 
-    private func dragChanged(_ translation: CGFloat) {
-        guard !sliding, !landscape else { return }
+    private func dragChanged(_ translation: CGFloat, _ inLandscape: Bool) {
+        guard inLandscape == landscape, !sliding, canDragEpisode else { return }
         if !dragging { dragging = true; session.holdForGesture() }
         let atFirst = session.index == 0 && translation > 0
         let atLast = session.index + 1 >= session.detail.episodes.count && translation < 0
         dragOffset = atFirst || atLast ? translation * 0.28 : translation
     }
 
-    private func dragEnded(_ dx: CGFloat, _ dy: CGFloat, _ velocity: CGFloat) {
+    private func dragEnded(_ dx: CGFloat, _ dy: CGFloat, _ velocity: CGFloat, _ inLandscape: Bool) {
         guard dragging else { return }
-        dragging = false
-        let direction = PlayerGestureRules.portraitEpisodeDirection(dx: dx, dy: dy, velocity: velocity, height: pageHeight)
+        guard inLandscape == landscape, canDragEpisode else { dragCancelled(); return }
+        let direction = inLandscape
+            ? PlayerGestureRules.episodeDirection(translation: dy, velocity: velocity, height: pageHeight)
+            : PlayerGestureRules.portraitEpisodeDirection(dx: dx, dy: dy, velocity: velocity, height: pageHeight)
         let target = session.index + direction
-        if direction != 0, session.detail.episodes.indices.contains(target) { commitSlide(to: target); return }
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 }
-        if scenePhase == .active { session.releaseGesture() }
+        if direction != 0, session.detail.episodes.indices.contains(target) {
+            dragging = false
+            commitSlide(to: target)
+            return
+        }
+        dragCancelled()
         if direction == 1 { session.next() } else if direction == -1 { session.previous() }
     }
 
@@ -616,10 +623,10 @@ struct PlayerScreen: View {
         guard dragging else { return }
         dragging = false
         withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 }
-        if scenePhase == .active { session.releaseGesture() }
+        if scenePhase == .active || surface.pipActive || model.backgroundPlayback { session.releaseGesture() }
     }
 
-    /// Autoplay, buttons and the episode sheet slide the same way a swipe does. Touches are off until the slide ends.
+    /// Programmatic changes slide in portrait and switch in place in landscape, comments, and PiP.
     private func slide(to target: Int) {
         guard !sliding, !dragging, target != session.index, session.detail.episodes.indices.contains(target) else { return }
         // Keep playback in the same region while comments are open or the video is in full screen or PiP.
@@ -786,6 +793,15 @@ struct PlayerScreen: View {
     private var playerActions: some View {
         let favorited = model.isFavorite(session.detail.drama)
         let favoriteBusy = model.isFavoriteBusy(session.detail.drama)
+        let initial = initialFavorite ?? favorited
+        let favoriteDelta: Int64 = (favorited && !initial) ? 1 : ((!favorited && initial) ? -1 : 0)
+        let baseFavorites = session.detail.favorites
+        let displayFavorites = baseFavorites > 0 ? max(0, baseFavorites + favoriteDelta) : 0
+        let favoriteText = SeriesMetricFormat.railCount(displayFavorites, fallback: favorited ? "已收藏" : "收藏")
+        let currentEpisodeCommentCount = session.detail.episodes.indices.contains(session.index)
+            ? session.detail.episodes[session.index].commentCount
+            : 0
+        let commentText = SeriesMetricFormat.railCount(currentEpisodeCommentCount, fallback: "评论")
         return VStack(spacing: 7) {
             Button { model.toggleFavorite(session.detail.drama) } label: {
                 VStack(spacing: 3) {
@@ -797,7 +813,10 @@ struct PlayerScreen: View {
                             .foregroundStyle(favorited ? .yellow : .white)
                             .frame(height: 28)
                     }
-                    Text(favorited ? "已收藏" : "收藏").font(.caption2.weight(.medium))
+                    Text(favoriteText)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }.frame(minHeight: 48).frame(width: 52).contentShape(Rectangle())
             }
             .disabled(favoriteBusy)
@@ -807,7 +826,10 @@ struct PlayerScreen: View {
             Button(action: openComments) {
                 VStack(spacing: 3) {
                     Image(systemName: "bubble.left").font(.system(size: 24, weight: .semibold)).frame(height: 28)
-                    Text("评论").font(.caption2.weight(.medium))
+                    Text(commentText)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }.frame(minHeight: 48).frame(width: 52).contentShape(Rectangle())
             }
             .accessibilityLabel("本集评论")
@@ -815,6 +837,8 @@ struct PlayerScreen: View {
         }
         .shadow(color: .black.opacity(0.65), radius: 4, y: 1)
         .buttonStyle(.plain)
+        .onAppear { initialFavorite = model.isFavorite(session.detail.drama) }
+        .onChange(of: session.detail.drama.id) { _ in initialFavorite = model.isFavorite(session.detail.drama) }
     }
 
     private var preparationPanel: some View {
@@ -1023,7 +1047,7 @@ struct PlayerScreen: View {
         NavigationStack { DanmakuSettingsPanel(model: session.app)
             .navigationTitle("弹幕设置").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { danmakuVisible = false } } }
-        }.presentationDetents([.height(360)]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+        }.presentationDetents([.height(415), .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 }
 
@@ -1061,15 +1085,15 @@ private struct VideoGestureView: UIViewRepresentable {
     let doubleTap: (CGFloat) -> Void
     let holdBegan: () -> Void
     let holdEnded: () -> Void
-    let dragChanged: (CGFloat) -> Void
-    let dragEnded: (CGFloat, CGFloat, CGFloat) -> Void
+    let dragChanged: (CGFloat, Bool) -> Void
+    let dragEnded: (CGFloat, CGFloat, CGFloat, Bool) -> Void
     let dragCancelled: () -> Void
     /// A sideways drag as a fraction of the width, negative to the left.
     let seekBegan: () -> Void
     let seekChanged: (CGFloat) -> Void
     let seekEnded: (CGFloat) -> Void
     let seekCancelled: () -> Void
-    let landscapeEpisodeEnded: (CGFloat, CGFloat) -> Void
+    let portraitEpisodeDirection: (Int) -> Void
     /// Landscape vertical swipe for brightness or volume.
     let landscapeVerticalBegan: (LandscapeGestureKind) -> Void
     let landscapeVerticalChanged: (LandscapeGestureKind, CGFloat) -> Void
@@ -1109,6 +1133,7 @@ private struct VideoGestureView: UIViewRepresentable {
         /// Where the finger was when the hold began, then where the seek began once it moved past the threshold.
         private var holdAnchorX: CGFloat?
         private var holdSeeking = false
+        private var portraitSeeking = false
         private var activeLandscapeKind: LandscapeGestureKind?
         init(_ parent: VideoGestureView) { self.parent = parent }
         @objc func pinchChanged(_ gesture: UIPinchGestureRecognizer) {
@@ -1173,13 +1198,9 @@ private struct VideoGestureView: UIViewRepresentable {
                     default: break
                     }
                 case .switchEpisode:
-                    switch gesture.state {
-                    case .ended:
+                    pageDrag(gesture, in: view, landscape: true)
+                    if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
                         activeLandscapeKind = nil
-                        parent.landscapeEpisodeEnded(gesture.translation(in: view).y, gesture.velocity(in: view).y)
-                    case .cancelled, .failed:
-                        activeLandscapeKind = nil
-                    default: break
                     }
                 case .brightness, .volume:
                     switch gesture.state {
@@ -1199,11 +1220,44 @@ private struct VideoGestureView: UIViewRepresentable {
                 }
                 return
             }
+            if portraitSeeking {
+                let width = max(view.bounds.width, 1)
+                let height = max(view.bounds.height, 1)
+                let translation = gesture.translation(in: view)
+                switch gesture.state {
+                case .began:
+                    gesture.setTranslation(.zero, in: view)
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    parent.seekBegan()
+                case .changed:
+                    parent.seekChanged(translation.x / width)
+                case .ended:
+                    portraitSeeking = false
+                    switch PlayerGestureRules.portraitSeekOutcome(dx: Double(translation.x), dy: Double(translation.y), height: Double(height)) {
+                    case .commitSeek:
+                        parent.seekEnded(translation.x / width)
+                    case .cancelSeek:
+                        parent.seekCancelled()
+                    case .switchEpisode(let direction):
+                        parent.seekCancelled()
+                        parent.portraitEpisodeDirection(direction)
+                    }
+                case .cancelled, .failed:
+                    portraitSeeking = false
+                    parent.seekCancelled()
+                default: break
+                }
+                return
+            }
+            pageDrag(gesture, in: view, landscape: false)
+        }
+
+        private func pageDrag(_ gesture: UIPanGestureRecognizer, in view: UIView, landscape: Bool) {
             switch gesture.state {
-            case .began, .changed: parent.dragChanged(gesture.translation(in: view).y)
+            case .began, .changed: parent.dragChanged(gesture.translation(in: view).y, landscape)
             case .ended:
                 let translation = gesture.translation(in: view)
-                parent.dragEnded(translation.x, translation.y, gesture.velocity(in: view).y)
+                parent.dragEnded(translation.x, translation.y, gesture.velocity(in: view).y, landscape)
             case .cancelled, .failed: parent.dragCancelled()
             default: break
             }
@@ -1214,7 +1268,7 @@ private struct VideoGestureView: UIViewRepresentable {
             }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else { return true }
             let holdState = holdRecognizer?.state ?? .possible
-            guard holdState == .possible || (!parent.landscape && holdState == .failed) else { return false }
+            guard holdState == .possible || holdState == .failed else { return false }
             // A second finger makes this a pinch rather than a page drag or a landscape adjustment.
             guard pan.numberOfTouches <= 1 else { return false }
             let translation = pan.translation(in: view)
@@ -1222,8 +1276,23 @@ private struct VideoGestureView: UIViewRepresentable {
                 activeLandscapeKind = nil
                 let velocity = pan.velocity(in: view)
                 let motion = max(abs(translation.x), abs(translation.y)) > 1 ? translation : velocity
-                return abs(motion.y) > abs(motion.x)
+                if abs(motion.y) > abs(motion.x) {
+                    portraitSeeking = false
+                    return true
+                }
+                // Deliberate sideways swipe in portrait enters seek preview (avoiding top/bottom system edge zones).
+                guard holdState == .possible, parent.canSeek, abs(velocity.x) >= abs(velocity.y) * 1.5 else {
+                    portraitSeeking = false
+                    return false
+                }
+                let boundsView = view.window ?? view
+                let loc = view.convert(pan.location(in: view), to: boundsView)
+                let safe = boundsView.safeAreaInsets
+                let allowedY = loc.y >= max(safe.top + 12, 44) && loc.y <= boundsView.bounds.height - max(safe.bottom + 8, 32)
+                portraitSeeking = allowedY
+                return allowedY
             }
+            portraitSeeking = false
             let location = pan.location(in: view)
             let startInView = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
             let boundsView = view.window ?? view
@@ -1252,7 +1321,7 @@ private struct VideoGestureView: UIViewRepresentable {
                 dx: dx,
                 dy: dy,
                 settings: parent.gestureSettings
-            ) else {
+            ), holdState == .possible || kind == .switchEpisode else {
                 activeLandscapeKind = nil
                 return false
             }

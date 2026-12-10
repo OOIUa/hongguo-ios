@@ -1,63 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+
+private enum RankTabSelection: Hashable {
+    case drama(RankBoard)
+    case actor
+}
+
+private struct RankPodiumSlot<Value: Identifiable>: Identifiable {
+    let value: Value
+    let rank: Int
+    var id: Value.ID { value.id }
+}
 
 struct RankView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @State private var board: RankBoard? = .all
-
     @State private var actorBoard = ActorBoard.drama
+    @Namespace private var boardNamespace
 
-    var body: some View {
-        GeometryReader { geometry in
-            let wide = geometry.size.width >= 640 || (geometry.size.width >= 600 && geometry.size.width > geometry.size.height)
-            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-            layout {
-                if wide {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(RankBoard.allCases) { item in
-                                choice(item.label, selected: board == item) { board = item }
-                            }
-                            choice("演员榜", selected: board == nil) { board = nil }
-                            if board == nil {
-                                Divider()
-                                ForEach(ActorBoard.allCases) { item in
-                                    choice(item.title, selected: item == actorBoard) { actorBoard = item }
-                                }
-                            }
-                        }.padding(10)
-                    }.frame(width: min(180, geometry.size.width * 0.25))
-                } else {
-                    VStack(spacing: 8) {
-                        Picker("榜单", selection: $board) {
-                            ForEach(RankBoard.allCases) { Text($0.label).tag(Optional($0)) }
-                            Text("演员榜").tag(nil as RankBoard?)
-                        }.pickerStyle(.segmented)
-                        if board == nil {
-                            Picker("演员榜类型", selection: $actorBoard) {
-                                ForEach(ActorBoard.allCases) { Text($0.title).tag($0) }
-                            }.pickerStyle(.segmented)
-                        }
-                    }.padding(.horizontal, 16).padding(.vertical, 8)
-                }
-                if wide { Divider() }
-                if let board { DramaRankList(board: board).id(board) }
-                else { ActorRankEntries(board: actorBoard).id(actorBoard) }
-            }
-        }
-        .appBackground(model.appearance).navigationTitle("榜单").navigationBarTitleDisplayMode(.inline).secondaryPage()
+    private var activeSelection: RankTabSelection {
+        if let board { return .drama(board) }
+        return .actor
     }
 
-    private func choice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    var body: some View {
+        VStack(spacing: 0) {
+            EditorialHeroHeader(onBack: { dismiss() }) {
+                VStack(spacing: 2) {
+                    Text("红果热播榜单")
+                        .font(.system(size: 17, weight: .black))
+                        .foregroundStyle(.white)
+                    Text("每日实时更新 · 发现当下最火")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+            } bottom: {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(RankBoard.allCases) { item in
+                            boardPill(label: item.label, selected: activeSelection == .drama(item)) {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                    board = item
+                                }
+                            }
+                        }
+                        boardPill(label: "演员榜", selected: activeSelection == .actor) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                board = nil
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+
+            GeometryReader { geometry in
+                let maxWidth: CGFloat? = geometry.size.width >= 640 ? 780 : nil
+                Group {
+                    if let board {
+                        DramaRankList(board: board).id(board)
+                    } else {
+                        ActorRankEntries(board: $actorBoard).id(actorBoard)
+                    }
+                }
+                .frame(maxWidth: maxWidth)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+        }
+        .background(model.appearance.background.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .secondaryPage()
+    }
+
+    private func boardPill(label: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack {
-                Text(title)
-                Spacer()
-                if selected { Image(systemName: "checkmark") }
-            }.padding(.horizontal, 10).frame(minHeight: 44)
+            Text(label)
+                .font(.system(size: 13, weight: selected ? .bold : .medium))
+                .foregroundStyle(selected ? Color(hex: 0xA8321B) : .white.opacity(0.92))
+                .lineLimit(1)
+                .padding(.horizontal, 15)
+                .frame(minHeight: 34)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(Color.white)
+                            .matchedGeometryEffect(id: "rankBoardPill", in: boardNamespace)
+                    } else {
+                        Capsule()
+                            .fill(Color.white.opacity(0.16))
+                    }
+                }
         }
         .buttonStyle(.plain)
-        .foregroundStyle(selected ? model.appearance.accent : model.appearance.ink)
-        .background(selected ? model.appearance.soft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -74,32 +109,148 @@ private struct DramaRankList: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(entries) { entry in
-                    NavigationLink { DetailView(drama: entry.drama) } label: { row(entry) }.buttonStyle(.plain)
-                        .accessibilityIdentifier("rank.series.\(entry.id)")
-                        .onAppear { if entry.id == entries.last?.id { loadMore() } }
+            LazyVStack(alignment: .leading, spacing: 11) {
+                if entries.count >= 3 {
+                    dramaPodium(Array(entries.prefix(3)))
+                    ForEach(entries.dropFirst(3)) { entry in
+                        NavigationLink { DetailView(drama: entry.drama) } label: { row(entry) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("rank.series.\(entry.id)")
+                            .onAppear { if entry.id == entries.last?.id { loadMore() } }
+                    }
+                } else {
+                    ForEach(entries) { entry in
+                        NavigationLink { DetailView(drama: entry.drama) } label: { row(entry) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("rank.series.\(entry.id)")
+                            .onAppear { if entry.id == entries.last?.id { loadMore() } }
+                    }
                 }
                 if let error { FailureView(message: error) { self.error = nil; loadMore() } }
                 if loading { ProgressView().frame(maxWidth: .infinity).padding(20) }
-            }.padding(16)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
         .onAppear { if entries.isEmpty && !loading { reset() } }
         .onDisappear { request?.cancel(); loading = false }
     }
 
+    private func dramaPodium(_ topThree: [RankEntry]) -> some View {
+        // 视觉领奖台顺序：第 2 名（左）· 第 1 名（中，升高高亮）· 第 3 名（右）
+        let ordered: [RankPodiumSlot<RankEntry>] = [
+            RankPodiumSlot(value: topThree[1], rank: 2),
+            RankPodiumSlot(value: topThree[0], rank: 1),
+            RankPodiumSlot(value: topThree[2], rank: 3),
+        ]
+        return HStack(alignment: .bottom, spacing: 10) {
+            ForEach(ordered) { slot in
+                let entry = slot.value
+                let isFirst = slot.rank == 1
+                let medal = EditorialPalette.rankMedalColor(slot.rank, dark: model.appearance.dark)
+                NavigationLink { DetailView(drama: entry.drama) } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        PosterView(drama: entry.drama)
+                            .overlay(alignment: .bottom) {
+                                LinearGradient(
+                                    colors: [.clear, .black.opacity(0.72)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 46)
+                                .clipShape(RoundedRectangle(cornerRadius: 13))
+                                .allowsHitTesting(false)
+                            }
+                            .overlay(alignment: .topLeading) {
+                                Text("TOP \(slot.rank)")
+                                    .font(.system(size: 10, weight: .black))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2.5)
+                                    .background(medal, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .padding(6)
+                            }
+                            .overlay(alignment: .bottomLeading) {
+                                if !entry.heat.isEmpty {
+                                    Text(entry.heat)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 7)
+                                        .padding(.bottom, 5)
+                                }
+                            }
+                            .overlay {
+                                if isFirst {
+                                    RoundedRectangle(cornerRadius: 13)
+                                        .stroke(medal, lineWidth: 2)
+                                }
+                            }
+
+                        Text(entry.drama.title)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(model.appearance.ink)
+                            .lineLimit(1)
+                        Text(entry.drama.episodeCount > 0 ? "全 \(entry.drama.episodeCount) 集" : "查看剧集")
+                            .font(.system(size: 11))
+                            .foregroundStyle(model.appearance.muted)
+                            .lineLimit(1)
+                    }
+                    .padding(.bottom, isFirst ? 8 : 0)
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("rank.series.\(entry.id)")
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+    }
+
     private func row(_ entry: RankEntry) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text(entry.rank > 0 ? String(entry.rank) : "–").font(.headline.monospacedDigit()).frame(width: 32)
-                .foregroundStyle((1...3).contains(entry.rank) ? model.appearance.accent : model.appearance.muted)
-            PosterView(drama: entry.drama).frame(width: 76)
+        let medal = (1...3).contains(entry.rank)
+            ? EditorialPalette.rankMedalColor(entry.rank, dark: model.appearance.dark)
+            : model.appearance.muted
+        return HStack(alignment: .center, spacing: 12) {
+            Text(entry.rank > 0 ? String(entry.rank) : "–")
+                .font(.system(size: 16, weight: .black).monospacedDigit())
+                .frame(width: 28)
+                .foregroundStyle(medal)
+
+            PosterView(drama: entry.drama).frame(width: 72)
+
             VStack(alignment: .leading, spacing: 5) {
-                Text(entry.drama.title).font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.ink).lineLimit(2).multilineTextAlignment(.leading)
-                let facts = [entry.heat, entry.drama.episodeCount > 0 ? "全 \(entry.drama.episodeCount) 集" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                if !facts.isEmpty { Text(facts).font(.caption).foregroundStyle(model.appearance.accent).lineLimit(1) }
-                if !entry.drama.summary.isEmpty { Text(entry.drama.summary).font(.caption).foregroundStyle(model.appearance.muted).lineLimit(2).multilineTextAlignment(.leading) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }.contentShape(Rectangle())
+                Text(entry.drama.title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(model.appearance.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                let facts = [entry.heat, entry.drama.episodeCount > 0 ? "全 \(entry.drama.episodeCount) 集" : ""]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+                if !facts.isEmpty {
+                    Text(facts)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(model.appearance.accent)
+                        .lineLimit(1)
+                }
+                if !entry.drama.summary.isEmpty {
+                    Text(entry.drama.summary)
+                        .font(.caption)
+                        .foregroundStyle(model.appearance.muted)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(11)
+        .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(EditorialPalette.cardBorder(dark: model.appearance.dark), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
     }
 
     private func reset() {
@@ -132,7 +283,7 @@ private struct DramaRankList: View {
 }
 
 private struct ActorRankEntries: View {
-    let board: ActorBoard
+    @Binding var board: ActorBoard
     @EnvironmentObject private var model: AppModel
     @State private var actors: [RankedActor] = []
     @State private var next: ActorRankCursor?
@@ -144,25 +295,29 @@ private struct ActorRankEntries: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(actors) { actor in
-                    NavigationLink { SearchView(initialQuery: actor.name) } label: {
-                        HStack(spacing: 12) {
-                            Text(String(actor.rank)).font(.headline.monospacedDigit()).frame(minWidth: 30)
-                            AsyncImage(url: actor.avatar) { phase in
-                                if let image = phase.image { image.resizable().scaledToFill() }
-                                else { Text(String(actor.name.prefix(1))).foregroundStyle(model.appearance.accent) }
-                            }.frame(width: 50, height: 50).background(model.appearance.soft, in: Circle()).clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(actor.name).font(.headline)
-                                if !actor.popularity.isEmpty { Text(actor.popularity).font(.caption).foregroundStyle(model.appearance.accent) }
-                                if !actor.intro.isEmpty { Text(actor.intro).font(.caption).foregroundStyle(model.appearance.muted).lineLimit(2) }
+            LazyVStack(alignment: .leading, spacing: 11) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(ActorBoard.allCases) { item in
+                            EditorialTagChip(title: item.title, selected: item == board) {
+                                board = item
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(model.appearance.muted)
-                        }.multilineTextAlignment(.leading).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityHint("搜索演员作品").accessibilityIdentifier("rank.actor.\(actor.id)")
+                        }
+                    }
+                    .padding(.bottom, 4)
                 }
+
+                if actors.count >= 3 {
+                    actorPodium(Array(actors.prefix(3)))
+                    ForEach(actors.dropFirst(3)) { actor in
+                        actorRow(actor)
+                    }
+                } else {
+                    ForEach(actors) { actor in
+                        actorRow(actor)
+                    }
+                }
+
                 if let error {
                     FailureView(message: error) { request = UUID() }
                 } else if loading {
@@ -170,9 +325,11 @@ private struct ActorRankEntries: View {
                 } else if next != nil {
                     Button("加载更多演员") { request = UUID() }.frame(maxWidth: .infinity, minHeight: 44)
                 } else if loaded && actors.isEmpty {
-                    Text("暂无演员榜数据").foregroundStyle(model.appearance.muted).frame(maxWidth: .infinity)
+                    EmptyStateView(symbol: "person.2", title: "暂无演员榜数据", message: "请稍后再来看看。")
                 }
-            }.padding(16)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
         .task(id: request) {
             guard finishedRequest != request, !loaded || next != nil else { return }
@@ -194,5 +351,129 @@ private struct ActorRankEntries: View {
                 loaded = true
             } catch { if !Task.isCancelled { self.error = friendlyError(error) } }
         }
+    }
+
+    private func actorPodium(_ topThree: [RankedActor]) -> some View {
+        let ordered: [RankPodiumSlot<RankedActor>] = [
+            RankPodiumSlot(value: topThree[1], rank: 2),
+            RankPodiumSlot(value: topThree[0], rank: 1),
+            RankPodiumSlot(value: topThree[2], rank: 3),
+        ]
+        return HStack(alignment: .bottom, spacing: 10) {
+            ForEach(ordered) { slot in
+                let actor = slot.value
+                let isFirst = slot.rank == 1
+                let medal = EditorialPalette.rankMedalColor(slot.rank, dark: model.appearance.dark)
+                NavigationLink { SearchView(initialQuery: actor.name) } label: {
+                    VStack(spacing: 6) {
+                        Text("TOP \(slot.rank)")
+                            .font(.system(size: 10, weight: .black))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(medal, in: Capsule())
+
+                        AsyncImage(url: actor.avatar) { phase in
+                            if let image = phase.image {
+                                image.resizable().scaledToFill()
+                            } else {
+                                Text(String(actor.name.prefix(1)))
+                                    .font(.system(size: isFirst ? 20 : 17, weight: .bold))
+                                    .foregroundStyle(model.appearance.accent)
+                            }
+                        }
+                        .frame(width: isFirst ? 56 : 46, height: isFirst ? 56 : 46)
+                        .background(model.appearance.soft, in: Circle())
+                        .clipShape(Circle())
+                        .overlay {
+                            if isFirst { Circle().stroke(medal, lineWidth: 2) }
+                        }
+
+                        Text(actor.name)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(model.appearance.ink)
+                            .lineLimit(1)
+
+                        if !actor.popularity.isEmpty {
+                            Text(actor.popularity)
+                                .font(.system(size: 11))
+                                .foregroundStyle(model.appearance.accent)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, isFirst ? 14 : 10)
+                    .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(
+                                isFirst ? EditorialPalette.accentBorder(model.appearance) : EditorialPalette.cardBorder(dark: model.appearance.dark),
+                                lineWidth: 1
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("搜索演员作品")
+                .accessibilityIdentifier("rank.actor.\(actor.id)")
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 4)
+    }
+
+    private func actorRow(_ actor: RankedActor) -> some View {
+        let medal = (1...3).contains(actor.rank)
+            ? EditorialPalette.rankMedalColor(actor.rank, dark: model.appearance.dark)
+            : model.appearance.muted
+        return NavigationLink { SearchView(initialQuery: actor.name) } label: {
+            HStack(spacing: 12) {
+                Text(actor.rank > 0 ? String(actor.rank) : "–")
+                    .font(.system(size: 16, weight: .black).monospacedDigit())
+                    .foregroundStyle(medal)
+                    .frame(minWidth: 26)
+
+                AsyncImage(url: actor.avatar) { phase in
+                    if let image = phase.image { image.resizable().scaledToFill() }
+                    else { Text(String(actor.name.prefix(1))).font(.headline).foregroundStyle(model.appearance.accent) }
+                }
+                .frame(width: 48, height: 48)
+                .background(model.appearance.soft, in: Circle())
+                .clipShape(Circle())
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(actor.name)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(model.appearance.ink)
+                    if !actor.popularity.isEmpty {
+                        Text(actor.popularity)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(model.appearance.accent)
+                    }
+                    if !actor.intro.isEmpty {
+                        Text(actor.intro)
+                            .font(.caption)
+                            .foregroundStyle(model.appearance.muted)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(model.appearance.muted)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(EditorialPalette.cardBorder(dark: model.appearance.dark), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("搜索演员作品")
+        .accessibilityIdentifier("rank.actor.\(actor.id)")
     }
 }

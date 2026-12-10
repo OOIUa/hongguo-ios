@@ -161,25 +161,18 @@ struct MyView: View {
         }
     }
 
-    @ViewBuilder
     private func continueWatchingCard(latest: LibraryEntry?) -> some View {
-        if let latest {
-            NavigationLink {
-                DetailView(drama: latest.drama, resume: latest)
-            } label: {
-                ContinueWatchingSurface(entry: latest)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("my.continueWatching")
-        } else {
-            Button {
+        Button {
+            if let latest {
+                model.play(latest.drama, resume: latest)
+            } else {
                 model.tabSelection.index = 0
-            } label: {
-                ContinueWatchingSurface(entry: nil)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("my.continueWatching")
+        } label: {
+            ContinueWatchingSurface(entry: latest)
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("my.continueWatching")
     }
 
     private func statTile<Destination: View>(
@@ -557,6 +550,10 @@ struct AboutView: View {
                 Toggle("启动时检查更新", isOn: $updates.checksOnLaunch)
                     .accessibilityIdentifier("about.launchCheck")
 
+                Toggle("参与 Beta 版本更新", isOn: $updates.includeBeta)
+                    .disabled(updates.busy)
+                    .accessibilityIdentifier("about.betaUpdates")
+
                 Picker("更新线路", selection: $updates.route) {
                     ForEach(UpdateRoute.allCases) { route in
                         Text(route.title).tag(route)
@@ -567,7 +564,7 @@ struct AboutView: View {
             } header: {
                 Text("版本更新")
             } footer: {
-                Text("开启后每次启动静默检查新版本；自动线路依次尝试官方 GitHub、gh-proxy 和 ghfast。")
+                Text("开启后每次启动静默检查新版本；自动线路依次尝试官方 GitHub、gh-proxy、ghfast 和 gh.monlor。")
             }
 
             Section {

@@ -18,6 +18,27 @@ enum PlaybackRequestProfile {
     static let build = "V417IR"
     static let mobileUserAgent = "com.phoenix.read/\(parameters["version_code"]!) (Linux; U; Android \(parameters["os_version"]!); zh_CN_#Hans; \(parameters["device_type"]!); Build/\(build);tt-ok/3.12.13.20)"
     static let tabUserAgent = mobileUserAgent
+
+    /// Builds a playback User-Agent matching `device_type` in `values`, falling back to `mobileUserAgent`.
+    static func userAgent(for values: [String: String]) -> String {
+        let defaultModel = parameters["device_type"]!
+        guard let raw = values["device_type"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != defaultModel else { return mobileUserAgent }
+        let safe = headerModel(reportedValue(raw))
+        return "com.phoenix.read/\(parameters["version_code"]!) (Linux; U; Android \(parameters["os_version"]!); zh_CN_#Hans; \(safe); Build/\(build);tt-ok/3.12.13.20)"
+    }
+
+    static func reportedValue(_ value: String?) -> String {
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.count <= 128,
+              !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return "unknown" }
+        return value
+    }
+
+    static func headerModel(_ value: String) -> String {
+        if value.unicodeScalars.allSatisfy({ $0.value < 127 }) { return value }
+        return value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "unknown"
+    }
 }
 
 extension DramaAPI {

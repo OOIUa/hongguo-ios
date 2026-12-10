@@ -67,6 +67,7 @@ struct PlaybackRequest: Identifiable {
     let index: Int
     let position: Double
     let recordsLocalHistory: Bool
+    var onClose: (@MainActor (LibraryEntry) -> Void)? = nil
 }
 
 @MainActor
@@ -238,13 +239,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
+    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil,
+              onClose: (@MainActor (LibraryEntry) -> Void)? = nil) {
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
         let entry = resume ?? progress(for: detail.drama.id)
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
         let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
-        playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition, recordsLocalHistory: recordsLocalHistory ?? (resume == nil))
+        playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition,
+                                   recordsLocalHistory: recordsLocalHistory ?? (resume == nil), onClose: onClose)
     }
 
     func play(_ drama: Drama, resume: LibraryEntry? = nil) {
@@ -275,7 +278,43 @@ final class CatalogLoader: ObservableObject {
     private var task: Task<Void, Never>?
     private var preloadedCovers = Set<String>()
 
-    func load(reset: Bool = false, fetch: @escaping (Int) async throws -> DramaPage) {
+    func hydrateStartupCache(_ cached: [Drama]) {
+        guard dramas.isEmpty, !cached.isEmpty else { return }
+        dramas = cached
+        hasMore = true
+        isLoading = false
+        error = nil
+    }
+
+    func loadBehindStartupCache(onComplete: (([Drama]?) -> Void)? = nil, fetch: @escaping () async throws -> DramaPage) {
+        task?.cancel()
+        let ticket = UUID(); generation = ticket
+        error = nil
+        task = Task { [weak self] in
+            do {
+                let page = try await fetch()
+                try Task.checkCancellation()
+                guard let self, self.generation == ticket else { return }
+                let kept = Array(self.dramas.prefix(1))
+                var existing = Set(kept.map(\.id))
+                let fresh = page.dramas.filter { existing.insert($0.id).inserted }
+                let combined = kept + fresh
+                self.dramas = combined
+                self.hasMore = page.hasMore && !fresh.isEmpty
+                self.offset = page.nextOffset
+                self.isLoading = false
+                onComplete?(combined)
+            } catch is CancellationError { }
+            catch {
+                guard let self, self.generation == ticket else { return }
+                self.isLoading = false
+                self.error = friendlyError(error)
+                onComplete?(nil)
+            }
+        }
+    }
+
+    func load(reset: Bool = false, onSuccess: (([Drama]) -> Void)? = nil, fetch: @escaping (Int) async throws -> DramaPage) {
         if isLoading && !reset { return }
         if !reset && !dramas.isEmpty && !hasMore { return }
         task?.cancel()
@@ -294,6 +333,7 @@ final class CatalogLoader: ObservableObject {
                 self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requestedOffset
                 self.offset = page.nextOffset
                 self.isLoading = false
+                onSuccess?(self.dramas)
             } catch is CancellationError { }
             catch {
                 guard let self, self.generation == ticket else { return }

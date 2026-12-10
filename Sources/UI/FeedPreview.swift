@@ -24,6 +24,7 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var progress: Double = 0
     @Published private(set) var detail: DramaDetail?
     private var task: Task<Void, Never>?
+    private var detailTask: Task<Void, Never>?
     private var ticket = UUID()
     private var stream: ProgressivePlayback?
     private var pinnedURL: URL?
@@ -39,35 +40,57 @@ final class FeedPreview: ObservableObject {
         stop()
         dramaID = drama.id
         let ticket = UUID(); self.ticket = ticket
+        let fastVID = retry ? drama.firstEpisodeVID : ""
+        if !fastVID.isEmpty {
+            // Fetch full details concurrently for heat badge, comments drawer, and episode-2 handoff without delaying video start.
+            detailTask = Task { [weak self] in
+                guard let loaded = try? await DramaAPI.shared.detail(drama: drama) else { return }
+                guard let self, self.ticket == ticket, !Task.isCancelled else { return }
+                self.detail = loaded
+            }
+        }
         task = Task { [weak self] in
             do {
-                let detail = try await DramaAPI.shared.detail(drama: drama)
-                guard let first = detail.episodes.first else { throw HGError.message("这部剧暂时没有可播放剧集") }
+                let episodeID: String
+                let seriesID: String
+                var loadedDetail: DramaDetail?
+                if !fastVID.isEmpty {
+                    episodeID = fastVID
+                    seriesID = drama.id
+                } else {
+                    let detail = try await DramaAPI.shared.detail(drama: drama)
+                    guard let first = detail.episodes.first else { throw HGError.message("这部剧暂时没有可播放剧集") }
+                    episodeID = first.id
+                    seriesID = detail.drama.id
+                    loadedDetail = detail
+                }
                 let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
-                let track = try await DramaAPI.shared.track(episodeID: first.id, seriesID: detail.drama.id, quality: quality)
+                let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality)
                 try Task.checkCancellation()
                 let item: AVPlayerItem
-                if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: first.id) {
+                if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: episodeID) {
                     await MediaPreparer.shared.pin(url)
                     guard let self, self.ticket == ticket, !Task.isCancelled else { await MediaPreparer.shared.unpin(url); return }
                     self.pinnedURL = url
                     item = AVPlayerItem(url: url)
                 } else {
-                    let stream = try await ProgressivePlayback.open(track: track, episodeID: first.id) { _, _ in }
+                    let stream = try await ProgressivePlayback.open(track: track, episodeID: episodeID) { _, _ in }
                     guard let self, self.ticket == ticket, !Task.isCancelled else { stream.close(); return }
                     self.stream = stream
                     item = AVPlayerItem(asset: stream.asset)
                     item.preferredForwardBufferDuration = 3
                 }
                 guard let self, self.ticket == ticket else { return }
-                self.detail = detail
+                if let loadedDetail { self.detail = loadedDetail }
                 self.install(item, ticket: ticket)
             } catch is CancellationError {
             } catch {
                 guard let self, self.ticket == ticket else { return }
                 if retry, !(error is DramaAPI.PlaybackRefusal), !(error is PublicEpisodeSource.Failure) {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard self.ticket == ticket, !Task.isCancelled else { return }
+                    if fastVID.isEmpty {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard self.ticket == ticket, !Task.isCancelled else { return }
+                    }
                     self.dramaID = nil; self.play(drama, retry: false); return
                 }
                 self.failed = true
@@ -123,7 +146,9 @@ final class FeedPreview: ObservableObject {
     }
 
     func stop() {
-        task?.cancel(); task = nil; ticket = UUID()
+        task?.cancel(); task = nil
+        detailTask?.cancel(); detailTask = nil
+        ticket = UUID()
         observations.removeAll()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }; endObserver = nil
         if let timeObserver { observedPlayer?.removeTimeObserver(timeObserver) }; timeObserver = nil; observedPlayer = nil

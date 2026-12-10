@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from OOIUa/hongguo-android Client/WebSource/AppSource and their attributed upstreams.
 import Foundation
+import CoreMedia
+import VideoToolbox
 
 final class ProtocolSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -8,7 +10,7 @@ final class ProtocolSessionDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 actor DramaAPI {
-    static let shared = DramaAPI()
+    static let shared = DramaAPI(playbackIdentityFile: PlaybackIdentityStore.applicationFile)
     private static let playbackBudget: TimeInterval = 20
     // A lookup and its child requests share a deadline even while this actor serves other episodes.
     @TaskLocal static var playbackDeadline: TimeInterval?
@@ -24,22 +26,29 @@ actor DramaAPI {
     private var searchCursors: [String: SearchCursor] = [:]
     private(set) var lastPlaybackTrace = ""
     private var registrationCooldown = PlaybackRegistration.Cooldown()
+    private let playbackIdentityStore: PlaybackIdentityStore?
+    private var loadedPlaybackIdentity = false
     private var successfulPlaybackIdentity: RegisteredIdentity?
+    private var playbackIdentityGeneration = UUID()
     private var relatedCache: [String: [RelatedWork]] = [:]
     private var releaseCache: [String: String] = [:]
     private let suggestionWebID = UUID().uuidString.lowercased()
     private var filterCache: [String: [FilterGroup]] = [:]
     private var comicRankPager: ComicRankPager?
+    private let hevcHardwareSupported: Bool?
+    static let defaultHardwareHEVCSupport: @Sendable () -> Bool = { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
 
     private struct SearchCursor { var upstreamOffset = 0; var passback = ""; var searchID = ""; var results = [Drama](); var hasMore = true; var fetchedAt = Date() }
 
-    init(resourceDirectory: URL? = nil, configuration: URLSessionConfiguration = .ephemeral) {
+    init(resourceDirectory: URL? = nil, configuration: URLSessionConfiguration = .ephemeral, playbackIdentityFile: URL? = nil, hevcHardwareSupported: Bool? = nil) {
+        self.hevcHardwareSupported = hevcHardwareSupported
         let config = configuration.copy() as! URLSessionConfiguration
         config.httpCookieStorage = nil; config.urlCache = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = false; config.timeoutIntervalForRequest = 18; config.timeoutIntervalForResource = 25
         config.httpMaximumConnectionsPerHost = 3
         session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         signer = resourceDirectory.map { ProtocolSigner(resourceDirectory: $0) } ?? .shared
+        playbackIdentityStore = playbackIdentityFile.map(PlaybackIdentityStore.init(file:))
         let bytes = HGCrypto.random(7)
         let value = bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
         deviceID = String(1_000_000_000_000_000 + value % 9_000_000_000_000_000)
@@ -53,10 +62,11 @@ actor DramaAPI {
         }
     }
 
-    func browse(genre: String, filters: [String: String], offset: Int) async throws -> DramaPage {
+    func browse(genre: String, filters: [String: String], offset: Int, onlyToday: Bool = false) async throws -> DramaPage {
         let genre = ["short_play", "comic_series", "ai_series"].contains(genre) ? genre : "short_play"
+        let filterToday = onlyToday && genre == "short_play"
         let start = max(0, offset)
-        let key = genre + "|" + filters.keys.sorted().map { "\($0)=\(filters[$0] ?? "")" }.joined(separator: "&")
+        let key = genre + "|" + (filterToday ? "today=1|" : "") + filters.keys.sorted().map { "\($0)=\(filters[$0] ?? "")" }.joined(separator: "&")
         if start == 0 {
             if seenByDiscovery[key] == nil, seenByDiscovery.count >= 32, let oldest = seenByDiscovery.keys.first { seenByDiscovery.removeValue(forKey: oldest) }
             seenByDiscovery[key] = []
@@ -65,7 +75,7 @@ actor DramaAPI {
         var cursor = start, dramas = [Drama](), more = false
         let selected = selection(genre: genre, filters: filters)
         // A bounded continuation fills sparse pages without turning a single gesture into an unbounded crawl.
-        for _ in 0..<3 {
+        for _ in 0..<(filterToday ? 4 : 3) {
             let body: [String: Any] = ["filter_ids":seen.suffix(180).joined(separator: ","), "req_scene":genre == "short_play" ? "default" : genre,
                 "offset":cursor, "need_selector_panel":false, "limit":18 - dramas.count, "select_items":selected,
                 "session_id":"", "req_type":"only_content", "client_req_type":3]
@@ -73,17 +83,34 @@ actor DramaAPI {
             let data = ProtocolJSON.dictionary(response["data"]), raw = ProtocolJSON.array(data["video_data"])
             guard !raw.isEmpty else { more = false; break }
             var known = Set(seen)
+            var todayCount = 0
             for item in raw {
-                if let drama = parseDrama(ProtocolJSON.dictionary(item)), known.insert(drama.id).inserted { dramas.append(drama); seen.append(drama.id) }
+                let row = ProtocolJSON.dictionary(item)
+                let isToday = Self.hasTodayTag(row)
+                if isToday { todayCount += 1 }
+                guard let drama = parseDrama(row), known.insert(drama.id).inserted else { continue }
+                seen.append(drama.id)
+                if filterToday && !isToday { continue }
+                dramas.append(drama)
             }
             let declared = ProtocolJSON.integer(data["next_offset"])
             let next = declared > cursor ? declared : cursor + raw.count
-            more = ProtocolJSON.bool(data["has_more"], default: true) && next > cursor
+            more = ProtocolJSON.bool(data["has_more"], default: true) && next > cursor && (!filterToday || todayCount > 0)
             cursor = next
             if !more || dramas.count >= 18 { break }
         }
         seenByDiscovery[key] = Array(seen.suffix(180))
         return DramaPage(dramas: dramas, hasMore: more && !dramas.isEmpty, nextOffset: cursor)
+    }
+
+    static func hasTodayTag(_ item: [String: Any]) -> Bool {
+        for entry in ProtocolJSON.array(item["sub_title_list"]) {
+            let row = ProtocolJSON.dictionary(entry)
+            if ProtocolJSON.text(row["content"]).trimmingCharacters(in: .whitespacesAndNewlines) == "今日上新" {
+                return true
+            }
+        }
+        return false
     }
 
     func filters(genre: String) async throws -> [FilterGroup] {
@@ -198,10 +225,19 @@ actor DramaAPI {
                 let index = max(1, ProtocolJSON.integer(row["vid_index"]))
                 let rawTitle = ProtocolJSON.text(row["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let title = rawTitle.isEmpty || (!intro.isEmpty && intro.contains(rawTitle)) ? "第\(index)集" : String(rawTitle.prefix(30))
-                return Episode(id: id, index: index, title: title)
+                let comments = max(0, ProtocolJSON.int64(row["comment_count"]))
+                return Episode(id: id, index: index, title: title, commentCount: comments)
             }.sorted { $0.index < $1.index }
             guard !episodes.isEmpty else { continue }
-            let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
+            let updated = Drama(
+                id: drama.id,
+                title: firstText(video["series_title"], drama.title),
+                coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)),
+                summary: intro.isEmpty ? drama.summary : intro,
+                episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])),
+                firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
+                commentCount: max(episodes.first?.commentCount ?? 0, drama.commentCount)
+            )
             let result = DramaDetail(
                 drama: updated,
                 episodes: episodes,
@@ -219,6 +255,12 @@ actor DramaAPI {
         guard (1...100).contains(page) else { throw HGError.message("榜单页码无效") }
         let data = try await fetch(url: WebsiteCatalog.rankURL(board, page: page), headers: ["User-Agent":WebsiteCatalog.userAgent, "Accept":"text/html,*/*"])
         return try WebsiteCatalog.parseRank(String(decoding: data, as: UTF8.self), board: board, page: page)
+    }
+
+    func upcomingRank(page: Int) async throws -> UpcomingRankPage {
+        guard (1...100).contains(page) else { throw HGError.message("榜单页码无效") }
+        let data = try await fetch(url: WebsiteCatalog.upcomingRankURL(page: page), headers: ["User-Agent":WebsiteCatalog.userAgent, "Accept":"text/html,*/*"])
+        return try WebsiteCatalog.parseUpcomingRank(String(decoding: data, as: UTF8.self), page: page)
     }
 
     func suggestions(query: String) async throws -> [String] {
@@ -427,6 +469,12 @@ actor DramaAPI {
         let items = (rawList as? [Any] ?? Array(ProtocolJSON.dictionary(rawList).values)).map { ProtocolJSON.dictionary($0) }
         let normalizedQuality = requestedQuality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let wantPx = (normalizedQuality.isEmpty || normalizedQuality == "auto" || normalizedQuality == "best") ? 0 : PlaybackQuality.pixels(of: normalizedQuality)
+        let hevcSupported = hevcHardwareSupported ?? Self.defaultHardwareHEVCSupport()
+        let hasH264 = items.contains { item in
+            let meta = ProtocolJSON.dictionary(item["video_meta"])
+            let codec = firstText(item["codec_type"], meta["codec_type"]).lowercased()
+            return ["h264", "avc", "avc1"].contains(codec)
+        }
         let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, qualityPixels: Int, quality: String)? in
             let meta = ProtocolJSON.dictionary(item["video_meta"]), codec = firstText(item["codec_type"],meta["codec_type"]).lowercased()
             let rank = ["h264","avc","avc1"].contains(codec) ? 0 : ["hevc","h265","hvc1","hev1","bytevc1"].contains(codec) ? 1 : 2
@@ -454,7 +502,14 @@ actor DramaAPI {
                 if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
                 return a.rank < b.rank
             }
-            return a.rank == b.rank ? a.pixels > b.pixels : a.rank < b.rank
+            // Auto quality (aligned with Android #79): highest resolution first, H.264 preferred on ties;
+            // demote HEVC behind H.264 only when hardware HEVC decoding is unavailable.
+            let aDemoted = hasH264 && a.rank == 1 && !hevcSupported
+            let bDemoted = hasH264 && b.rank == 1 && !hevcSupported
+            if aDemoted != bDemoted { return !aDemoted }
+            if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
+            if a.pixels != b.pixels { return a.pixels > b.pixels }
+            return a.rank < b.rank
         }
         // Only the fallback compatibility requests have been seen to change the codec (see fallbackTrack).
         if compatible.isEmpty, items.contains(where: { ["bytevc2","bvc2"].contains(firstText($0["codec_type"],ProtocolJSON.dictionary($0["video_meta"])["codec_type"]).lowercased()) }) {
@@ -546,6 +601,11 @@ actor DramaAPI {
         let budget = min(requestedBudget, (Self.playbackDeadline ?? .infinity) - ProcessInfo.processInfo.systemUptime)
         guard budget > 0 else { throw URLError(.timedOut) }
         lastPlaybackTrace = ""
+        if !loadedPlaybackIdentity {
+            loadedPlaybackIdentity = true
+            successfulPlaybackIdentity = playbackIdentityStore?.load()
+        }
+        let identityGeneration = playbackIdentityGeneration
         let identity: RegisteredIdentity
         if let cached = successfulPlaybackIdentity { identity = cached }
         else { identity = try await newIdentity() }
@@ -594,7 +654,7 @@ actor DramaAPI {
                         do {
                             let track = try await use(value)
                             try Task.checkCancellation()
-                            if successfulPlaybackIdentity == nil { successfulPlaybackIdentity = identity }
+                            rememberPlaybackIdentity(identity, generation: identityGeneration)
                             trace.append(label + "=ok")
                             return track
                         } catch {
@@ -605,7 +665,7 @@ actor DramaAPI {
                     }
                 } catch is CompatibilityWindowEnded { trace.append(label + "=budget")
                 } catch let error as PlaybackRefusal {
-                    forgetPlaybackIdentity(identity, after: error)
+                    forgetPlaybackIdentity(identity, generation: identityGeneration, after: error)
                     trace.append(label + (error.isBackoff ? "=backoff" : "=rejected"))
                     throw error
                 } catch { try Self.checkPlaybackStop(error); trace.append(label + "=failed"); recordFailure(error) }
@@ -626,22 +686,28 @@ actor DramaAPI {
             } catch is CompatibilityWindowEnded { break
             } catch is CancellationError { throw CancellationError()
             } catch let error as PlaybackRefusal {
-                forgetPlaybackIdentity(identity, after: error)
+                forgetPlaybackIdentity(identity, generation: identityGeneration, after: error)
                 trace.append(label + (error.isBackoff ? "=backoff" : "=rejected"))
                 throw error
             } catch let error as HGError {
                 try Task.checkCancellation()
-                if case .message(let text) = error, text == Self.rejectedPlayback { forgetPlaybackIdentity(identity); trace.append(label + "=rejected"); throw error }
+                if case .message(let text) = error, text == Self.rejectedPlayback {
+                    forgetPlaybackIdentity(identity, generation: identityGeneration)
+                    trace.append(label + "=rejected")
+                    throw error
+                }
                 trace.append(label + "=failed"); hardFailure = error; continue
             } catch { try Self.checkPlaybackStop(error); trace.append(label + "=failed"); recordFailure(error); continue }
             do {
                 let track = try await use(model)
                 try Task.checkCancellation()
-                if successfulPlaybackIdentity == nil { successfulPlaybackIdentity = identity }
+                rememberPlaybackIdentity(identity, generation: identityGeneration)
                 trace.append(label + "=ok")
                 return track
             } catch is CancellationError { throw CancellationError()
-            } catch let error as PlaybackRefusal { forgetPlaybackIdentity(identity, after: error); throw error
+            } catch let error as PlaybackRefusal {
+                forgetPlaybackIdentity(identity, generation: identityGeneration, after: error)
+                throw error
             } catch {
                 try Self.checkPlaybackStop(error)
                 trace.append(label + "=unusable")
@@ -672,8 +738,18 @@ actor DramaAPI {
 
     private struct CompatibilityWindowEnded: Error {}
 
-    private func forgetPlaybackIdentity(_ identity: RegisteredIdentity, after refusal: PlaybackRefusal? = nil) {
-        if refusal?.isBackoff != true, successfulPlaybackIdentity == identity { successfulPlaybackIdentity = nil }
+    private func rememberPlaybackIdentity(_ identity: RegisteredIdentity, generation: UUID) {
+        guard generation == playbackIdentityGeneration, successfulPlaybackIdentity == nil else { return }
+        successfulPlaybackIdentity = identity
+        playbackIdentityStore?.save(identity)
+    }
+
+    private func forgetPlaybackIdentity(_ identity: RegisteredIdentity, generation: UUID, after refusal: PlaybackRefusal? = nil) {
+        guard refusal?.isBackoff != true, generation == playbackIdentityGeneration, successfulPlaybackIdentity == identity else { return }
+        successfulPlaybackIdentity = nil
+        // An in-flight lookup can finish with a track after this identity has already been rejected.
+        playbackIdentityGeneration = UUID()
+        playbackIdentityStore?.remove(identity)
     }
 
     struct PlaybackRefusal: LocalizedError {
@@ -1013,8 +1089,13 @@ actor DramaAPI {
         guard let id = ProtocolJSON.identifier(row["series_id"] ?? row["book_id"]) else { return nil }
         let title = stripHTML(firstText(row["title"],row["series_title"],row["book_name"]))
         guard !title.isEmpty else { return nil }
+        let vid = ProtocolJSON.identifier(row["vid"]) ?? ""
+        let commentCount = max(0, ProtocolJSON.int64(row["comment_count"]))
         return Drama(id: id, title: title, coverURL: cleanURL(firstText(row["cover"],row["series_cover"],row["thumb_url"])),
-            summary: stripHTML(firstText(row["video_desc"],row["series_intro"],row["abstract"])), episodeCount: ProtocolJSON.integer(row["episode_cnt"] ?? row["episode_count"]))
+            summary: stripHTML(firstText(row["video_desc"],row["series_intro"],row["abstract"])),
+            episodeCount: ProtocolJSON.integer(row["episode_cnt"] ?? row["episode_count"]),
+            firstEpisodeVID: vid,
+            commentCount: commentCount)
     }
     private func parseSearch(_ cell: [String: Any]) -> Drama? {
         let vd = ProtocolJSON.dictionary(cell["video_detail"]), value = cell["video_data"]
@@ -1024,7 +1105,8 @@ actor DramaAPI {
         let highlight = ProtocolJSON.dictionary(ProtocolJSON.dictionary(cell["search_high_light"])["title"])
         return parseDrama(["series_id":firstText(cell["book_id"],cell["search_result_id"],cell["series_id"]),
             "title":firstText(highlight["text"],vd["series_title"],vdata["title"],inner["series_title"]),"episode_cnt":count,
-            "cover":firstText(vdata["cover"],inner["series_cover"]),"series_intro":firstText(inner["series_intro"],vd["series_intro"])])
+            "cover":firstText(vdata["cover"],inner["series_cover"]),"series_intro":firstText(inner["series_intro"],vd["series_intro"]),
+            "vid":firstText(vdata["vid"],inner["vid"])])
     }
     private func firstText(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }
     /// 官方详情把热度文案放在 `series_sub_title_list`，例如「红果热度值8480万」。

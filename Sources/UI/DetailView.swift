@@ -10,6 +10,7 @@ struct DetailView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var selected = 0
+    @State private var lastPlayback: LibraryEntry?
     @State private var reverseEpisodes = false
     @State private var showFullSummary = false
     @State private var related: [RelatedWork] = []
@@ -46,7 +47,12 @@ struct DetailView: View {
             }
         }.appBackground(model.appearance).navigationTitle("剧集详情").navigationBarTitleDisplayMode(.inline)
             .task(id: drama.id) { await reviews.open(seriesID: drama.id) }
-            .task(id: drama.id) { reverseEpisodes = false; await load() }
+            .task(id: drama.id) {
+                reverseEpisodes = false
+                if lastPlayback?.id != drama.id { lastPlayback = nil }
+                await load()
+            }
+            .onChange(of: account.playbackToken) { _ in lastPlayback = nil }
             // Secondary content: a failure leaves the section out without affecting the drama itself.
             .task(id: drama.id) {
                 related = (try? await DramaAPI.shared.related(id: drama.id)) ?? []
@@ -83,7 +89,22 @@ struct DetailView: View {
 
     @ViewBuilder private var playButton: some View {
         if let detail, !detail.episodes.isEmpty {
-            Button { model.play(detail, index: selected, resume: resume) } label: { Label("播放第 \(detail.episodes[min(selected, detail.episodes.count - 1)].index) 集", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).frame(height: 52) }.buttonStyle(.borderedProminent).tint(model.appearance.accent).padding(.horizontal, 20).padding(.vertical, 12).background(model.appearance.background)
+            Button { play(detail, index: selected) } label: {
+                Label("播放第 \(detail.episodes[min(selected, detail.episodes.count - 1)].index) 集", systemImage: "play.fill")
+                    .font(.headline).frame(maxWidth: .infinity).frame(height: 52)
+            }
+            .buttonStyle(.borderedProminent).tint(model.appearance.accent)
+            .padding(.horizontal, 20).padding(.vertical, 12).background(model.appearance.background)
+            .accessibilityIdentifier("detail.play")
+        }
+    }
+
+    private func play(_ detail: DramaDetail, index: Int) {
+        model.play(detail, index: index, resume: lastPlayback ?? resume, recordsLocalHistory: resume == nil) {
+            [selected = $selected, lastPlayback = $lastPlayback] entry in
+            guard let index = detail.episodes.firstIndex(where: { $0.id == entry.episodeID }) else { return }
+            lastPlayback.wrappedValue = entry
+            selected.wrappedValue = index
         }
     }
 
@@ -237,7 +258,7 @@ struct DetailView: View {
                 if detail.episodes.isEmpty { EmptyStateView(symbol: "film", title: "暂无可播放剧集", message: "可以稍后重试获取选集。") }
                 let grid = LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
                     ForEach(displayed, id: \.element.id) { index, episode in
-                        Button { selected = index; model.play(detail, index: index, resume: resume) } label: {
+                        Button { selected = index; play(detail, index: index) } label: {
                             Text("\(episode.index)").font(.subheadline.weight(selected == index ? .bold : .regular)).frame(maxWidth: .infinity).frame(height: 46)
                                 .foregroundStyle(selected == index ? .white : model.appearance.ink)
                                 .background(selected == index ? model.appearance.accent : model.appearance.surface, in: RoundedRectangle(cornerRadius: 11))
@@ -435,7 +456,9 @@ struct DetailView: View {
             let loaded = try await DramaAPI.shared.detail(drama: drama)
             try Task.checkCancellation()
             detail = loaded
-            selected = (resume ?? model.progress(for: drama.id))?.resumeIndex(in: loaded.episodes) ?? 0
+            let lastEpisodeID = lastPlayback?.episodeID
+            selected = loaded.episodes.firstIndex { $0.id == lastEpisodeID }
+                ?? (resume ?? model.progress(for: drama.id))?.resumeIndex(in: loaded.episodes) ?? 0
             loading = false
         } catch is CancellationError { }
         catch { loading = false; self.error = friendlyError(error) }

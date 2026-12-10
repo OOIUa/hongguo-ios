@@ -24,13 +24,14 @@ struct UpdateView: View {
                 if let route = service.usedRoute { Text("本次使用：\(route.title)").font(.caption).foregroundStyle(.secondary) }
                 if service.phase == .checking { Button("取消检查", role: .cancel) { service.cancel() }.accessibilityIdentifier("updates.cancel") }
                 Toggle("启动时检查更新", isOn: $service.checksOnLaunch).accessibilityIdentifier("updates.launchCheck")
+                Toggle("参与 Beta 版本更新", isOn: $service.includeBeta).disabled(service.busy).accessibilityIdentifier("updates.betaToggle")
             } header: { Text("版本更新") } footer: {
-                Text("开启后每次启动会在后台读取更新说明，发现新版本时弹窗提示；检查失败不会打扰。自动线路依次尝试官方 GitHub、gh-proxy 和 ghfast；手动线路使用所选服务。")
+                Text("开启启动检查后会在后台读取更新说明，发现新版本时弹窗提示；开启 Beta 后会同时检查最新预发布测试版。自动线路依次尝试官方 GitHub、gh-proxy、ghfast 和 gh.monlor；手动线路使用所选服务。")
             }
 
             if let manifest = service.manifest {
                 Section {
-                    LabeledContent("版本", value: "\(manifest.version)（\(manifest.build)）")
+                    LabeledContent("版本", value: service.manifestIsBeta ? "\(manifest.version)（\(manifest.build) · Beta）" : "\(manifest.version)（\(manifest.build)）")
                     LabeledContent("系统要求", value: "iOS \(manifest.minimumOSVersion) 及以上")
                     LabeledContent("安装包", value: ByteCountFormatter.string(fromByteCount: Int64(manifest.size), countStyle: .file))
                     if let date = UpdateRules.publicationDate(manifest.publishedAt) { LabeledContent("发布于", value: date.formatted(date: .abbreviated, time: .omitted)) }
