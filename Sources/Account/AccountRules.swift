@@ -1,11 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import CoreFoundation
 
 /// Counters of the signed-in account; nil when the platform does not report one.
 struct AccountStats: Sendable {
     var follows: Int?
     var fans: Int?
     var likes: Int?
+}
+
+struct CloudReservation: Identifiable, Codable {
+    var id: String { drama.id }
+    var canOpen: Bool { online && id == Self.unprefixed(id) }
+    let drama: Drama
+    let online: Bool
+    let publishText: String
+    /// `schedule_publish_time` in milliseconds; absent in data saved before 0.1.22.
+    var publishAt: Int64?
+    /// The list item's write identifier can differ from the playable drama ID.
+    var itemID: String? = nil
+
+    func matches(_ id: String) -> Bool {
+        let lookupID = Self.unprefixed(id)
+        return Self.unprefixed(self.id) == lookupID || itemID == id || itemID == lookupID
+    }
+
+    static func unprefixed(_ id: String) -> String {
+        id.hasPrefix("reservation:") ? String(id.dropFirst("reservation:".count)) : id
+    }
+
+    /// Preserve a cached wire ID when the same reservation moves into the online category.
+    static func cancellationTarget(_ id: String, cached: [Self], fresh: [Self]) -> (itemID: String, online: Bool, displayID: String)? {
+        let cachedIDs = Set(cached.filter { $0.matches(id) }.compactMap(\.itemID))
+        let candidates = fresh.filter { $0.matches(id) || ($0.itemID.map(cachedIDs.contains) ?? false) }
+        guard let first = candidates.first, let itemID = first.itemID,
+              cachedIDs.isEmpty || cachedIDs == [itemID],
+              candidates.allSatisfy({ $0.itemID == itemID }) else { return nil }
+        return (itemID, first.online, first.id)
+    }
 }
 
 enum AccountRules {
@@ -129,6 +161,48 @@ enum AccountRules {
     static func reserveRefusal(code: Int) -> String {
         code == 101144 ? "红果风控拒绝了本次预约（错误码 101144），未写入账号；可稍后重试或在官方 App 预约"
             : "红果拒绝了本次预约（错误码 \(code)），未写入账号"
+    }
+
+    static func reservationItemID(_ raw: Any?) -> String? {
+        if let value = raw as? String { return businessID(value) }
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        return ProtocolJSON.identifier(raw)
+    }
+
+    static let reservationDeletePath = "/reading/user/subscribe/delete/v0/"
+
+    static func reservationDeleteBody(itemID: String, online: Bool) throws -> Data {
+        guard reservationItemID(itemID) != nil else { throw HGError.message("无法识别这条预约") }
+        return try ProtocolJSON.data([
+            "item_id": [itemID], "all_select": false, "not_del_item_id": [String](),
+            "is_online": online, "tab_type": 13,
+        ])
+    }
+
+    static func reservationDeleteRejected(_ reply: [String: Any]) throws -> Bool {
+        guard let value = ProtocolJSON.dictionary(reply["data"])["del_fail_list"], !(value is NSNull) else { return false }
+        guard let failures = value as? [Any] else { throw HGError.message("取消预约结果格式发生变化") }
+        return !failures.isEmpty
+    }
+
+    /// A short page ends only a legacy response without the official continuation fields.
+    static func nextReservationOffset(_ data: [String: Any], offset: Int, rowCount: Int, pageSize: Int,
+                                      addedRows: Bool) throws -> Int? {
+        let hasMore: Bool?
+        switch ProtocolJSON.text(data["has_more"]).lowercased() {
+        case "true", "1": hasMore = true
+        case "false", "0": hasMore = false
+        default:
+            guard data["has_more"] == nil else { throw HGError.message("预约列表分页格式发生变化") }
+            hasMore = nil
+        }
+        if !(hasMore ?? (rowCount >= pageSize)) { return nil }
+        if let next = Int(ProtocolJSON.text(data["next_offset"])), next > offset { return next }
+        if hasMore == nil, addedRows {
+            let (next, overflow) = offset.addingReportingOverflow(pageSize)
+            if !overflow, next > offset { return next }
+        }
+        throw HGError.message("预约列表未读取完整")
     }
 
     static func favoriteRefusal(code: Int) -> String {

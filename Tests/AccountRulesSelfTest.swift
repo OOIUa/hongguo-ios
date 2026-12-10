@@ -14,6 +14,59 @@ struct AccountRulesSelfTest {
         try check((try? shelf(#"{"code":0,"data":null}"#)) == nil, "light-shelf-null-data-rejected")
         try check((try? shelf(#"{"code":0,"data":{"video_shelf_info":[{"series_id":"bad"}]}}"#)) == nil, "light-shelf-bad-rows-rejected")
         try check(AccountRules.reserveRefusal(code: 101144).contains("风控") && AccountRules.reserveRefusal(code: 4).contains("错误码 4"), "reserve-refusal-text")
+        let reservationID = "7702763145030290457"
+        let rawReservation = try ProtocolJSON.object(Data(#"{"item_id":7702763145030290457}"#.utf8))
+        try check(AccountRules.reservationItemID(rawReservation["item_id"]) == reservationID, "reservation-preserves-large-list-id")
+        try check(AccountRules.reservationItemID("item-Aa01") == "item-Aa01", "reservation-preserves-opaque-list-id")
+        try check(AccountRules.reservationItemID(NSNumber(value: true)) == nil, "reservation-rejects-bool-id")
+        try check(AccountRules.reservationDeletePath == "/reading/user/subscribe/delete/v0/", "reservation-delete-endpoint")
+        let deletion = try ProtocolJSON.object(AccountRules.reservationDeleteBody(itemID: reservationID, online: true))
+        try check(Set(deletion.keys) == ["item_id", "all_select", "not_del_item_id", "is_online", "tab_type"] &&
+                  deletion["item_id"] as? [String] == [reservationID] && deletion["not_del_item_id"] as? [String] == [] &&
+                  deletion["all_select"] as? Bool == false && deletion["is_online"] as? Bool == true &&
+                  deletion["tab_type"] as? Int == 13, "reservation-delete-exact-body")
+        try check((try? AccountRules.reservationDeleteBody(itemID: "0", online: false)) == nil, "reservation-delete-rejects-invalid-id")
+        try check((try? AccountRules.reservationDeleteRejected(["data": ["del_fail_list": [0]]])) == true,
+                  "reservation-delete-per-item-refusal")
+        try check((try? AccountRules.reservationDeleteRejected(["data": ["del_fail_list": []]])) == false &&
+                  (try? AccountRules.reservationDeleteRejected(["data": ["del_fail_list": NSNull()]])) == false,
+                  "reservation-delete-empty-refusal-list")
+        try check((try? AccountRules.reservationDeleteRejected(["data": ["del_fail_list": "bad"]])) == nil,
+                  "reservation-delete-malformed-refusal-list")
+        let onlineDrama = Drama(id: "701", title: "待播测试剧", coverURL: "", summary: "", episodeCount: 12)
+        let legacy = CloudReservation(drama: onlineDrama, online: true, publishText: "", publishAt: nil)
+        let legacyData = try JSONEncoder().encode(legacy)
+        let restored = try JSONDecoder().decode(CloudReservation.self, from: legacyData)
+        try check(restored.itemID == nil && restored.matches("701") && restored.canOpen, "reservation-legacy-cache-remains-readable")
+        let migrated = CloudReservation(drama: onlineDrama, online: true, publishText: "", publishAt: nil, itemID: reservationID)
+        try check(migrated.matches("701") && migrated.matches("reservation:" + reservationID) && !migrated.matches("702"),
+                  "reservation-matches-display-and-raw-id-after-online-transition")
+        let placeholder = CloudReservation(drama: Drama(id: "reservation:" + reservationID, title: "预约作品", coverURL: "", summary: "", episodeCount: 0),
+                                           online: true, publishText: "", publishAt: nil, itemID: reservationID)
+        try check(placeholder.matches(reservationID) && !placeholder.canOpen, "reservation-placeholder-cannot-open-as-playable-series")
+        let previous = CloudReservation(drama: onlineDrama, online: false, publishText: "", publishAt: nil, itemID: reservationID)
+        let next = CloudReservation(drama: Drama(id: "702", title: "线上作品", coverURL: "", summary: "", episodeCount: 1),
+                                    online: true, publishText: "", publishAt: nil, itemID: reservationID)
+        let target = CloudReservation.cancellationTarget(previous.id, cached: [previous], fresh: [next])
+        try check(target?.itemID == reservationID && target?.online == true, "reservation-deletes-from-fresh-online-category")
+        let conflicting = CloudReservation(drama: onlineDrama, online: false, publishText: "", publishAt: nil, itemID: "703")
+        try check(CloudReservation.cancellationTarget(previous.id, cached: [previous], fresh: [conflicting, next]) == nil,
+                  "reservation-rejects-ambiguous-write-target")
+        func nextReservationPage(_ raw: [String: Any], count: Int, added: Bool = true) throws -> Int? {
+            try AccountRules.nextReservationOffset(raw, offset: 20, rowCount: count, pageSize: 20, addedRows: added)
+        }
+        let shortContinuation = try nextReservationPage(["has_more": true, "next_offset": 32], count: 12)
+        let explicitEnd = try nextReservationPage(["has_more": false], count: 20)
+        let legacyContinuation = try nextReservationPage([:], count: 20)
+        let legacyEnd = try nextReservationPage([:], count: 8)
+        try check(shortContinuation == 32 && explicitEnd == nil && legacyContinuation == 40 && legacyEnd == nil,
+                  "reservation-pagination-continues-and-stops-on-confirmed-pages")
+        do {
+            _ = try nextReservationPage(["has_more": true, "next_offset": 20], count: 20)
+            throw HGError.message("FAIL reservation-invalid-cursor-accepted")
+        } catch let error as HGError {
+            try check(error.localizedDescription.contains("未读取完整"), "reservation-nonadvancing-cursor-is-incomplete")
+        }
         try check(AccountRules.favoriteRefusal(code: 101144).contains("风控") && AccountRules.favoriteRefusal(code: 4).contains("错误码 4"), "favorite-refusal-text")
         try check(AccountRules.needsMetadata(Drama(id: "701", title: "剧集 701", coverURL: "", summary: "", episodeCount: 0)), "placeholder-needs-metadata")
         try check(!AccountRules.needsMetadata(Drama(id: "701", title: "真剧名", coverURL: "https://p.example/a.jpg", summary: "", episodeCount: 10)), "complete-drama-no-metadata-needed")
@@ -62,6 +115,6 @@ struct AccountRulesSelfTest {
         let accountStats = AccountRules.stats(["data":["follow_user_num":1,"fans_num":2,"recv_digg_num":3]])
         try check(accountStats.follows == 1 && accountStats.fans == 2 && accountStats.likes == 3, "stats-parsed")
         try check(AccountRules.stats(["data":[:]]).follows == nil, "stats-missing")
-        print("PASS account identity, website authentication, cookie scope, avatar URLs and names: 34 cases")
+        print("PASS account rules, reservation deletion and pagination")
     }
 }

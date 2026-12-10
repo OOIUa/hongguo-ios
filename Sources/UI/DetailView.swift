@@ -14,7 +14,7 @@ struct DetailView: View {
     @State private var reverseEpisodes = false
     @State private var showFullSummary = false
     @State private var related: [RelatedWork] = []
-    @State private var reserving: RelatedWork?
+    @State private var reservationChange: ReservationChange?
     @State private var castIntroID: String?
     @State private var visibleEpisodeID: String?
     @State private var showReviews = false
@@ -63,10 +63,7 @@ struct DetailView: View {
                     related[index].releaseText = text
                 }
             }
-            .alert("预约这部作品？", isPresented: Binding(get: { reserving != nil }, set: { if !$0 { reserving = nil } }), presenting: reserving) { work in
-                Button("预约") { Task { await account.reserve(work) } }
-                Button("取消", role: .cancel) { }
-            } message: { work in Text("将在红果账号中预约《\(work.drama.title)》\(work.releaseText.isEmpty ? "" : "（\(work.releaseText)）")，上线后可在账号的预约列表查看。") }
+            .reservationConfirmation($reservationChange, account: account)
             .fullScreenCover(isPresented: $showPosterPreview) {
                 PosterOriginalPreview(drama: detail?.drama ?? drama)
             }
@@ -384,14 +381,17 @@ struct DetailView: View {
     }
 
     @ViewBuilder private func reserveCapsule(_ work: RelatedWork, reserved: Bool) -> some View {
-        if reserved {
-            reservePillLabel(symbol: "checkmark", text: "已预约", reserved: true)
-        } else if account.authenticated {
-            Button { reserving = work } label: {
-                reservePillLabel(symbol: account.busy ? nil : "bookmark", text: account.busy ? "预约中…" : "预约", reserved: false)
+        if account.authenticated {
+            Button {
+                let owner = account.playbackToken
+                reservationChange = reserved ? .cancel(work.drama, owner: owner) : .reserve(work, owner: owner)
+            } label: {
+                reservePillLabel(symbol: reserved || account.busy ? nil : "bookmark",
+                                 text: reserved ? "取消预约" : (account.busy ? "预约中…" : "预约"), reserved: reserved)
             }
             .buttonStyle(.plain)
             .disabled(account.busy)
+            .accessibilityLabel(reserved ? "取消《\(work.drama.title)》的预约" : "预约《\(work.drama.title)》")
         } else {
             NavigationLink { AccountView() } label: {
                 reservePillLabel(symbol: "bookmark", text: "登录预约", reserved: false)

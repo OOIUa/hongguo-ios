@@ -56,7 +56,7 @@ struct NewDramaCalendarView: View {
     @State private var upcomingError: String?
     @State private var upcomingFailedPage = 1
     @State private var upcomingTask: Task<Void, Never>?
-    @State private var reservingWork: RelatedWork?
+    @State private var reservationChange: ReservationChange?
     private let genres = [("short_play", "短剧"), ("comic_series", "漫剧"), ("ai_series", "AI 剧")]
     private let todayStamp = TodayCalendarStamp.current()
 
@@ -198,12 +198,7 @@ struct NewDramaCalendarView: View {
                 loadRecent(reset: true)
             }
         }
-        .alert("预约这部作品？", isPresented: Binding(get: { reservingWork != nil }, set: { if !$0 { reservingWork = nil } }), presenting: reservingWork) { work in
-            Button("预约") { Task { await account.reserve(work) } }
-            Button("取消", role: .cancel) { }
-        } message: { work in
-            Text("将在红果账号中预约《\(work.drama.title)》\(work.releaseText.isEmpty ? "" : "（\(work.releaseText)）")，上线后可在我的预约查看。")
-        }
+        .reservationConfirmation($reservationChange, account: account)
     }
 
     private func loadRecent(reset: Bool) {
@@ -315,7 +310,6 @@ struct NewDramaCalendarView: View {
     }
 
     @ViewBuilder private var officialUpcomingBoard: some View {
-        let reservedIDs = Set(account.reservations.map(\.id))
         if upcomingLoading && upcomingEntries.isEmpty {
             ProgressView("正在加载官方预约榜…")
                 .frame(maxWidth: .infinity)
@@ -330,7 +324,7 @@ struct NewDramaCalendarView: View {
                     officialUpcomingRow(
                         entry: entry,
                         showConnector: index < upcomingEntries.count - 1,
-                        reserved: reservedIDs.contains(entry.id)
+                        reserved: account.isReserved(entry.id)
                     )
                     .onAppear {
                         if index >= upcomingEntries.count - 3 && upcomingPage > 0 && upcomingPage < upcomingTotalPages && !upcomingLoading && upcomingError == nil {
@@ -421,16 +415,19 @@ struct NewDramaCalendarView: View {
                         Spacer(minLength: 4)
                         if account.authenticated {
                             Button {
-                                guard !reserved else { return }
-                                reservingWork = RelatedWork(
-                                    drama: entry.drama,
-                                    season: "预告",
-                                    upcoming: true,
-                                    seasonNumber: 0,
-                                    releaseText: entry.expectedPublishText
-                                )
+                                if reserved {
+                                    reservationChange = .cancel(entry.drama, owner: account.playbackToken)
+                                } else {
+                                    reservationChange = .reserve(RelatedWork(
+                                        drama: entry.drama,
+                                        season: "预告",
+                                        upcoming: true,
+                                        seasonNumber: 0,
+                                        releaseText: entry.expectedPublishText
+                                    ), owner: account.playbackToken)
+                                }
                             } label: {
-                                Text(reserved ? "已预约" : "预约")
+                                Text(reserved ? "取消预约" : "预约")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(reserved ? model.appearance.muted : .white)
                                     .padding(.horizontal, 12)
@@ -438,7 +435,8 @@ struct NewDramaCalendarView: View {
                                     .background(reserved ? model.appearance.soft : model.appearance.accent, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(reserved || account.busy)
+                            .disabled(account.busy)
+                            .accessibilityLabel(reserved ? "取消《\(entry.drama.title)》的预约" : "预约《\(entry.drama.title)》")
                         }
                     }
                 }
@@ -493,12 +491,7 @@ struct NewDramaCalendarView: View {
                         }
                         LazyVGrid(columns: threePosterColumns, spacing: 16) {
                             ForEach(group.items) { item in
-                                let label = releaseLabel(item.publishText, publishAtMs: item.publishAt ?? 0)
-                                EditorialPosterTile(
-                                    drama: item.drama,
-                                    badge: "预约",
-                                    caption: label.isEmpty ? "待公布上线时间" : label
-                                )
+                                reservationTile(item)
                             }
                         }
                     }
@@ -512,18 +505,29 @@ struct NewDramaCalendarView: View {
                         }
                         LazyVGrid(columns: threePosterColumns, spacing: 16) {
                             ForEach(online) { item in
-                                NavigationLink { DetailView(drama: item.drama) } label: {
-                                    EditorialPosterTile(
-                                        drama: item.drama,
-                                        badge: "已上线",
-                                        badgeColor: Color.green,
-                                        caption: "已上线 · 点击观看"
-                                    )
-                                }.buttonStyle(.plain)
+                                reservationTile(item)
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func reservationTile(_ item: CloudReservation) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if item.canOpen {
+                NavigationLink { DetailView(drama: item.drama) } label: {
+                    EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green, caption: "已上线 · 点击观看")
+                }.buttonStyle(.plain)
+            } else if item.online {
+                EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green, caption: "已上线")
+            } else {
+                let label = releaseLabel(item.publishText, publishAtMs: item.publishAt ?? 0)
+                EditorialPosterTile(drama: item.drama, badge: "预约", caption: label.isEmpty ? "待公布上线时间" : label)
+            }
+            ReservationCancelButton(drama: item.drama, disabled: account.busy) {
+                reservationChange = .cancel(item.drama, owner: account.playbackToken)
             }
         }
     }

@@ -4,15 +4,6 @@ import Foundation
 import Combine
 import CryptoKit
 
-struct CloudReservation: Identifiable, Codable {
-    var id: String { drama.id }
-    let drama: Drama
-    let online: Bool
-    let publishText: String
-    /// `schedule_publish_time` in milliseconds; absent in data saved before 0.1.22.
-    var publishAt: Int64?
-}
-
 private struct AccountSnapshot: Codable {
     var credentials: AccountCredentials
     var profileID: String
@@ -99,6 +90,9 @@ final class AccountService: ObservableObject {
     )
     static let website = URL(string: "https://hongguoduanju.com")!
     static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+    private static let reservationPageSize = 20
+    private static let reservationDisplayPages = 5
+    private static let reservationVerificationPages = 50
     @Published private(set) var state = "未登录"
     @Published private(set) var nickname = ""
     @Published private(set) var avatarURL = ""
@@ -295,10 +289,9 @@ final class AccountService: ObservableObject {
             listErrors.append("账户历史：" + safeMessage(error))
         }
         do {
-            let online = try await fetchReservations(candidate, online: true)
-            let upcoming = try await fetchReservations(candidate, online: false)
+            let fetched = try await allReservations(candidate)
             guard ticket == generation else { return }
-            reservations = online + upcoming
+            reservations = fetched
         } catch {
             guard ticket == generation else { return }
             if handleExpired(error) { return }
@@ -482,30 +475,27 @@ final class AccountService: ObservableObject {
         uploadEpoch = UUID(); uploadTask?.cancel(); uploadTask = nil; uploadWaiting = false
         if !keepForce { forceUploadPending = false }
     }
-    func isReserved(_ id: String) -> Bool { reservations.contains { $0.id == id || $0.id == "reservation:" + id } }
+    func isReserved(_ id: String) -> Bool { reservations.contains { $0.matches(id) } }
 
     /// Reserves an upcoming work. The write is followed by a separate read, because code 0 only acknowledges it; a failure is never retried.
-    func reserve(_ work: RelatedWork) async {
-        guard authenticated, let candidate = credentials, !busy, work.upcoming, let itemID = Int64(work.id), itemID > 0 else { return }
+    func reserve(_ work: RelatedWork, expectedOwner: UUID) async {
+        guard expectedOwner == generation, authenticated, let candidate = credentials,
+              !busy, work.upcoming, let itemID = Int64(work.id), itemID > 0 else { return }
         let ticket = generation; busy = true; message = nil
         defer { if ticket == generation { busy = false } }
         var submitted = false
         var acknowledged = false
-        func read() async throws -> [CloudReservation] {
-            let online = try await fetchReservations(candidate, online: true)
-            let upcoming = try await fetchReservations(candidate, online: false)
-            return online + upcoming
-        }
         do {
-            let before = try await read()
+            let before = try await allReservations(candidate)
             guard ticket == generation else { return }
             reservations = before
             if isReserved(work.id) { message = "已在云端预约"; return }
             submitted = true
             _ = try await appJSON(candidate, path: "/reading/bookapi/search/uncover_subscribe/v1/",
                                   body: ProtocolJSON.data(["item_id":itemID,"item_type":3,"op_type":1,"subscribe_source":0]), gzip: true)
+            guard ticket == generation else { return }
             acknowledged = true
-            let after = try await read()
+            let after = try await allReservations(candidate)
             guard ticket == generation else { return }
             reservations = after; try? persist()
             message = isReserved(work.id) ? "已确认云端预约成功" : "云端未确认本次预约，请稍后刷新核对；不会自动重试"
@@ -514,6 +504,50 @@ final class AccountService: ObservableObject {
             if !handleExpired(error) {
                 if submitted, !acknowledged, let refusal = error as? AccountFailure { message = AccountRules.reserveRefusal(code: refusal.code) }
                 else { message = submitted ? "预约结果不确定，请稍后刷新核对；不会自动重试" : safeMessage(error) }
+            }
+        }
+    }
+
+    /// Resolves the fresh list item and category before sending one delete.
+    func cancelReservation(_ id: String, expectedOwner: UUID) async {
+        guard expectedOwner == generation, authenticated, let candidate = credentials, !busy else { return }
+        let ticket = generation
+        busy = true; message = nil
+        defer { if ticket == generation { busy = false } }
+        var submitted = false
+        var acknowledged = false
+        do {
+            let before = try await allReservations(candidate)
+            guard ticket == generation else { return }
+            guard let target = CloudReservation.cancellationTarget(id, cached: reservations, fresh: before) else {
+                message = "暂时无法核对这条预约，请刷新后重试。"
+                return
+            }
+            reservations = before
+            try? persist()
+            let body = try AccountRules.reservationDeleteBody(itemID: target.itemID, online: target.online)
+            submitted = true
+            let (reply, _) = try await appJSON(candidate, path: AccountRules.reservationDeletePath, body: body)
+            guard ticket == generation else { return }
+            acknowledged = true
+            if try AccountRules.reservationDeleteRejected(reply) {
+                message = "红果拒绝了本次取消预约，请稍后重试。"
+                return
+            }
+            let after = try await allReservations(candidate, requireComplete: true)
+            guard ticket == generation else { return }
+            let displayLimit = Self.reservationPageSize * Self.reservationDisplayPages
+            reservations = Array(after.filter(\.online).prefix(displayLimit)) +
+                           Array(after.filter { !$0.online }.prefix(displayLimit))
+            try? persist()
+            let remains = after.contains { $0.matches(target.itemID) || $0.matches(target.displayID) || $0.matches(id) }
+            message = remains ? "云端尚未确认取消预约，请稍后刷新核对。" : "已取消预约"
+        } catch {
+            guard ticket == generation, !handleExpired(error) else { return }
+            if submitted, !acknowledged, let failure = error as? AccountFailure {
+                message = "红果拒绝了本次取消预约（错误码 \(failure.code)）。"
+            } else {
+                message = submitted ? "取消预约的结果待确认，请稍后刷新核对。" : safeMessage(error)
             }
         }
     }
@@ -763,40 +797,58 @@ final class AccountService: ObservableObject {
             LibraryEntry(drama: drama, episodeID: item.episodeID, episodeIndex: item.episodeIndex, position: item.position, updatedAt: item.updatedAt)
         }
     }
-    private func fetchReservations(_ candidate: AccountCredentials, online: Bool) async throws -> [CloudReservation] {
+    private func allReservations(_ candidate: AccountCredentials, requireComplete: Bool = false) async throws -> [CloudReservation] {
+        let ticket = generation
+        let online = try await fetchReservations(candidate, online: true, requireComplete: requireComplete)
+        guard ticket == generation else { throw CancellationError() }
+        let upcoming = try await fetchReservations(candidate, online: false, requireComplete: requireComplete)
+        return online + upcoming
+    }
+
+    private func fetchReservations(_ candidate: AccountCredentials, online: Bool, requireComplete: Bool = false) async throws -> [CloudReservation] {
         var collected: [CloudReservation] = []
         var seen = Set<String>()
-        let pageSize = 20
-        for page in 0..<5 {
-            let offset = page * pageSize
+        let pageSize = Self.reservationPageSize
+        let pageLimit = requireComplete ? Self.reservationVerificationPages : Self.reservationDisplayPages
+        var offset = 0
+        var sessionID: String?
+        var complete = false
+        for page in 0..<pageLimit {
+            var params = [
+                "offset": String(offset), "limit": String(pageSize), "is_online": String(online), "tab_type": "13",
+                "subscribe_order_type": "0", "swipe_type": "0", "need_calendar_schema": "false", "subscribe_offset": String(offset)
+            ]
+            if let sessionID { params["session_id"] = sessionID }
             let raw: [String: Any]
             do {
-                raw = try await appJSON(candidate, path: "/reading/user/subscribe/list/v0/", params: [
-                    "offset": String(offset), "limit": String(pageSize), "is_online": String(online), "tab_type": "13",
-                    "subscribe_order_type": "0", "swipe_type": "0", "need_calendar_schema": "false", "subscribe_offset": String(offset)
-                ]).0
+                raw = try await appJSON(candidate, path: "/reading/user/subscribe/list/v0/", params: params).0
             } catch let failure as AccountFailure where failure.expired { throw failure }
             catch is CancellationError { throw CancellationError() }
             catch {
-                if page == 0 { throw error }
+                if page == 0 || requireComplete { throw error }
                 break
             }
             let data = ProtocolJSON.dictionary(raw["data"])
-            guard data["subscribe_items"] != nil else {
-                if page == 0 { throw HGError.message("预约数据格式发生变化") }
+            guard let rawRows = data["subscribe_items"], rawRows is [Any] || rawRows is NSNull else {
+                if page == 0 || requireComplete { throw HGError.message("预约数据格式发生变化") }
                 break
             }
-            let rows = ProtocolJSON.array(data["subscribe_items"])
+            let rows = ProtocolJSON.array(rawRows)
             var added = 0
             for value in rows {
                 let row = ProtocolJSON.dictionary(value)
                 let video = ProtocolJSON.dictionary(row["subscribe_data"] ?? row["video_data"] ?? row)
+                let itemID = AccountRules.reservationItemID(row["item_id"])
+                if requireComplete && itemID == nil { throw HGError.message("预约条目标识发生变化") }
                 var item = drama(row: row, video: video)
-                if item == nil, !online, let id = ProtocolJSON.identifier(row["item_id"]) {
+                if item == nil, let itemID {
                     let title = ProtocolJSON.text(row["name"])
-                    item = Drama(id: "reservation:" + id, title: title, coverURL: ProtocolJSON.text(row["thumb_url"]), summary: ProtocolJSON.text(row["item_desc"]), episodeCount: 0)
+                    if requireComplete || !title.isEmpty {
+                        item = Drama(id: "reservation:" + itemID, title: title.isEmpty ? "预约作品" : title,
+                                     coverURL: ProtocolJSON.text(row["thumb_url"]), summary: ProtocolJSON.text(row["item_desc"]), episodeCount: 0)
+                    }
                 }
-                guard let item, !item.title.isEmpty, seen.insert(item.id).inserted else { continue }
+                guard let item, !item.title.isEmpty, seen.insert(itemID ?? item.id).inserted else { continue }
                 let publishText = [
                     row["expected_rec_text"], video["expected_rec_text"],
                     row["sub_info"], video["sub_info"],
@@ -809,20 +861,33 @@ final class AccountService: ObservableObject {
                     row["publish_time"], video["publish_time"],
                     row["online_time"], video["online_time"],
                 ].map { DramaAPI.publishMilliseconds($0) }.first { $0 > 0 } ?? 0
-                collected.append(CloudReservation(drama: item, online: online, publishText: publishText, publishAt: publishAt))
+                collected.append(CloudReservation(drama: item, online: online, publishText: publishText, publishAt: publishAt, itemID: itemID))
                 added += 1
             }
-            if rows.count < pageSize || added == 0 { break }
+            do {
+                guard let nextOffset = try AccountRules.nextReservationOffset(data, offset: offset, rowCount: rows.count,
+                                                                            pageSize: pageSize, addedRows: added > 0) else {
+                    complete = true
+                    break
+                }
+                offset = nextOffset
+            } catch {
+                if requireComplete { throw error }
+                break
+            }
+            if let cursorSession = data["session_id"] as? String, !cursorSession.isEmpty { sessionID = cursorSession }
         }
+        if requireComplete && !complete { throw HGError.message("预约列表未读取完整") }
         guard !online else { return collected }
         var enriched = 0
         for index in collected.indices {
             if (collected[index].publishAt ?? 0) > 0 || !collected[index].publishText.isEmpty || enriched >= 12 { continue }
-            let rawID = collected[index].drama.id.replacingOccurrences(of: "reservation:", with: "")
+            let rawID = CloudReservation.unprefixed(collected[index].id)
             guard ProtocolJSON.identifier(rawID) != nil else { continue }
             enriched += 1
             if let text = try? await DramaAPI.shared.upcomingRelease(id: rawID, title: collected[index].drama.title), !text.isEmpty {
-                collected[index] = CloudReservation(drama: collected[index].drama, online: false, publishText: text, publishAt: collected[index].publishAt)
+                collected[index] = CloudReservation(drama: collected[index].drama, online: false, publishText: text,
+                                                    publishAt: collected[index].publishAt, itemID: collected[index].itemID)
             }
         }
         return collected

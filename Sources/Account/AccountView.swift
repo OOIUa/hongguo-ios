@@ -177,6 +177,7 @@ struct AccountPosterLists: View {
     @ObservedObject private var account = AccountService.shared
     @State private var selected: Int
     @State private var opening: PosterTarget?
+    @State private var reservationChange: ReservationChange?
 
     init(fixedSection: Int? = nil, initialSection: Int = 1) {
         self.fixedSection = fixedSection
@@ -218,11 +219,18 @@ struct AccountPosterLists: View {
                     if (l > 0) != (r > 0) { return l > 0 }
                     return l < r
                 }
+                if fixedSection != nil, let message = account.message {
+                    Text(message).font(.footnote).foregroundStyle(model.appearance.muted)
+                }
                 if sortedReservations.isEmpty { empty("暂无已读取的账户预约") }
-                else { posterGrid(sortedReservations.map { ($0.drama, $0.online ? "已上线" : reservationLabel($0), nil, $0.online) }) }
+                else {
+                    posterGrid(sortedReservations.map { ($0.drama, $0.online ? "已上线" : reservationLabel($0), nil, $0.canOpen) },
+                               canCancelReservation: true)
+                }
             }
         }
         .navigationDestination(forItem: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
+        .reservationConfirmation($reservationChange, account: account)
     }
     /// An upcoming reservation: the platform text, else its publish date, else that none is announced yet.
     private func reservationLabel(_ reservation: CloudReservation) -> String {
@@ -230,15 +238,86 @@ struct AccountPosterLists: View {
         return label.isEmpty ? "上线时间暂未公布" : label
     }
     private func empty(_ text: String) -> some View { Text(text).foregroundStyle(model.appearance.muted).frame(maxWidth: .infinity).padding(.vertical, 24) }
-    /// A reservation not yet on line has nothing to open.
-    private func posterGrid(_ rows: [(drama: Drama, subtitle: String?, resume: LibraryEntry?, opens: Bool)]) -> some View {
+    private func posterGrid(_ rows: [(drama: Drama, subtitle: String?, resume: LibraryEntry?, opens: Bool)],
+                            canCancelReservation: Bool = false) -> some View {
         LazyVGrid(columns: threePosterColumns, spacing: 16) {
             ForEach(rows, id: \.drama.id) { row in
-                if row.opens {
-                    Button { opening = PosterTarget(drama: row.drama, resume: row.resume) } label: { LibraryPosterCell(drama: row.drama, subtitle: row.subtitle).contentShape(Rectangle()) }.buttonStyle(.plain)
-                } else { LibraryPosterCell(drama: row.drama, subtitle: row.subtitle) }
+                VStack(alignment: .leading, spacing: 4) {
+                    if row.opens {
+                        Button { opening = PosterTarget(drama: row.drama, resume: row.resume) } label: {
+                            LibraryPosterCell(drama: row.drama, subtitle: row.subtitle).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    } else { LibraryPosterCell(drama: row.drama, subtitle: row.subtitle) }
+                    if canCancelReservation {
+                        ReservationCancelButton(drama: row.drama, disabled: account.busy) {
+                            reservationChange = .cancel(row.drama, owner: account.playbackToken)
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+enum ReservationChange {
+    case reserve(RelatedWork, owner: UUID)
+    case cancel(Drama, owner: UUID)
+
+    var title: String {
+        switch self {
+        case .reserve: return "预约这部作品？"
+        case .cancel: return "取消这部作品的预约？"
+        }
+    }
+
+    var confirmationMessage: String {
+        switch self {
+        case .reserve(let work, _):
+            let release = work.releaseText.isEmpty ? "" : "（\(work.releaseText)）"
+            return "将在红果账号中预约《\(work.drama.title)》\(release)，可在我的预约查看。"
+        case .cancel(let drama, _):
+            return "将在红果账号中取消《\(drama.title)》的预约。"
+        }
+    }
+}
+
+extension View {
+    @MainActor
+    func reservationConfirmation(_ change: Binding<ReservationChange?>, account: AccountService) -> some View {
+        alert(change.wrappedValue?.title ?? "预约", isPresented: Binding(get: { change.wrappedValue != nil },
+              set: { if !$0 { change.wrappedValue = nil } }), presenting: change.wrappedValue) { action in
+            switch action {
+            case .reserve(let work, let owner):
+                Button("预约") { Task { await account.reserve(work, expectedOwner: owner) } }
+                Button("取消", role: .cancel) { }
+            case .cancel(let drama, let owner):
+                Button("取消预约", role: .destructive) { Task { await account.cancelReservation(drama.id, expectedOwner: owner) } }
+                Button("保留预约", role: .cancel) { }
+            }
+        } message: { action in
+            Text(action.confirmationMessage)
+        }
+        .onChange(of: account.playbackToken) { _ in change.wrappedValue = nil }
+    }
+}
+
+struct ReservationCancelButton: View {
+    let drama: Drama
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(role: .destructive, action: action) {
+            Text("取消预约")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.red)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+        .accessibilityLabel("取消《\(drama.title)》的预约")
     }
 }
 
