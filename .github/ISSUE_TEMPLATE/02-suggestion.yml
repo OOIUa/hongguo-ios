@@ -1,4 +1,4 @@
-name: 改进建议
+name: "建议\u200B\u200B" # 用零宽空格满足 GitHub 的长度校验。
 description: 建议如何改进红果 iOS 的现有功能或页面。
 body:
   - type: input

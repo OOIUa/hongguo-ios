@@ -1,4 +1,4 @@
-name: 新功能请求
+name: 新功能
 description: 提出希望红果 iOS 新增的功能。
 body:
   - type: textarea

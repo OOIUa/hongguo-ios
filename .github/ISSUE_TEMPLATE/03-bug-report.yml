@@ -1,4 +1,4 @@
-name: BUG 反馈
+name: BUG
 description: 报告红果 iOS 的异常或故障。
 body:
   - type: textarea
