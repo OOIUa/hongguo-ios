@@ -1,0 +1,15 @@
+name: 其他反馈
+description: 提出使用疑问或反馈其他与红果 iOS 有关的事项。
+body:
+  - type: textarea
+    id: feedback
+    attributes:
+      label: 你想反馈什么？
+      description: 可用于使用疑问或其他与红果 iOS 有关的事项。
+    validations:
+      required: true
+  - type: textarea
+    id: additional-information
+    attributes:
+      label: 补充信息
+      description: 如有相关截图、链接或 Issue 编号，可以附上。

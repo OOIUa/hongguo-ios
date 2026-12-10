@@ -1,0 +1,22 @@
+name: 改进建议
+description: 建议如何改进红果 iOS 的现有功能或页面。
+body:
+  - type: input
+    id: feature-or-page
+    attributes:
+      label: 想改进哪个现有功能或页面？
+      description: 写明功能名称或进入路径。
+    validations:
+      required: true
+  - type: textarea
+    id: current-experience
+    attributes:
+      label: 现在哪里用起来不方便？
+      description: 描述你遇到的问题。
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-improvement
+    attributes:
+      label: 希望怎么改？
+      description: 可以说说你期望的操作方式或结果。
