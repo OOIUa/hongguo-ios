@@ -1,5 +1,5 @@
 name: "其他\u200B\u200B" # 用零宽空格满足 GitHub 的长度校验。
-description: 提出使用疑问或反馈其他与红果 iOS 有关的事项。
+description: 其他类型反馈提交
 body:
   - type: textarea
     id: feedback
