@@ -212,6 +212,31 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
 
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
+        verifyPortraitEpisodeDirection()
+        print("PASS portrait episode swipe distance, direction and flick thresholds")
+    }
+
+    private static func verifyPortraitEpisodeDirection() {
+        // Slow swipes of 15–20% of the portrait page height should switch episodes.
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: -120, velocity: 0, height: 800) == 1)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 20, dy: -160, velocity: -35, height: 800) == 1)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 20, dy: 120, velocity: 0, height: 800) == -1)
+
+        // Fast release can finish a real flick but cannot turn a tiny movement into a swipe.
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 3, dy: -23, velocity: -1_500, height: 800) == 0)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 3, dy: -24, velocity: -500, height: 800) == 1)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 3, dy: 34, velocity: 500, height: 800) == -1)
+
+        // An opposite release velocity cannot undo or reverse the direction of the drag.
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 12, dy: -120, velocity: 1_500, height: 800) == 1)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 12, dy: -52, velocity: 1_700, height: 800) == 0)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 165, dy: -120, velocity: -900, height: 800) == 0)
+
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: -47, velocity: 0, height: 320) == 0)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: -48, velocity: 0, height: 320) == 1)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: 119, velocity: 0, height: 1_200) == 0)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: 120, velocity: 0, height: 1_200) == -1)
+        precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: -120, velocity: 0, height: 0) == 0)
     }
 
     private static func verifyLandscapeGestureRules() {

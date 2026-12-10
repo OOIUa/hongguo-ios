@@ -224,6 +224,18 @@ enum PlayerGestureRules {
         return 0
     }
 
+    static func portraitEpisodeDirection(dx: Double, dy: Double, velocity: Double, height: Double) -> Int {
+        let distance = abs(dy)
+        // A quick release still needs some real vertical motion before changing episodes.
+        guard height > 0, distance >= 24, distance > abs(dx) else { return 0 }
+        let threshold = min(max(height / 8, 48), 120)
+        let upward = dy < 0
+        let forwardVelocity = upward ? -velocity : velocity
+        let projected = distance + max(0, forwardVelocity) * 0.18
+        guard projected >= threshold else { return 0 }
+        return upward ? 1 : -1
+    }
+
     static func mayStartLandscapeDrag(
         downX: Double,
         downY: Double,

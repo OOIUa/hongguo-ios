@@ -601,10 +601,10 @@ struct PlayerScreen: View {
         dragOffset = atFirst || atLast ? translation * 0.28 : translation
     }
 
-    private func dragEnded(_ translation: CGFloat, _ velocity: CGFloat) {
+    private func dragEnded(_ dx: CGFloat, _ dy: CGFloat, _ velocity: CGFloat) {
         guard dragging else { return }
         dragging = false
-        let direction = PlayerGestureRules.episodeDirection(translation: translation, velocity: velocity, height: pageHeight)
+        let direction = PlayerGestureRules.portraitEpisodeDirection(dx: dx, dy: dy, velocity: velocity, height: pageHeight)
         let target = session.index + direction
         if direction != 0, session.detail.episodes.indices.contains(target) { commitSlide(to: target); return }
         withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 }
@@ -1062,7 +1062,7 @@ private struct VideoGestureView: UIViewRepresentable {
     let holdBegan: () -> Void
     let holdEnded: () -> Void
     let dragChanged: (CGFloat) -> Void
-    let dragEnded: (CGFloat, CGFloat) -> Void
+    let dragEnded: (CGFloat, CGFloat, CGFloat) -> Void
     let dragCancelled: () -> Void
     /// A sideways drag as a fraction of the width, negative to the left.
     let seekBegan: () -> Void
@@ -1201,7 +1201,9 @@ private struct VideoGestureView: UIViewRepresentable {
             }
             switch gesture.state {
             case .began, .changed: parent.dragChanged(gesture.translation(in: view).y)
-            case .ended: parent.dragEnded(gesture.translation(in: view).y, gesture.velocity(in: view).y)
+            case .ended:
+                let translation = gesture.translation(in: view)
+                parent.dragEnded(translation.x, translation.y, gesture.velocity(in: view).y)
             case .cancelled, .failed: parent.dragCancelled()
             default: break
             }
@@ -1211,15 +1213,17 @@ private struct VideoGestureView: UIViewRepresentable {
                 return (panRecognizer?.state ?? .possible) == .possible
             }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else { return true }
-            guard (holdRecognizer?.state ?? .possible) == .possible else { return false }
+            let holdState = holdRecognizer?.state ?? .possible
+            guard holdState == .possible || (!parent.landscape && holdState == .failed) else { return false }
             // A second finger makes this a pinch rather than a page drag or a landscape adjustment.
             guard pan.numberOfTouches <= 1 else { return false }
+            let translation = pan.translation(in: view)
             if !parent.landscape {
                 activeLandscapeKind = nil
                 let velocity = pan.velocity(in: view)
-                return abs(velocity.y) > abs(velocity.x)
+                let motion = max(abs(translation.x), abs(translation.y)) > 1 ? translation : velocity
+                return abs(motion.y) > abs(motion.x)
             }
-            let translation = pan.translation(in: view)
             let location = pan.location(in: view)
             let startInView = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
             let boundsView = view.window ?? view
