@@ -56,13 +56,19 @@ actor DramaAPI {
 
     func home(feed: String, offset: Int) async throws -> DramaPage {
         switch feed {
-        case "comic": return try await rank(offset: offset)
-        case "latest": return try await browse(genre: "short_play", filters: ["sort":"online_time"], offset: offset)
-        default: return try await browse(genre: "short_play", filters: ["sort":"hot_score"], offset: offset)
+        case HomeChannel.comic.rawValue:
+            return try await rank(offset: offset)
+        case HomeChannel.latest.rawValue:
+            return try await browse(genre: "short_play", filters: ["sort":"online_time"], offset: offset)
+        case HomeChannel.liveAction.rawValue, "recommend", "hot":
+            return try await browse(genre: "short_play", filters: ["sort":"hot_score"], offset: offset)
+        default:
+            throw HGError.message("无法读取此首页频道")
         }
     }
 
     func browse(genre: String, filters: [String: String], offset: Int, onlyToday: Bool = false) async throws -> DramaPage {
+        try Task.checkCancellation()
         let genre = ["short_play", "comic_series", "ai_series"].contains(genre) ? genre : "short_play"
         let filterToday = onlyToday && genre == "short_play"
         let start = max(0, offset)

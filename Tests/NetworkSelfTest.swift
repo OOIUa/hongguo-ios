@@ -983,12 +983,39 @@ private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
         case 3: body = #"{"code":110001}"#
         case 4: body = #"{"code":0,"search_tabs":[{"data":[],"has_more":false}]}"#
         case 5...7: body = #"{"code":0,"data":{}}"#
+        case 8, 9:
+            let payload = try! ProtocolJSON.object(requestBody())
+            let selected = ProtocolJSON.dictionary(payload["select_items"])
+            precondition(request.httpMethod == "POST" && selected["genre"] as? [String] == ["short_play"])
+            precondition(selected["sort"] as? [String] == ["hot_score"])
+            let firstPage = number == 8
+            let firstIDs = (1000..<1018).map(String.init)
+            precondition(ProtocolJSON.integer(payload["offset"]) == (firstPage ? 0 : 33))
+            precondition(ProtocolJSON.text(payload["filter_ids"]) == (firstPage ? "" : firstIDs.joined(separator: ",")))
+            let rows = (firstPage ? firstIDs : ["1017", "2001"]).map { ["series_id": $0, "title": "测试剧 \($0)"] }
+            let data: [String: Any] = ["video_data": rows, "next_offset": firstPage ? 33 : 35, "has_more": firstPage]
+            body = String(decoding: try! ProtocolJSON.data(["code": 0, "data": data]), as: UTF8.self)
         default: fatalError("Unexpected catalogue request")
         }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func requestBody() -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            body.append(buffer, count: count)
+        }
+        return body
     }
 }
 
@@ -1017,6 +1044,18 @@ private func checkCatalogue(resources: URL) async throws {
         precondition(error.localizedDescription.contains("分集列表"))
     }
     let detail = "/novel/player/multi_video_detail/v1"
-    precondition(CatalogueFixture.requests == [detail, detail, detail, "/reading/bookapi/search/tab/v", detail, detail, detail])
+    let detailAndSearch = [detail, detail, detail, "/reading/bookapi/search/tab/v", detail, detail, detail]
+    precondition(CatalogueFixture.requests == detailAndSearch)
     print("PASS catalogue detail route, empty-data retry, ordered IDs, cache, refusal and empty search")
+
+    precondition(HomeChannel.allCases.map(\.title) == ["最新", "真人剧", "漫剧", "推荐"])
+    precondition(HomeChannel.preferred == .recommendation)
+    let liveAction = HomeChannel.liveAction.rawValue
+    let firstPage = try await api.home(feed: liveAction, offset: 0)
+    precondition(firstPage.dramas.map(\.id) == (1000..<1018).map(String.init) && firstPage.hasMore && firstPage.nextOffset == 33)
+    let secondPage = try await api.home(feed: liveAction, offset: firstPage.nextOffset)
+    precondition(secondPage.dramas.map(\.id) == ["2001"] && !secondPage.hasMore && secondPage.nextOffset == 35)
+    let category = "/reading/distribution/category/landpage/v"
+    precondition(CatalogueFixture.requests == detailAndSearch + [category, category])
+    print("PASS home channel order, default recommendation and live-action pagination")
 }

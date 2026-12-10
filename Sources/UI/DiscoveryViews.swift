@@ -34,7 +34,7 @@ struct HomeView: View {
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
     @StateObject private var loader = CatalogLoader()
-    @State private var feed = "guess"
+    @State private var feed = HomeChannel.preferred
     @State private var guessPager: GuessPager?
     @State private var loadedRecommendationOwners = Set<String>()
     @State private var startupCacheActive = false
@@ -42,8 +42,6 @@ struct HomeView: View {
     @State private var lastViewedGuessID: String?
     @State private var startupTask: Task<Void, Never>?
     @Namespace private var homeTabNamespace
-    // 推荐 is the default channel and sits at the far right; the row opens scrolled to it.
-    private let feeds = [("recommend", "热度精选"), ("latest", "最新短剧"), ("comic", "漫剧榜单"), ("guess", "推荐")]
     private var recentHistory: [LibraryEntry] { library.visibleHistory(owner: account.historyOwner, cloud: account.history) }
     private var gridDramas: [Drama] {
         let featuredCount = model.theme == .warm ? 1 : model.theme == .cards ? min(5, max(0, loader.dramas.count - 1)) : 0
@@ -53,7 +51,7 @@ struct HomeView: View {
     var body: some View {
         Group {
             if model.appearance == .immersive {
-                ImmersiveFeed(loader: loader, feed: $feed, feeds: [("recommend", "热度"), ("latest", "最新"), ("comic", "漫剧"), ("guess", "推荐")],
+                ImmersiveFeed(loader: loader, feed: $feed,
                               load: { load(reset: $0) }, onViewed: { onGuessViewed($0) }).toolbar(.hidden, for: .navigationBar)
             } else {
                 classicHome.appBackground(model.appearance).tabRoot(model.appearance)
@@ -63,13 +61,13 @@ struct HomeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard loader.dramas.isEmpty else { return }
-            if feed == "guess" { startInitialGuessLoad() }
+            if feed == .recommendation { startInitialGuessLoad() }
             else { load(reset: true) }
         }
         .onChange(of: feed) { _ in load(reset: true) }
         // Login, logout or switching account changes whose feed 猜你喜欢 shows.
         .onChange(of: account.guessOwner) { _ in
-            guard feed == "guess" else { return }
+            guard feed == .recommendation else { return }
             if guessPager != nil && guessPager?.owner != account.guessOwner { load(reset: true) }
             else if startupCacheActive && account.guessHistoryKey != startupCacheHistoryKey { load(reset: true) }
         }
@@ -105,14 +103,10 @@ struct HomeView: View {
         }.refreshable { load(reset: true) }
     }
 
-    @ViewBuilder private var feedSelector: some View {
-        if #available(iOS 17, *) {
-            feedSelectorScroll.defaultScrollAnchor(.trailing)
-        } else {
-            ScrollViewReader { proxy in
-                feedSelectorScroll.onAppear {
-                    if let trailing = feeds.last?.0 { proxy.scrollTo(trailing, anchor: .trailing) }
-                }
+    private var feedSelector: some View {
+        ScrollViewReader { proxy in
+            feedSelectorScroll.onAppear {
+                proxy.scrollTo(feed, anchor: .trailing)
             }
         }
     }
@@ -120,15 +114,15 @@ struct HomeView: View {
     private var feedSelectorScroll: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 20) {
-                ForEach(feeds, id: \.0) { value, name in
-                    let selected = feed == value
+                ForEach(HomeChannel.allCases, id: \.self) { channel in
+                    let selected = feed == channel
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            feed = value
+                            feed = channel
                         }
                     } label: {
                         VStack(spacing: 5) {
-                            Text(name)
+                            Text(channel.title)
                                 .font(.system(size: selected ? 16.5 : 15, weight: selected ? .bold : .medium))
                                 .foregroundStyle(selected ? model.appearance.ink : model.appearance.muted)
                                 .fixedSize()
@@ -142,12 +136,13 @@ struct HomeView: View {
                                 }
                             }
                         }
-                        .frame(minHeight: 38)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(selected ? .isSelected : [])
-                    .id(value)
+                    .accessibilityIdentifier("home.channel.\(channel.rawValue)")
+                    .id(channel)
                 }
             }
             .padding(.vertical, 2)
@@ -191,10 +186,10 @@ struct HomeView: View {
         let topDramas = Array(loader.dramas.prefix(5))
         return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
-                Image(systemName: "flame.fill")
+                Image(systemName: feed == .recommendation ? "sparkles" : "list.number")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(model.appearance.accent)
-                SectionHeading(title: feed == "guess" ? "为你推荐" : "热度榜", subtitle: feed == "guess" ? "猜你喜欢" : "大家都在追")
+                SectionHeading(title: feed == .recommendation ? "为你推荐" : feed.title, subtitle: feed == .recommendation ? "猜你喜欢" : "")
             }
             EditorialRankPosterStrip(dramas: topDramas, cardWidth: 104, showEpisodeBadge: true, identifierPrefix: "home.ranking")
         }
@@ -205,7 +200,7 @@ struct HomeView: View {
         startupTask = Task {
             let cacheKey = account.guessCacheHistoryKey
             let cached = await RecommendationHistory.shared.recentHomeDramas(for: cacheKey)
-            guard !Task.isCancelled, feed == "guess" else { return }
+            guard !Task.isCancelled, feed == .recommendation else { return }
             if !cached.isEmpty && loader.dramas.isEmpty {
                 startupCacheActive = true
                 startupCacheHistoryKey = cacheKey
@@ -213,7 +208,7 @@ struct HomeView: View {
             }
             // Wait briefly for saved-account verification so cold start sends one signed-in request instead of anonymous -> cancel -> signed-in.
             await account.waitForInitialVerificationIfNeeded(timeout: 2.5)
-            guard !Task.isCancelled, feed == "guess" else { return }
+            guard !Task.isCancelled, feed == .recommendation else { return }
             if startupCacheActive {
                 if account.guessHistoryKey != startupCacheHistoryKey {
                     startupCacheActive = false
@@ -258,7 +253,7 @@ struct HomeView: View {
     }
 
     private func onGuessViewed(_ dramaID: String) {
-        guard feed == "guess", !dramaID.isEmpty, dramaID != lastViewedGuessID else { return }
+        guard feed == .recommendation, !dramaID.isEmpty, dramaID != lastViewedGuessID else { return }
         lastViewedGuessID = dramaID
         guard loader.dramas.count > 1 else { return }
         persistUnviewedHomeCache(historyKey: account.guessHistoryKey, dramas: loader.dramas)
@@ -283,7 +278,10 @@ struct HomeView: View {
             startupCacheActive = false
             startupCacheHistoryKey = nil
         }
-        guard selected == "guess" else { loader.load(reset: reset) { try await DramaAPI.shared.home(feed: selected, offset: $0) }; return }
+        guard selected == .recommendation else {
+            loader.load(reset: reset) { try await DramaAPI.shared.home(feed: selected.rawValue, offset: $0) }
+            return
+        }
         // Signed in: the account's own feed; otherwise the anonymous one. A changed owner restarts the round.
         let owner = account.guessOwner
         let historyKey = account.guessHistoryKey
@@ -298,6 +296,7 @@ struct HomeView: View {
                     persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas)
                 }) { _ in
                     let activeCP = await previous.activeCheckpoint()
+                    try Task.checkCancellation()
                     let pager = makeGuessPager(owner: capturedOwner, historyKey: historyKey, previous: previous, initialCheckpoint: activeCP, isFirstLoad: firstLoad)
                     guessPager = pager
                     return try await pager.next()
@@ -323,8 +322,7 @@ private struct ImmersiveFeed: View {
     }
 
     @ObservedObject var loader: CatalogLoader
-    @Binding var feed: String
-    let feeds: [(String, String)]
+    @Binding var feed: HomeChannel
     let load: (Bool) -> Void
     let onViewed: (String) -> Void
     @EnvironmentObject private var model: AppModel
@@ -337,6 +335,8 @@ private struct ImmersiveFeed: View {
     @StateObject private var preview = FeedPreview()
     @State private var visible = false
     @Environment(\.scenePhase) private var scenePhase
+    private static let topBarControlHeight: CGFloat = 44
+    private static let topBarTopPadding: CGFloat = 2
 
     var body: some View {
         GeometryReader { outer in
@@ -387,14 +387,17 @@ private struct ImmersiveFeed: View {
                     .frame(width: size.width, height: size.height, alignment: .top)
                     if discussion == nil, isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
                 }
-                // Side insets too: the iPhone Duo cover screen puts the status bar and camera along the trailing edge.
+            }
+            .ignoresSafeArea(.container)
+            .frame(width: outer.size.width, height: outer.size.height)
+            .overlay(alignment: .top) {
+                // Keep interactive controls in the safe area above the full-screen pager.
                 if discussion == nil {
                     topBar
-                        .padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
                         .opacity(preview.holding ? 0.14 : 1)
                         .animation(.easeOut(duration: 0.2), value: preview.holding)
                 }
-            }.ignoresSafeArea(.container)
+            }
         }
         .toolbar(discussion == nil ? .automatic : .hidden, for: .tabBar)
         .onChange(of: current) { id in
@@ -460,8 +463,9 @@ private struct ImmersiveFeed: View {
         let commentsOpen = discussion?.drama.id == drama.id
         let top = commentsOpen ? insets.top : 0
         let pictureHeight = commentsOpen ? max(0, videoAreaHeight - top) : size.height
+        let gestureTopInset = insets.top + Self.topBarControlHeight + Self.topBarTopPadding
         return ImmersivePage(drama: drama, index: index, insets: insets, roomy: size.height >= 640, wide: size.width >= 600,
-                             preview: preview, openDetail: openDetail, commentsOpen: commentsOpen,
+                             preview: preview, gestureTopInset: gestureTopInset, openDetail: openDetail, commentsOpen: commentsOpen,
                              openComments: { showComments(drama) })
             .frame(width: size.width, height: pictureHeight)
             .clipped()
@@ -545,41 +549,71 @@ private struct ImmersiveFeed: View {
 
     private var topBar: some View {
         HStack(spacing: 0) {
-            Button { load(true) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44).shadow(color: .black.opacity(0.55), radius: 4, y: 1) }
-                .accessibilityLabel("刷新推荐")
-            HStack(spacing: 18) {
-                ForEach(feeds, id: \.0) { value, name in
-                    let selected = feed == value
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            feed = value
-                        }
-                    } label: {
-                        VStack(spacing: 4) {
-                            Text(name).font(.system(size: selected ? 17 : 15, weight: selected ? .bold : .medium))
-                                .foregroundStyle(.white.opacity(selected ? 1 : 0.72)).fixedSize()
-                                .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
-                            ZStack {
-                                Capsule().fill(Color.clear).frame(width: 18, height: 3)
-                                if selected {
-                                    Capsule()
-                                        .fill(Color(hex: 0xFF805F))
-                                        .frame(width: 18, height: 3)
-                                        .matchedGeometryEffect(id: "immersiveTabIndicator", in: immersiveTabNamespace)
-                                }
-                            }
-                        }.frame(minHeight: 44)
-                    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+            Button { load(true) } label: { topBarIcon("arrow.clockwise") }
+                .accessibilityLabel("刷新首页")
+            ViewThatFits(in: .horizontal) {
+                channelButtons.fixedSize(horizontal: true, vertical: false)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        channelButtons
+                    }
+                    .onAppear { proxy.scrollTo(feed, anchor: .trailing) }
                 }
-            }.frame(maxWidth: .infinity)
-            NavigationLink { SearchView() } label: { Image(systemName: "magnifyingglass").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44).shadow(color: .black.opacity(0.55), radius: 4, y: 1) }
+            }
+            .frame(maxWidth: .infinity)
+            NavigationLink { SearchView() } label: { topBarIcon("magnifyingglass") }
                 .accessibilityLabel("搜索")
-        }.foregroundStyle(.white).padding(.horizontal, 8).padding(.top, 2)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.top, Self.topBarTopPadding)
+    }
+
+    private var channelButtons: some View {
+        HStack(spacing: 12) {
+            ForEach(HomeChannel.allCases, id: \.self) { channel in
+                let selected = feed == channel
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        feed = channel
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Text(channel.title).font(.system(size: selected ? 17 : 15, weight: selected ? .bold : .medium))
+                            .foregroundStyle(.white.opacity(selected ? 1 : 0.72)).fixedSize()
+                            .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
+                        ZStack {
+                            Capsule().fill(Color.clear).frame(width: 18, height: 3)
+                            if selected {
+                                Capsule()
+                                    .fill(Color(hex: 0xFF805F))
+                                    .frame(width: 18, height: 3)
+                                    .matchedGeometryEffect(id: "immersiveTabIndicator", in: immersiveTabNamespace)
+                            }
+                        }
+                    }
+                    .frame(minWidth: Self.topBarControlHeight, minHeight: Self.topBarControlHeight)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("home.channel.\(channel.rawValue)")
+                .id(channel)
+            }
+        }
+    }
+
+    private func topBarIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 18, weight: .semibold))
+            .frame(width: Self.topBarControlHeight, height: Self.topBarControlHeight)
+            .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
+            .contentShape(Rectangle())
     }
 
     @ViewBuilder private var placeholder: some View {
         if loader.isLoading {
-            HStack(spacing: 12) { ProgressView().tint(.white); Text("正在准备推荐…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
+            HStack(spacing: 12) { ProgressView().tint(.white); Text("正在加载\(feed.title)…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
         } else {
             VStack(spacing: 12) {
                 Text(loader.error ?? "这一组暂时没有剧集").font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
@@ -727,6 +761,7 @@ private struct ImmersivePage: View {
     let roomy: Bool
     let wide: Bool
     @ObservedObject var preview: FeedPreview
+    let gestureTopInset: CGFloat
     let openDetail: (() -> Void)?
     let commentsOpen: Bool
     let openComments: () -> Void
@@ -748,11 +783,17 @@ private struct ImmersivePage: View {
             if active, let player = preview.player {
                 PlayerLayerView(player: player) { preview.markRendered() }
                     .opacity(preview.rendered ? 1 : 0)
+                    .allowsHitTesting(false)
             }
-            if !commentsOpen && active && preview.player != nil {
-                FeedGestureView(tap: preview.toggle, holdBegan: preview.beginHold, holdEnded: preview.endHold)
-            } else if !commentsOpen && active && preview.failed {
-                FeedGestureView(tap: { preview.play(drama) }, holdBegan: {}, holdEnded: {})
+            if !commentsOpen && active {
+                // Leave the channel bar above the preview's UIKit tap and hold recognizers.
+                if preview.player != nil {
+                    FeedGestureView(tap: preview.toggle, holdBegan: preview.beginHold, holdEnded: preview.endHold)
+                        .padding(.top, gestureTopInset)
+                } else if preview.failed {
+                    FeedGestureView(tap: { preview.play(drama) }, holdBegan: {}, holdEnded: {})
+                        .padding(.top, gestureTopInset)
+                }
             }
             if !commentsOpen && active && preview.paused && !preview.ended {
                 Image(systemName: "play.fill")

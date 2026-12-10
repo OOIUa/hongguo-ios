@@ -68,6 +68,36 @@ final class HongguoQATests: XCTestCase {
         }
     }
 
+    func testHomeChannelsOpenOnRecommendationAndRespondToTouches() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        let channels = [("latest", "最新"), ("live_action", "真人剧"), ("comic", "漫剧"), ("guess", "推荐")]
+
+        for theme in ["immersive", "warm", "cards"] {
+            app.launchArguments = ["--live", "-theme", theme, "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
+            app.launch()
+            let recommendation = app.buttons["home.channel.guess"]
+            XCTAssertTrue(recommendation.waitForExistence(timeout: 10), theme)
+            XCTAssertTrue(recommendation.isSelected, theme)
+            if theme == "immersive" {
+                XCTAssertTrue(app.buttons["立即播放"].firstMatch.waitForExistence(timeout: 45))
+            }
+
+            let buttons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home.channel.")).allElementsBoundByIndex
+            XCTAssertEqual(buttons.sorted { $0.frame.minX < $1.frame.minX }.map(\.label), channels.map(\.1), theme)
+            for (id, label) in channels {
+                let button = app.buttons["home.channel.\(id)"]
+                XCTAssertTrue(button.isHittable, "\(theme) / \(label)")
+                // A tap below the text should select the channel even over an active preview.
+                button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    .withOffset(CGVector(dx: 0, dy: 18)).tap()
+                let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "selected == YES"), object: button)
+                XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed, "\(theme) / \(label)")
+            }
+            app.terminate()
+        }
+    }
+
     func testUpdateSourcesAndVersion() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
