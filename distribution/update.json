@@ -1,19 +1,19 @@
 {
-  "version": "0.2.0",
-  "build": 39,
+  "version": "0.2.1",
+  "build": 40,
   "minimumOSVersion": "16.0",
   "releaseNotes": [
-    "适配 iOS 16.0，支持沉浸暗场首页上下滑动刷剧与播放器内滑动切集。",
-    "新增分集评论面板、定时关闭（含播完本集与自定义时间）、后台播放（息屏听剧）与竖屏双指沉浸模式。",
-    "新增弹幕屏蔽词（最多 200 条）、国际/港澳台手机号区号登录、新剧上新日历与本地搜索历史。",
-    "重构竖屏播放页与「更多」控制面板，优化倍速人声清晰度、画中画与收藏同步核对。"
+    "新增横屏左/中/右三分区手势设置与可视化示意图、横屏跟手上下拖拽切集与竖屏横滑调进度手势。",
+    "重绘圆角矢量底部图标，统一发现、搜索（新增热门搜剧榜）、热门榜单（Top 3 领奖台）与新剧日历（今日上新/官方预约榜）视觉体验，弹幕面板升级双页签实时预览。",
+    "新增参与 Beta 版本更新开关与 gh.monlor 加速线路，优化冷启动直出、猜你喜欢会话续接与曝光过滤、自动画质 HEVC 硬解策略及短信设备身份持久化。",
+    "修复竖屏切集偶尔回弹、横屏旋转解除触控锁、临时倍速弹幕清屏与点击画面关闭评论误触播放等问题。"
   ],
-  "publishedAt": "2026-12-06T07:13:27Z",
-  "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.0/Hongguo-iOS-0.2.0-unsigned.ipa",
-  "sha256": "3401f243e64119e8fccde9d291b2f152a7dc8a9ee47e59c32c568902c31e5da1",
-  "size": 3299604,
+  "publishedAt": "2026-12-10T05:01:34Z",
+  "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.1/Hongguo-iOS-0.2.1-unsigned.ipa",
+  "sha256": "9bd7e146550c9c744f096ccb766db324aae6ec99b13b40a37be87a93a0dcc378",
+  "size": 3727769,
   "mirrors": {
-    "gh-proxy": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.0/Hongguo-iOS-0.2.0-unsigned.ipa",
-    "ghfast": "https://ghfast.top/https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.0/Hongguo-iOS-0.2.0-unsigned.ipa"
+    "gh-proxy": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.1/Hongguo-iOS-0.2.1-unsigned.ipa",
+    "ghfast": "https://ghfast.top/https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.1/Hongguo-iOS-0.2.1-unsigned.ipa"
   }
 }
