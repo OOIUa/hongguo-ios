@@ -98,6 +98,65 @@ final class HongguoQATests: XCTestCase {
         }
     }
 
+    func testWatchStatsNavigation() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        app.launchArguments = ["--live", "-theme", "warm", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
+        app.launch()
+        // The Duo cover screen exposes the tab buttons in a vertical rail.
+        let myTab = app.buttons["我的"]
+        XCTAssertTrue(myTab.waitForExistence(timeout: 15))
+        myTab.tap()
+        let stats = app.buttons["my.watchStats"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 5))
+        if !stats.isHittable { app.swipeUp() }
+        capture("watch-stats-menu")
+        stats.tap()
+        XCTAssertTrue(app.staticTexts["watchStats.today"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["watchStats.heatmap"].exists)
+        let previous = app.buttons["watchStats.previous"]
+        let next = app.buttons["watchStats.next"]
+        let date = app.staticTexts["watchStats.date"]
+        if !previous.isHittable { app.swipeUp() }
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertTrue(date.label.hasPrefix("今天"))
+        capture("watch-stats-today")
+        previous.tap()
+        XCTAssertTrue(date.label.hasPrefix("昨天"))
+        XCTAssertTrue(next.isEnabled)
+        let first = app.buttons["watchStats.cell.0"]
+        first.tap()
+        XCTAssertFalse(previous.isEnabled)
+        app.buttons["watchStats.returnToday"].tap()
+        XCTAssertTrue(date.label.hasPrefix("今天"))
+        XCTAssertFalse(next.isEnabled)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(app.staticTexts["watchStats.heatmap"].waitForExistence(timeout: 5))
+        capture("watch-stats-rotation")
+        XCTAssertTrue(date.label.hasPrefix("今天"))
+        XCUIDevice.shared.orientation = .portrait
+        app.buttons["BackButton"].tap()
+        XCTAssertTrue(stats.waitForExistence(timeout: 5))
+        let settings = app.buttons["my.settingsRow"]
+        if !settings.isHittable { app.swipeUp() }
+        settings.tap()
+        let storage = app.buttons["settings.storage"]
+        XCTAssertTrue(storage.waitForExistence(timeout: 5))
+        if !storage.isHittable { app.swipeUp() }
+        storage.tap()
+        let clear = app.buttons["storage.clearWatchStats"]
+        if !clear.waitForExistence(timeout: 2) { app.swipeUp() }
+        XCTAssertTrue(clear.waitForExistence(timeout: 5))
+        if !clear.isHittable { app.swipeUp() }
+        if clear.isEnabled {
+            clear.tap()
+            XCTAssertTrue(app.alerts["清空观看统计？"].waitForExistence(timeout: 3))
+            app.alerts.buttons["取消"].tap()
+            XCTAssertTrue(clear.isEnabled)
+        }
+    }
+
     func testUpdateSourcesAndVersion() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")

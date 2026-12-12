@@ -870,6 +870,7 @@ struct StorageSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var updates = UpdateService.shared
     @State private var snapshot = CacheSnapshot()
+    @State private var confirmClearStats = false
     @State private var loading = true
     @State private var clearing = false
     @State private var feedback: String?
@@ -987,6 +988,25 @@ struct StorageSettingsView: View {
             } footer: {
                 Text("清理缓存仅删除临时播放、图片与安装包文件，不会移除登录状态、收藏与观看记录。")
             }
+
+            Section("观看统计") {
+                WatchStatsReader { stats, _ in
+                    let empty = stats.totalMillis == 0
+                    Button(role: .destructive) {
+                        confirmClearStats = true
+                    } label: {
+                        HStack {
+                            Label("清空观看统计", systemImage: "calendar")
+                            if empty {
+                                Spacer()
+                                Text("暂无记录").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(empty)
+                    .accessibilityIdentifier("storage.clearWatchStats")
+                }
+            }
         }
         .scrollContentBackground(.hidden)
         .appBackground(model.appearance)
@@ -994,6 +1014,12 @@ struct StorageSettingsView: View {
         .navigationTitle("存储设置")
         .navigationBarTitleDisplayMode(.inline)
         .secondaryPage()
+        .alert("清空观看统计？", isPresented: $confirmClearStats) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空", role: .destructive) { WatchTimeTracker.shared.clear() }
+        } message: {
+            Text("将永久删除本机所有观看时长和热力图数据。观看历史和续播进度会保留。")
+        }
         .task { await measure() }
     }
 

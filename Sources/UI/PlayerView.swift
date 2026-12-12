@@ -119,6 +119,7 @@ struct PlayerScreen: View {
             .sheet(isPresented: $moreVisible) { moreSheet }
             .sheet(isPresented: $detailVisible, onDismiss: detailClosed) { detailSheet }
             .task {
+                session.setSceneActive(scenePhase == .active)
                 surface.bind(session)
                 surface.closedInBackground = {
                     if !model.backgroundPlayback { session.suspend() }
@@ -136,6 +137,7 @@ struct PlayerScreen: View {
                 InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false)
             }
             .onChange(of: scenePhase) { phase in
+                session.setSceneActive(phase == .active)
                 if phase == .active {
                     surface.setVideoLayerAttached(true)
                     if !dragging && !sliding { session.releaseGesture() }

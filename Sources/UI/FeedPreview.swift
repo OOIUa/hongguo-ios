@@ -54,6 +54,7 @@ final class FeedPreview: ObservableObject {
     private var failureObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private weak var observedPlayer: AVPlayer?
+    private var watchToken: UUID?
 
     deinit {
         task?.cancel()
@@ -61,8 +62,9 @@ final class FeedPreview: ObservableObject {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
         if let timeObserver { observedPlayer?.removeTimeObserver(timeObserver) }
-        let stream = stream, file = pinnedURL, media = handoff?.returned?.media
+        let stream = stream, file = pinnedURL, media = handoff?.returned?.media, watchToken = watchToken
         Task { @MainActor in
+            WatchTimeTracker.shared.close(watchToken)
             stream?.close()
             if let file { await MediaPreparer.shared.unpin(file) }
             media?.release()
@@ -218,6 +220,7 @@ final class FeedPreview: ObservableObject {
 
     private func playbackFailed() {
         failed = true
+        refreshWatchTime()
         if let dramaID { frames.forget(dramaID) }
         guard retryReusedSource, let drama = activeDrama else { return }
         // A parked URL can expire after playback resumed. Prefer the last displayed time to the old checkpoint.
@@ -284,13 +287,24 @@ final class FeedPreview: ObservableObject {
 
     private func install(_ player: AVQueuePlayer, item: AVPlayerItem, startAt: Double = 0, finished: Bool = false) {
         let ticket = self.ticket
+        watchToken = WatchTimeTracker.shared.bind()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         player.automaticallyWaitsToMinimizeStalling = stream == nil
         player.actionAtItemEnd = .pause
         if recommendations != nil { frames.attach(to: item) }
+        observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.ticket == ticket else { return }
+                self.refreshWatchTime()
+            }
+        })
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-            Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.playbackFailed() }
+            Task { @MainActor in
+                guard let self, self.ticket == ticket else { return }
+                if item.status == .failed { self.playbackFailed() }
+                else { self.refreshWatchTime() }
+            }
         })
         failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
                                                                   object: item, queue: .main) { [weak self] _ in
@@ -304,6 +318,7 @@ final class FeedPreview: ObservableObject {
                 guard let self, self.ticket == ticket, !self.ended else { return }
                 let played = self.rendered && !self.paused && self.pendingSeek == nil
                 self.paused = true; self.ended = true; self.progress = 1
+                self.refreshWatchTime()
                 self.endHold()
                 guard played else { return }
                 if self.detail == nil { await self.detailTask?.value }
@@ -342,9 +357,17 @@ final class FeedPreview: ObservableObject {
                     self.rendered = self.layerReady
                     if !self.ended { self.updateProgress(self.position) }
                     if !self.paused { self.player?.play() }
+                    self.refreshWatchTime()
                 }
             }
         } else if !finished { player.play() }
+        refreshWatchTime()
+    }
+
+    private func refreshWatchTime() {
+        let playing = !paused && !ended && !failed && player?.timeControlStatus == .playing
+            && player?.currentItem?.status == .readyToPlay
+        WatchTimeTracker.shared.update(watchToken, playing: playing, seeking: pendingSeek != nil)
     }
 
     private func updateProgress(_ seconds: Double) {
@@ -377,6 +400,7 @@ final class FeedPreview: ObservableObject {
         guard let player, !ended, pendingSeek == nil else { return }
         if paused { stream?.resume(); player.play() } else { player.pause(); stream?.pause() }
         paused.toggle()
+        refreshWatchTime()
     }
 
     func resetFeed() {
@@ -399,6 +423,8 @@ final class FeedPreview: ObservableObject {
     }
 
     private func clearPlayback() {
+        WatchTimeTracker.shared.close(watchToken)
+        watchToken = nil
         frames.detach()
         activeDrama = nil
         historyAtStart = nil

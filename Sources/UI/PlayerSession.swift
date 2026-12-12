@@ -109,6 +109,8 @@ final class PlayerSession: ObservableObject {
     private var warmStream: ProgressivePlayback?
     private var warmStreamTicket: UUID?
     private var pictureInPicture = false
+    private var sceneActive = true
+    private var watchToken: UUID?
     private var queueRecovery: Task<Void, Never>?
     private var initialSeekPending = false
     private var latestSeekTicket: UUID?
@@ -166,8 +168,13 @@ final class PlayerSession: ObservableObject {
         }
     }
 
+    deinit {
+        if let watchToken { Task { @MainActor in WatchTimeTracker.shared.close(watchToken) } }
+    }
+
     func start() {
         stopped = false
+        watchToken = WatchTimeTracker.shared.bind()
         setupRemoteCommands()
         if let media = feedHandoff?.take(episodeID: episode.id, quality: app.playbackQuality) {
             position = initialPosition
@@ -189,6 +196,7 @@ final class PlayerSession: ObservableObject {
 
     func load(index target: Int, startAt: Double? = nil, autoPlay: Bool = true, seamless: Bool = false, checkQualityFallback: String? = nil) {
         guard detail.episodes.indices.contains(target), !stopped else { return }
+        WatchTimeTracker.shared.update(watchToken, playing: false)
         saveProgress(flush: true)
         requestTask?.cancel()
         let nextEpisode = detail.episodes[target]
@@ -321,6 +329,7 @@ final class PlayerSession: ObservableObject {
             },
             next.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in
+                    self?.refreshWatchTime()
                     guard let self, let qp = self.queuePlayer, let queued = self.queuedItem,
                           qp.currentItem === queued, self.activeItem !== queued else { return }
                     self.adoptQueuedNext()
@@ -357,6 +366,7 @@ final class PlayerSession: ObservableObject {
     // Read current state on the main actor. A KVO event from the previous item may
     // arrive after .playing and otherwise leave the new episode showing a spinner.
     private func refreshPlaybackState() {
+        refreshWatchTime()
         guard let qp = queuePlayer, let item = activeItem, qp.currentItem === item,
               !preparing, error == nil, !finished else { return }
         let playing = qp.timeControlStatus == .playing
@@ -368,6 +378,21 @@ final class PlayerSession: ObservableObject {
             firstFrame(ticket: playID)
         }
         updateNowPlayingInfo()
+    }
+
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        refreshWatchTime()
+    }
+
+    private func refreshWatchTime() {
+        guard let watchToken else { return }
+        let playing = !stopped && !preparing && !finished && error == nil && !resumeAfterGesture
+            && activeItem?.status == .readyToPlay && queuePlayer?.currentItem === activeItem
+            && queuePlayer?.timeControlStatus == .playing
+        WatchTimeTracker.shared.update(watchToken, playing: playing,
+                                       seeking: scrubbing || initialSeekPending || latestSeekTicket != nil,
+                                       visible: sceneActive, pictureInPicture: pictureInPicture)
     }
 
     private func install(item: AVPlayerItem, startAt: Double, autoPlay: Bool, ticket: UUID,
@@ -399,6 +424,7 @@ final class PlayerSession: ObservableObject {
                     guard let self, let item, self.playID == ticket, !self.stopped,
                           self.queuePlayer?.currentItem === item else { return }
                     self.initialSeekPending = false
+                    defer { self.refreshWatchTime() }
                     guard completed else {
                         self.buffering = false
                         self.error = "暂时无法恢复播放进度，请重试。"
@@ -415,6 +441,7 @@ final class PlayerSession: ObservableObject {
             qp.pause()
             buffering = false
         }
+        refreshWatchTime()
     }
 
     private func attachObservers(to item: AVPlayerItem, ticket: UUID) {
@@ -425,6 +452,7 @@ final class PlayerSession: ObservableObject {
                 let length = item.duration.seconds
                 Task { @MainActor in
                     guard let self, self.playID == ticket else { return }
+                    defer { self.refreshWatchTime() }
                     if status == .failed {
                         self.seamlessTransition = false
                         self.error = "视频播放失败，请重试或选择其他集。"
@@ -483,7 +511,11 @@ final class PlayerSession: ObservableObject {
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
         else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: app.speed) }
     }
-    func pause() { endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false; saveProgress(flush: true); updateNowPlayingInfo() }
+    func pause() {
+        endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false
+        WatchTimeTracker.shared.update(watchToken, playing: false)
+        saveProgress(flush: true); updateNowPlayingInfo()
+    }
 
     private func pauseForSleepTimer(_ message: String) {
         pause()
@@ -505,7 +537,8 @@ final class PlayerSession: ObservableObject {
     }
     func endDragSeek(from start: Double, commit: Bool) {
         guard scrubbing else { return }
-        if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) } else { scrubbing = false }
+        if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) }
+        else { scrubbing = false; refreshWatchTime() }
     }
     func setSpeed(_ speed: Float) {
         let normalized = PlaybackSpeed.normalize(speed)
@@ -534,6 +567,7 @@ final class PlayerSession: ObservableObject {
     func beginHold() { guard isPlaying, rendered, !scrubbing, !holding else { return }; holding = true; player?.rate = holdSpeed; Haptics.holdSpeedBegan() }
     func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = app.speed } }
     func setSeeking(_ editing: Bool) {
+        defer { refreshWatchTime() }
         endHold()
         if editing {
             queueRecovery?.cancel()
@@ -553,6 +587,7 @@ final class PlayerSession: ObservableObject {
                     guard let self, let item, !self.stopped, self.latestSeekTicket == ticket,
                           self.player?.currentItem === item else { return }
                     self.latestSeekTicket = nil
+                    self.refreshWatchTime()
                     guard completed else { return }
                     NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
                 }
@@ -573,11 +608,13 @@ final class PlayerSession: ObservableObject {
         endHold()
         if !resumeAfterGesture { resumeAfterGesture = isPlaying || (player?.rate ?? 0) > 0 }
         player?.pause()
+        WatchTimeTracker.shared.update(watchToken, playing: false)
     }
     func releaseGesture() {
         let resume = resumeAfterGesture; resumeAfterGesture = false
         guard resume, !stopped, !finished, error == nil, let player else { return }
         endMessage = nil; player.playImmediately(atRate: app.speed)
+        refreshWatchTime()
     }
     func retry() { load(index: index, startAt: finished ? 0 : position, autoPlay: true, seamless: false) }
     func suspend() {
@@ -592,6 +629,7 @@ final class PlayerSession: ObservableObject {
     }
     func setPictureInPicture(_ active: Bool) {
         pictureInPicture = active
+        refreshWatchTime()
         preferencesChanged()
     }
 
@@ -717,6 +755,7 @@ final class PlayerSession: ObservableObject {
 
     private func finishEpisode() {
         guard !finished else { return }
+        WatchTimeTracker.shared.update(watchToken, playing: false)
         recordEpisodeCompletion()
         endHold(); isPlaying = false; position = 0; finished = true
         if sleepTimer.consumeEpisodeEnded() {
@@ -869,6 +908,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func releaseActiveMedia(clearPlayerItem: Bool) {
+        WatchTimeTracker.shared.update(watchToken, playing: false)
         endHold()
         detachActiveItemObservers()
         activeItem = nil
@@ -912,6 +952,8 @@ final class PlayerSession: ObservableObject {
 
     func stop() {
         guard !stopped else { return }
+        WatchTimeTracker.shared.close(watchToken)
+        watchToken = nil
         endHold()
         queuePlayer?.pause()
         // The queue can advance before its observation reaches the main actor.

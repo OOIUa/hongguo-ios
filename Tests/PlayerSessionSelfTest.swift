@@ -105,6 +105,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     }
 
     static func main() async throws {
+        WatchTimeTrackerSelfTest.verify()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -237,6 +238,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         print("PASS missing queue advancement, disabling preloading and cancelled source request")
 
         DramaAPI.shared.cancelledID = nil
+        try await verifyWatchTime(detail: detail, root: root.appendingPathComponent("watch-time"))
+        print("PASS timed preview at 2x, full player handoff, scrubbing, background audio and PiP")
         try await verifyFeedPlaybackHandoff(detail: detail, root: root.appendingPathComponent("feed"), movie: movie)
         print("PASS immersive feed reuses the same item and stream and returns the saved episode position")
         try await verifyFeedPlaybackMismatches(detail: detail, root: root.appendingPathComponent("fallback"), movie: movie)
@@ -253,6 +256,58 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         print("PASS landscape gesture rules, settings persistence and system status helpers")
         verifyPortraitEpisodeDirection()
         print("PASS portrait episode swipe distance, direction and flick thresholds")
+    }
+
+    private static func verifyWatchTime(detail: DramaDetail, root: URL) async throws {
+        let preview = FeedPreview()
+        DramaAPI.shared.previewDetail = detail
+        defer { preview.stop(); DramaAPI.shared.previewDetail = nil }
+        let app = AppModel(root: root)
+        app.playbackQuality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
+        app.autoNext = false
+        app.preloadNext = false
+        app.backgroundPlayback = true
+        preview.play(detail.drama)
+        try await until("timed preview") { preview.player?.timeControlStatus == .playing }
+        let player = preview.player!
+        preview.markRendered(for: player)
+        preview.beginHold()
+        precondition(player.rate == 2)
+        let store = WatchStatsStore.shared
+        WatchTimeTracker.shared.clear()
+        let start = DispatchTime.now().uptimeNanoseconds
+        try await Task.sleep(for: .milliseconds(350))
+        let handoff = preview.makeHandoff(for: detail, episodeID: "1", quality: app.playbackQuality)
+        let elapsed = Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        precondition(abs(store.total - elapsed) < 100, "2x preview must use elapsed time")
+        let session = PlayerSession(request: PlaybackRequest(detail: detail, position: player.currentTime().seconds,
+                                                            feedHandoff: handoff), app: app)
+        defer { session.stop() }
+        session.start()
+        session.surfaceDisplayChanged(true)
+        try await until("timed full player") { session.rendered && session.isPlaying && session.duration > 0 }
+        precondition(session.player === player)
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(session.beginDragSeek())
+        let beforeDrag = store.total
+        precondition(beforeDrag >= elapsed + 100)
+        try await Task.sleep(for: .milliseconds(200))
+        session.endDragSeek(from: session.position, commit: false)
+        session.setSceneActive(false)
+        let beforeBackground = store.total
+        precondition(beforeBackground - beforeDrag < 50)
+        try await Task.sleep(for: .milliseconds(200))
+        session.setPictureInPicture(true)
+        precondition(store.total == beforeBackground && player.timeControlStatus == .playing)
+        try await Task.sleep(for: .milliseconds(200))
+        session.setPictureInPicture(false)
+        precondition(store.total >= beforeBackground + 150)
+        session.setSceneActive(true)
+        session.pause()
+        let paused = store.total
+        try await Task.sleep(for: .milliseconds(150))
+        session.stop()
+        precondition(store.total == paused)
     }
 
     private static func verifyRecommendationPreload(detail: DramaDetail, root: URL) async throws {

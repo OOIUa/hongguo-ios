@@ -216,14 +216,36 @@ struct MyView: View {
 
     private var menuCard: some View {
         VStack(spacing: 0) {
+            WatchStatsReader { snapshot, today in
+                let watched = snapshot.millis(on: today)
+                let summary = watched > 0 ? "今日 \(formatWatchDuration(watched))" : "今日未看"
+                NavigationLink {
+                    WatchStatsView()
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        menuRow(title: "观看统计", subtitle: "本机记录 · 近 16 周", symbol: "calendar", showDot: false) {
+                            Text(summary)
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(model.appearance.accent)
+                        }
+                        menuRow(title: "观看统计", subtitle: summary, symbol: "calendar", showDot: false) {
+                            EmptyView()
+                        }
+                    }
+                }
+                .accessibilityIdentifier("my.watchStats")
+            }
+
+            Divider().padding(.leading, 62)
+
             NavigationLink {
                 SettingsView()
             } label: {
                 menuRow(
                     title: "软件设置",
                     subtitle: "外观 · 播放 · 账号 · 存储",
-                    symbol: "gearshape.fill",
-                    iconTint: model.appearance.accent,
+                    symbol: "gearshape",
                     showDot: false
                 ) {
                     Text(model.theme.name)
@@ -241,8 +263,7 @@ struct MyView: View {
                 menuRow(
                     title: "关于软件",
                     subtitle: aboutSubtitle,
-                    symbol: "info.circle.fill",
-                    iconTint: .blue,
+                    symbol: "info.circle",
                     showDot: updates.hasPendingUpdate
                 ) {
                     aboutTrailingBadge
@@ -303,17 +324,16 @@ struct MyView: View {
         title: String,
         subtitle: String,
         symbol: String,
-        iconTint: Color,
         showDot: Bool,
         @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         HStack(spacing: 12) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(model.appearance.ink)
                     .frame(width: 34, height: 34)
-                    .background(iconTint.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(model.appearance.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 if showDot {
                     Circle()
                         .fill(model.appearance.accent)
