@@ -49,13 +49,20 @@ struct PlayerScreen: View {
     @State private var verticalGestureActive = false
     @State private var verticalGestureStart: Double = 0
     @State private var gestureHudHideTask: Task<Void, Never>?
+    @State private var openLevel: PlayerLevelControl?
+    @State private var touchingLevel: PlayerLevelControl?
     @State private var initialFavorite: Bool?
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
     private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
+    private var usingLevelControl: Bool { openLevel != nil || touchingLevel != nil }
+    private var showLevelControls: Bool {
+        landscape && scenePhase == .active && !chromeHidden && !playerPanelOpen && !surface.pipActive && !surface.pipStarting
+            && !session.scrubbing && !verticalGestureActive && !dragging && !sliding
+    }
     private var canDragEpisode: Bool {
-        scenePhase == .active && !touchLocked && !playerPanelOpen && !surface.pipActive && !surface.pipStarting && !session.scrubbing
+        scenePhase == .active && !touchLocked && !playerPanelOpen && !usingLevelControl && !surface.pipActive && !surface.pipStarting && !session.scrubbing
     }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
     private var showsLoading: Bool { (!session.switchedEpisode && !session.seamlessTransition) || loadingAllowedFor == loadingPhase }
@@ -156,6 +163,12 @@ struct PlayerScreen: View {
                 clearLandscapeGestureHud()
             }
             .onChange(of: canDragEpisode) { allowed in if !allowed { dragCancelled() } }
+            .onChange(of: showLevelControls) { visible in
+                guard !visible else { return }
+                if touchingLevel == .volume { volumeController.endGesture() }
+                openLevel = nil
+                touchingLevel = nil
+            }
             .onChange(of: touchLocked) { _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
             .task(id: loadingPhase) { [phase = loadingPhase] in
                 guard session.switchedEpisode || session.seamlessTransition else { return }
@@ -171,7 +184,7 @@ struct PlayerScreen: View {
             // In full screen the controls step aside after a few seconds of playback.
             .task(id: autoHideKey) {
                 guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying,
-                      !session.scrubbing, !verticalGestureActive, !dragging, !sliding, !playerPanelOpen else { return }
+                      !session.scrubbing, !verticalGestureActive, !dragging, !sliding, !playerPanelOpen, !usingLevelControl else { return }
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { cleanScreen = true }
             }
@@ -238,7 +251,7 @@ struct PlayerScreen: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .padding(.bottom, 138)
                 .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
-            } else if let hudKind = gestureHudKind, landscape, !touchLocked, !surface.pipActive {
+            } else if let hudKind = gestureHudKind, landscape, !touchLocked, !surface.pipActive, !usingLevelControl {
                 PlayerGestureHud(kind: hudKind, level: gestureHudLevel)
                     .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
             }
@@ -300,19 +313,47 @@ struct PlayerScreen: View {
                 }
             }.zIndex(2)
                 .allowsHitTesting(!sliding && !touchLocked).accessibilityHidden(touchLocked)
-            if !surface.pipActive, touchLocked || (landscape && !chromeHidden) {
+            if !surface.pipActive, touchLocked || (landscape && !chromeHidden && openLevel == nil) {
                 PlayerTouchLock(locked: touchLocked, alwaysShow: voiceOver || switchControl, onToggle: toggleTouchLock)
                     .zIndex(3)
             }
             chrome { playerActions }
-                .padding(.trailing, 12)
+                .padding(.trailing, landscape && geometry.size.height < 312 ? 68 : 12)
                 .padding(.bottom, landscape ? 96 : 114)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .allowsHitTesting(!sliding && !touchLocked)
-                .accessibilityHidden(touchLocked)
+                .opacity(openLevel == .volume ? 0 : 1)
+                .allowsHitTesting(!sliding && !touchLocked && openLevel == nil)
+                .accessibilityHidden(touchLocked || openLevel != nil)
                 .zIndex(2.2)
+            if showLevelControls {
+                levelControls(in: geometry.size).zIndex(4)
+            }
         }
         .animation(.easeOut(duration: 0.18), value: chromeHidden)
+    }
+
+    private func levelControls(in size: CGSize) -> some View {
+        // Keep the buttons above the lock and action rail, with room for the slider above the seek bar.
+        let top = max(58, min(size.height / 2 - 80, size.height - 255))
+        let height = min(164, max(104, size.height - top - 96))
+        return ZStack(alignment: .top) {
+            if openLevel != nil {
+                Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                    .onTapGesture { if touchingLevel == nil { openLevel = nil } }
+                    .accessibilityHidden(true)
+            }
+            HStack(spacing: 0) {
+                PlayerLevelButton(kind: .brightness, volume: volumeController, height: height,
+                                  selection: $openLevel, touching: $touchingLevel)
+                Spacer(minLength: 0)
+                PlayerLevelButton(kind: .volume, volume: volumeController, height: height,
+                                  selection: $openLevel, touching: $touchingLevel)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .accessibilityAction(.escape) { openLevel = nil }
     }
 
     private func updatePlaybackBounds(_ size: CGSize) {
@@ -322,7 +363,7 @@ struct PlayerScreen: View {
 
     private var videoGestures: some View {
         VideoGestureView(
-            enabled: !touchLocked && !sliding && !playerPanelOpen && (!session.scrubbing || seekDragStart != nil),
+            enabled: !touchLocked && !sliding && !playerPanelOpen && !usingLevelControl && (!session.scrubbing || seekDragStart != nil),
             landscape: landscape,
             canSeek: session.player != nil && session.rendered && session.duration > 0 && session.error == nil,
             gestureSettings: model.playerGestures,
@@ -509,7 +550,7 @@ struct PlayerScreen: View {
         return "双击" + action + "，可通过辅助功能操作切换上一集或下一集"
     }
 
-    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(dragging || sliding)-\(playerPanelOpen)-\(touchLocked)-\(voiceOver || switchControl)" }
+    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(dragging || sliding)-\(playerPanelOpen)-\(usingLevelControl)-\(touchLocked)-\(voiceOver || switchControl)" }
 
     private func toggleTouchLock() {
         let current = InterfaceOrientationLock.mask

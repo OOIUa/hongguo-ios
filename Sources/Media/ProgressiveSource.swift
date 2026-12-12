@@ -6,11 +6,12 @@ import CryptoKit
 actor ProgressiveSource {
     typealias Fetch = @Sendable (Range<Int>) async throws -> MediaRangeReply
     struct Metrics: Sendable { let length: Int; let networkBytes: Int; let availableBytes: Int }
-    private struct Pending { let id: UUID; let task: Task<Data, Error> }
+    private struct Pending { let id: UUID; let task: Task<Data, Error>; var readers = 1 }
     private let fetch: Fetch
     private let cache: ProgressiveCache
     private let progress: @Sendable (String, Double) -> Void
     private var cacheKey: String?
+    private var holdsLease = false
     private var plan: MP4Processor.StreamPlan?
     private var memory: [Int: Data] = [:]
     private var order: [Int] = []
@@ -76,6 +77,7 @@ actor ProgressiveSource {
         await cache.acquire(key)
         guard !closed else { await cache.release(key); throw CancellationError() }
         cacheKey = key
+        holdsLease = true
         try Task.checkCancellation()
         for (index, bytes) in memory { try? await cache.store(bytes, key: key, block: index) }
         plan = descriptor
@@ -90,6 +92,41 @@ actor ProgressiveSource {
         let bytes = available.reduce(0) { $0 + min(ProgressiveCache.blockSize, length - $1 * ProgressiveCache.blockSize) }
         return Metrics(length: length, networkBytes: networkBytes, availableBytes: bytes)
     }
+
+    /// Read the block containing the preceding video keyframe and its successor. Request whole
+    /// cache blocks directly so a large sample crossing the boundary cannot expand the budget.
+    func warmRecommendation(at position: Double) async throws {
+        guard !closed, let plan else { throw CancellationError() }
+        let first = plan.warmOffset(at: position) / ProgressiveCache.blockSize
+        let limit = min(first + 2, (length + ProgressiveCache.blockSize - 1) / ProgressiveCache.blockSize)
+        for index in first..<limit {
+            try await waitUntilResumed()
+            _ = try await block(index)
+        }
+        try Task.checkCancellation()
+    }
+
+    /// A parked source keeps its verified index, but neither decoded samples nor an eviction lock
+    /// on disk. Reads will acquire a new lease and verify cached bytes before using them again.
+    func trimForFeed() async -> Int {
+        guard !closed, let plan else { return 0 }
+        memory.removeAll(); order.removeAll()
+        sampleMemory.removeAll(); sampleOrder.removeAll()
+        available.removeAll()
+        if holdsLease, let key = cacheKey {
+            holdsLease = false
+            await cache.release(key)
+        }
+        let metadata = plan.patches.reduce(0) { $0 + $1.data.count + 64 }
+        // Include the externally allocated IV and its backing storage in addition to the Sample itself.
+        return 4096 + metadata + plan.samples.count * 96 + plan.videoSyncSamples.count * MemoryLayout<MP4Processor.SyncSample>.stride
+    }
+
+    func hasCachedBlocks() async -> Bool {
+        guard !closed, let cacheKey else { return false }
+        return await cache.hasBlocks(cacheKey)
+    }
+
     func read(at offset: Int, count: Int) async throws -> Data {
         try await waitUntilResumed()
         guard !closed, let plan, offset >= 0, count >= 0, count <= ProgressiveCache.blockSize,
@@ -112,10 +149,12 @@ actor ProgressiveSource {
                 else {
                     let cipher = try await raw(at: sample.offset, count: sample.size)
                     plain = try HGCrypto.aesCTR(cipher, key: key, iv: sample.iv)
-                    sampleMemory[sample.offset] = plain; sampleOrder.append(sample.offset)
-                    var used = sampleMemory.values.reduce(0) { $0 + $1.count }
-                    while used > 8 * 1024 * 1024 && sampleOrder.count > 1 {
-                        let oldest = sampleOrder.removeFirst(); used -= sampleMemory.removeValue(forKey: oldest)?.count ?? 0
+                    if holdsLease {
+                        sampleMemory[sample.offset] = plain; sampleOrder.append(sample.offset)
+                        var used = sampleMemory.values.reduce(0) { $0 + $1.count }
+                        while used > 8 * 1024 * 1024 && sampleOrder.count > 1 {
+                            let oldest = sampleOrder.removeFirst(); used -= sampleMemory.removeValue(forKey: oldest)?.count ?? 0
+                        }
                     }
                 }
                 let start = max(offset, sample.offset), stop = min(end, sample.offset + sample.size)
@@ -150,15 +189,27 @@ actor ProgressiveSource {
     private func block(_ index: Int) async throws -> Data {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
+        if !holdsLease, let key = cacheKey {
+            holdsLease = true
+            await cache.acquire(key)
+            guard !closed else { throw CancellationError() }
+        }
         if let data = memory[index] { return data }
         let start = index * ProgressiveCache.blockSize, end = min(start + ProgressiveCache.blockSize, length)
         guard start >= 0, start < end else { throw MediaError.invalidMedia }
         if let key = cacheKey, let data = await cache.read(key: key, block: index, expected: end - start) {
             guard !closed else { throw CancellationError() }
-            remember(data, block: index); available.insert(index); report(); return data
+            if holdsLease { remember(data, block: index); available.insert(index); report() }
+            return data
         }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        if let data = memory[index] { return data }
         let loading: Pending
-        if let existing = pending[index] { loading = existing }
+        if let existing = pending[index] {
+            pending[index]?.readers += 1
+            loading = existing
+        }
         else {
             let provider = fetch, expectedLength = length
             let identifier = UUID()
@@ -176,15 +227,26 @@ actor ProgressiveSource {
             }
             loading = Pending(id: identifier, task: task); pending[index] = loading
         }
-        let data = try await loading.task.value
+        let data = try await withTaskCancellationHandler {
+            try await loading.task.value
+        } onCancel: {
+            Task { await self.cancelReader(block: index, identifier: loading.id) }
+        }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         return data
     }
+    private func cancelReader(block: Int, identifier: UUID) {
+        guard let current = pending[block], current.id == identifier else { return }
+        // A foreground reader can take over the very same in-flight recommendation range.
+        if current.readers > 1 { pending[block]?.readers -= 1 }
+        else { pending.removeValue(forKey: block)?.task.cancel() }
+    }
     private func completed(_ data: Data, block: Int, identifier: UUID) async throws {
         guard !closed, pending[block]?.id == identifier else { throw CancellationError() }
         pending.removeValue(forKey: block); networkBytes += data.count
-        remember(data, block: block); available.insert(block); report()
+        // A detached player's last request may finish after trimming. Only the disk copy is useful then.
+        if cacheKey == nil || holdsLease { remember(data, block: block); available.insert(block); report() }
         if let key = cacheKey { try? await cache.store(data, key: key, block: block) }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
@@ -225,7 +287,9 @@ actor ProgressiveSource {
         closed = true
         let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume(throwing: CancellationError()) }
         for value in pending.values { value.task.cancel() }; pending.removeAll()
-        memory.removeAll(); sampleMemory.removeAll()
-        if let key = cacheKey { cacheKey = nil; await cache.release(key) }
+        memory.removeAll(); order.removeAll(); available.removeAll()
+        sampleMemory.removeAll(); sampleOrder.removeAll(); plan = nil
+        if holdsLease, let key = cacheKey { holdsLease = false; await cache.release(key) }
+        cacheKey = nil
     }
 }

@@ -21,6 +21,12 @@ actor ProgressiveCache {
         let value = leases[key, default: 0] - 1
         if value <= 0 { leases.removeValue(forKey: key) } else { leases[key] = value }
     }
+    /// A parked player does not hold a lease. Check residency before claiming its index.
+    func hasBlocks(_ key: String) -> Bool {
+        guard valid(key), let files = try? fm.contentsOfDirectory(atPath: root.appendingPathComponent(key).path) else { return false }
+        return files.contains { $0.hasSuffix(".chunk") }
+    }
+
     func read(key: String, block: Int, expected: Int) -> Data? {
         guard valid(key), block >= 0, expected > 0, expected <= Self.blockSize else { return nil }
         let folder = root.appendingPathComponent(key), file = folder.appendingPathComponent("\(block).chunk")

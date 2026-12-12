@@ -453,7 +453,13 @@ struct DetailView: View {
     private func load() async {
         loading = true; error = nil
         do {
-            let loaded = try await DramaAPI.shared.detail(drama: drama)
+            model.recommendationPreloads.clear(keeping: drama.id)
+            let loaded: DramaDetail
+            if let cached = model.recommendationPreloads.cachedDetail(for: drama.id, owner: account.historyOwner) {
+                loaded = cached
+            } else {
+                loaded = try await DramaAPI.shared.detail(drama: drama)
+            }
             try Task.checkCancellation()
             detail = loaded
             let lastEpisodeID = lastPlayback?.episodeID

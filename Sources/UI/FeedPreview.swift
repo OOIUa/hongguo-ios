@@ -11,13 +11,19 @@ import SwiftUI
 }
 #endif
 
-/// Plays episode 1 of the drama on the current 沉浸暗场 feed page, like a short-video feed. One player at a time:
-/// switching pages, leaving the home tab, opening the full player or going to background releases it. A preview
-/// never writes local history or account progress; 立即播放 hands its position to the full player.
+/// Plays the current feed card and shares its buffered player with the full-screen session. Only the full player writes history.
 @MainActor
 final class FeedPreview: ObservableObject {
+    private struct Handoff {
+        let id = UUID()
+        let detail: DramaDetail
+        var returned: (media: FeedPlaybackMedia, progress: LibraryEntry)?
+        var resumeOnReturn: LibraryEntry?
+    }
+
     @Published private(set) var dramaID: String?
-    @Published private(set) var player: AVPlayer?
+    @Published private(set) var episodeID: String?
+    @Published private(set) var player: AVQueuePlayer?
     @Published private(set) var rendered = false
     @Published private(set) var paused = false
     @Published private(set) var ended = false
@@ -25,50 +31,128 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var holding = false
     @Published private(set) var progress: Double = 0
     @Published private(set) var detail: DramaDetail?
-    // Only a new playback completion can open the full player.
+    // Only a new playback completion can open the full player. Restoring a finished item must not reopen it.
     let autoAdvance = PassthroughSubject<(detail: DramaDetail, completed: LibraryEntry), Never>()
+    let frames = RecentFeedFrames()
+    let recent = RecentFeedPreviews()
+    private weak var recommendations: RecommendationPreloads?
+    private var activeDrama: Drama?
+    private var activeOwner: String?
+    private var historyAtStart: LibraryEntry?
+    private var retryReusedSource = false
     private var task: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var ticket = UUID()
     private var stream: ProgressivePlayback?
     private var pinnedURL: URL?
+    private var currentQuality = ""
+    private var pendingSeek: Double?
+    private var layerReady = false
+    private var handoff: Handoff?
     private var observations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
+    private var failureObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private weak var observedPlayer: AVPlayer?
 
-    var position: Double { player.map { max(0, $0.currentTime().seconds.isFinite ? $0.currentTime().seconds : 0) } ?? 0 }
-
-    func play(_ drama: Drama, retry: Bool = true) {
-        guard dramaID != drama.id || failed else { if paused, !ended { toggle() }; return }
-        stop()
-        dramaID = drama.id
-        let ticket = UUID(); self.ticket = ticket
-        let fastVID = retry ? drama.firstEpisodeVID : ""
-        if !fastVID.isEmpty {
-            // Fetch full details concurrently for heat badge, comments drawer, and episode-2 handoff without delaying video start.
-            detailTask = Task { [weak self] in
-                guard let loaded = try? await DramaAPI.shared.detail(drama: drama) else { return }
-                guard let self, self.ticket == ticket, !Task.isCancelled else { return }
-                self.detail = loaded
-            }
+    deinit {
+        task?.cancel()
+        detailTask?.cancel()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        if let timeObserver { observedPlayer?.removeTimeObserver(timeObserver) }
+        let stream = stream, file = pinnedURL, media = handoff?.returned?.media
+        Task { @MainActor in
+            stream?.close()
+            if let file { await MediaPreparer.shared.unpin(file) }
+            media?.release()
         }
+    }
+
+    var position: Double {
+        if let pendingSeek { return pendingSeek }
+        let seconds = player?.currentTime().seconds ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    private var duration: Double {
+        let seconds = player?.currentItem?.duration.seconds ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    func play(_ drama: Drama, resume: LibraryEntry? = nil, recommendations: RecommendationPreloads? = nil,
+              retry: Bool = true) {
+        if handoff?.detail.drama.id != drama.id { discardHandoff() }
+        let resume = resume.flatMap { $0.id == drama.id ? $0 : nil }
+        handoff?.resumeOnReturn = resume
+        let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
+        let owner = AccountService.shared.historyOwner
+        if let handoff, let returned = handoff.returned {
+            self.handoff = nil
+            if returned.media.quality == quality, returned.media.item.status == .readyToPlay,
+               canRestore(returned.progress, resume: resume) {
+                self.recommendations = recommendations
+                restore(returned.media, progress: returned.progress, detail: handoff.detail)
+                return
+            }
+            returned.media.release()
+        }
+        // Cloud history can arrive while the cached first card is resolving. Do not interrupt a playing preview.
+        let newHistory = !rendered && !FeedWatchPoint.unchanged(historyAtStart.map(FeedWatchPoint.init), resume)
+        guard dramaID != drama.id || currentQuality != quality || activeOwner != owner || failed || newHistory else { return }
+        if dramaID != drama.id, recommendations != nil, activeOwner == owner, currentQuality == quality {
+            rememberCurrentCard()
+        }
+        clearPlayback()
+        self.recommendations = recommendations
+        activeDrama = drama
+        activeOwner = owner
+        historyAtStart = resume
+        dramaID = drama.id
+        currentQuality = quality
+        let ticket = self.ticket
+        let canUseFirstEpisode = resume.map { !$0.completed && $0.episodeID == drama.firstEpisodeVID } ?? true
+        let fastVID = retry && canUseFirstEpisode ? drama.firstEpisodeVID : ""
         task = Task { [weak self] in
             do {
+                if retry, let recommendations {
+                    var cached = await self?.recent.take(drama, owner: owner, quality: quality, resume: resume)
+                    if cached == nil, !Task.isCancelled {
+                        cached = await recommendations.take(drama, owner: owner, quality: quality, resume: resume)
+                    }
+                    guard self?.ticket == ticket, !Task.isCancelled, AccountService.shared.historyOwner == owner else { return }
+                    if let cached, let self, let media = cached.take() {
+                        self.episodeID = cached.episodeID
+                        self.detail = cached.detail
+                        if cached.detail == nil { self.loadDetail(drama, ticket: ticket) }
+                        self.stream = media.stream
+                        self.pinnedURL = media.file
+                        self.retryReusedSource = true
+                        let saved = cached.detail?.feedSelection(resume)?.position ?? resume?.position ?? 0
+                        self.startPreview(media.item, episodeID: cached.episodeID, saved: saved)
+                        return
+                    }
+                }
                 let episodeID: String
                 let seriesID: String
-                var loadedDetail: DramaDetail?
+                let startPosition: Double
                 if !fastVID.isEmpty {
                     episodeID = fastVID
                     seriesID = drama.id
+                    startPosition = resume?.position ?? 0
+                    self?.episodeID = episodeID
+                    self?.loadDetail(drama, ticket: ticket)
                 } else {
                     let detail = try await DramaAPI.shared.detail(drama: drama)
-                    guard let first = detail.episodes.first else { throw HGError.message("这部剧暂时没有可播放剧集") }
-                    episodeID = first.id
+                    try Task.checkCancellation()
+                    guard let selected = detail.feedSelection(resume) else { throw HGError.message("这部剧暂时没有可播放剧集") }
+                    episodeID = selected.episode.id
                     seriesID = detail.drama.id
-                    loadedDetail = detail
+                    startPosition = selected.position
+                    guard self?.ticket == ticket else { return }
+                    self?.episodeID = episodeID
+                    self?.detail = detail
                 }
-                let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
                 let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality)
                 try Task.checkCancellation()
                 let item: AVPlayerItem
@@ -78,15 +162,14 @@ final class FeedPreview: ObservableObject {
                     self.pinnedURL = url
                     item = AVPlayerItem(url: url)
                 } else {
-                    let stream = try await ProgressivePlayback.open(track: track, episodeID: episodeID) { _, _ in }
+                    let stream = try await ProgressivePlayback.open(track: track, episodeID: episodeID)
                     guard let self, self.ticket == ticket, !Task.isCancelled else { stream.close(); return }
                     self.stream = stream
                     item = AVPlayerItem(asset: stream.asset)
                     item.preferredForwardBufferDuration = 3
                 }
                 guard let self, self.ticket == ticket else { return }
-                if let loadedDetail { self.detail = loadedDetail }
-                self.install(item, episodeID: episodeID, ticket: ticket)
+                self.startPreview(item, episodeID: episodeID, saved: startPosition)
             } catch is CancellationError {
             } catch {
                 guard let self, self.ticket == ticket else { return }
@@ -95,31 +178,137 @@ final class FeedPreview: ObservableObject {
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
                         guard self.ticket == ticket, !Task.isCancelled else { return }
                     }
-                    self.dramaID = nil; self.play(drama, retry: false); return
+                    self.dramaID = nil
+                    self.play(drama, resume: resume, recommendations: recommendations, retry: false)
+                    return
                 }
-                self.failed = true
+                self.playbackFailed()
             }
         }
     }
 
-    private func install(_ item: AVPlayerItem, episodeID: String, ticket: UUID) {
+    private func loadDetail(_ drama: Drama, ticket: UUID) {
+        // A known video ID can start without waiting for badges, comments or the episode list.
+        detailTask = Task { [weak self] in
+            guard let loaded = try? await DramaAPI.shared.detail(drama: drama),
+                  let self, self.ticket == ticket, !Task.isCancelled else { return }
+            self.detail = loaded
+        }
+    }
+
+    private func startPreview(_ item: AVPlayerItem, episodeID: String, saved: Double) {
+        guard let dramaID else { return }
+        let offset = recommendations == nil ? nil : recent.position(dramaID, episodeID: episodeID, owner: activeOwner,
+                                                                     quality: currentQuality, resume: historyAtStart)
+        let finished = offset != nil && recent.finished(dramaID)
+        install(AVQueuePlayer(items: [item]), item: item, startAt: offset ?? saved, finished: finished)
+    }
+
+    private func rememberCurrentCard() {
+        guard recommendations != nil, rendered, !failed, let player, let drama = activeDrama, let episodeID else { return }
+        frames.capture(player: player, drama: drama, episodeID: episodeID, detail: detail,
+                       history: historyAtStart, owner: activeOwner, quality: currentQuality)
+        let source = FeedSource(detail: detail, episodeID: episodeID, stream: stream, file: pinnedURL)
+        stream = nil
+        if let pinnedURL { Task { await MediaPreparer.shared.unpin(pinnedURL) } }
+        pinnedURL = nil
+        recent.remember(drama, owner: activeOwner, quality: currentQuality, resume: historyAtStart,
+                        source: source, position: position, ended: ended)
+    }
+
+    private func playbackFailed() {
+        failed = true
+        if let dramaID { frames.forget(dramaID) }
+        guard retryReusedSource, let drama = activeDrama else { return }
+        // A parked URL can expire after playback resumed. Prefer the last displayed time to the old checkpoint.
+        if rendered, let episodeID, position > 0 {
+            recent.savePosition(drama.id, episodeID: episodeID, owner: activeOwner, quality: currentQuality,
+                                resume: historyAtStart, position: position, ended: false)
+        }
+        play(drama, resume: historyAtStart, recommendations: recommendations, retry: false)
+    }
+
+    func makeHandoff(for detail: DramaDetail, episodeID: String, quality: String) -> FeedPlaybackHandoff {
+        discardHandoff()
+        let context = Handoff(detail: detail)
+        handoff = context
+        var media: FeedPlaybackMedia?
+        if dramaID == detail.drama.id, self.episodeID == episodeID, currentQuality == quality, !failed,
+           pendingSeek == nil, let player, let item = player.currentItem, item.status == .readyToPlay {
+            player.pause()
+            media = FeedPlaybackMedia(player: player, item: item, episodeID: episodeID, quality: currentQuality,
+                                      stream: stream, pinnedURL: pinnedURL)
+            self.player = nil
+            stream = nil
+            pinnedURL = nil
+        }
+        clearPlayback()
+        return FeedPlaybackHandoff(media: media) { [weak self] media, progress in
+            guard let self, let handoff = self.handoff, handoff.id == context.id, progress.id == context.detail.drama.id else { return false }
+            guard self.canRestore(progress, resume: handoff.resumeOnReturn) else {
+                self.discardHandoff()
+                return false
+            }
+            if self.dramaID == progress.id {
+                guard self.currentQuality == media.quality, media.item.status == .readyToPlay else {
+                    self.discardHandoff()
+                    return false
+                }
+                self.handoff = nil
+                self.restore(media, progress: progress, detail: context.detail)
+            } else {
+                self.handoff?.returned = (media, progress)
+            }
+            return true
+        }
+    }
+
+    private func canRestore(_ returned: LibraryEntry, resume: LibraryEntry?) -> Bool {
+        guard let resume, resume.updatedAt > returned.updatedAt else { return true }
+        return resume.episodeID == returned.episodeID && resume.completed == returned.completed && abs(resume.position - returned.position) <= 0.01
+    }
+
+    private func restore(_ media: FeedPlaybackMedia, progress: LibraryEntry, detail: DramaDetail) {
+        clearPlayback()
+        activeDrama = detail.drama
+        activeOwner = AccountService.shared.historyOwner
+        historyAtStart = progress
+        dramaID = progress.id
+        episodeID = media.episodeID
+        currentQuality = media.quality
+        self.detail = detail
+        stream = media.stream
+        pinnedURL = media.pinnedURL
+        install(media.player, item: media.item, finished: progress.completed)
+    }
+
+    private func install(_ player: AVQueuePlayer, item: AVPlayerItem, startAt: Double = 0, finished: Bool = false) {
+        let ticket = self.ticket
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
-        let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = stream == nil
-        observations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.failed = true }
+        player.actionAtItemEnd = .pause
+        if recommendations != nil { frames.attach(to: item) }
+        observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.playbackFailed() }
         })
+        failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+                                                                  object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.ticket == ticket, !self.ended else { return }
+                self.playbackFailed()
+            }
+        }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.ticket == ticket, !self.ended else { return }
-                let played = self.rendered && !self.paused
+                let played = self.rendered && !self.paused && self.pendingSeek == nil
                 self.paused = true; self.ended = true; self.progress = 1
                 self.endHold()
                 guard played else { return }
                 if self.detail == nil { await self.detailTask?.value }
                 guard self.ticket == ticket, !self.failed, let detail = self.detail, detail.drama.id == self.dramaID,
-                      let index = detail.episodes.firstIndex(where: { $0.id == episodeID }),
+                      let index = detail.episodes.firstIndex(where: { $0.id == self.episodeID }),
                       detail.episodes.indices.contains(index + 1) else { return }
                 let episode = detail.episodes[index]
                 let completed = LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
@@ -131,17 +320,44 @@ final class FeedPreview: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
             let current = time.seconds
             Task { @MainActor in
-                guard let self, self.ticket == ticket, !self.ended,
-                      let duration = self.player?.currentItem?.duration.seconds,
-                      current.isFinite, duration.isFinite, duration > 0 else { return }
-                self.progress = min(max(current / duration, 0), 1)
+                guard let self, self.ticket == ticket, !self.ended, self.pendingSeek == nil else { return }
+                self.updateProgress(current)
             }
         }
+        let startAt = startAt.isFinite ? max(0, startAt) : 0
+        pendingSeek = startAt > 0.01 ? startAt : nil
         self.player = player
-        player.play()
+        ended = finished
+        paused = finished
+        if finished { progress = 1 }
+        else { updateProgress(pendingSeek ?? position) }
+        if !finished || pendingSeek != nil { stream?.resume() }
+        if let pendingSeek {
+            let target = CMTime(seconds: pendingSeek, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+                Task { @MainActor in
+                    guard let self, self.ticket == ticket else { return }
+                    self.pendingSeek = nil
+                    guard completed else { self.playbackFailed(); return }
+                    self.rendered = self.layerReady
+                    if !self.ended { self.updateProgress(self.position) }
+                    if !self.paused { self.player?.play() }
+                }
+            }
+        } else if !finished { player.play() }
     }
 
-    func markRendered() { rendered = true }
+    private func updateProgress(_ seconds: Double) {
+        let duration = self.duration
+        guard seconds.isFinite, duration > 0 else { return }
+        progress = min(max(seconds / duration, 0), 1)
+    }
+
+    func markRendered(for player: AVPlayer) {
+        guard self.player === player else { return }
+        layerReady = true
+        if pendingSeek == nil { rendered = true }
+    }
 
     /// Long-press anywhere on the picture: 2× while held, back to normal on release. Paused or ended previews ignore it.
     func beginHold() {
@@ -158,22 +374,47 @@ final class FeedPreview: ObservableObject {
 
     func toggle() {
         endHold()
-        guard let player, !ended else { return }
+        guard let player, !ended, pendingSeek == nil else { return }
         if paused { stream?.resume(); player.play() } else { player.pause(); stream?.pause() }
         paused.toggle()
     }
 
+    func resetFeed() {
+        stop()
+        recent.clear()
+        frames.clear()
+    }
+
     func stop() {
+        discardHandoff()
+        clearPlayback()
+        recent.clearMedia()
+    }
+
+    func suspendForFullPlayer() { clearPlayback() }
+
+    private func discardHandoff() {
+        handoff?.returned?.media.release()
+        handoff = nil
+    }
+
+    private func clearPlayback() {
+        frames.detach()
+        activeDrama = nil
+        historyAtStart = nil
+        retryReusedSource = false
         task?.cancel(); task = nil
         detailTask?.cancel(); detailTask = nil
         ticket = UUID()
         observations.removeAll()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }; endObserver = nil
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }; failureObserver = nil
         if let timeObserver { observedPlayer?.removeTimeObserver(timeObserver) }; timeObserver = nil; observedPlayer = nil
-        player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
+        player?.pause(); player?.removeAllItems(); player = nil
         stream?.close(); stream = nil
         if let url = pinnedURL { Task { await MediaPreparer.shared.unpin(url) } }; pinnedURL = nil
-        holding = false; dramaID = nil; detail = nil; rendered = false; paused = false; ended = false; failed = false; progress = 0
+        currentQuality = ""; pendingSeek = nil; layerReady = false
+        holding = false; dramaID = nil; episodeID = nil; detail = nil; rendered = false; paused = false; ended = false; failed = false; progress = 0
     }
 }
 

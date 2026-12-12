@@ -128,7 +128,7 @@ final class AccountService: ObservableObject {
     private var forceUploadPending = false
     private var lastUpload = Date.distantPast
     private var initialVerifyDone = false
-    private var initialVerifyWaiters: [CheckedContinuation<Void, Never>] = []
+    private var initialVerifyWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var session: URLSession { AccountTransport.shared.session }
 
     private init() {
@@ -243,6 +243,8 @@ final class AccountService: ObservableObject {
             credentials = candidate
             try persist()
             authenticated = true; state = "云账号已连接"
+            // The recommendation owner is known before the slower library refresh completes.
+            finishInitialVerificationWaiters()
             scheduleUploads(force: false)
             busy = false
             await refresh()
@@ -262,6 +264,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
+        finishInitialVerificationWaiters()
         favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
@@ -317,37 +320,35 @@ final class AccountService: ObservableObject {
     /// Whose 猜你喜欢 a new round shows: the verified app account's session, or nil for the anonymous feed.
     var guessOwner: UUID? { authenticated && credentials != nil ? generation : nil }
     var guessHistoryKey: String { authenticated && !profileID.isEmpty ? "account:" + profileID : "anonymous" }
-    /// Cache key available immediately on cold start before network verification completes.
-    var guessCacheHistoryKey: String { !profileID.isEmpty ? "account:" + profileID : "anonymous" }
+    var awaitingInitialVerification: Bool { hasCredentials && !authenticated && !initialVerifyDone }
 
-    /// Waits briefly for the cold-start account verification to finish so HomeView issues one signed-in
-    /// recommendation request instead of firing an anonymous request that gets cancelled moments later.
-    func waitForInitialVerificationIfNeeded(timeout: TimeInterval = 2.5) async {
-        guard hasCredentials, !authenticated, !initialVerifyDone else { return }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor in
-                guard self.hasCredentials, !self.authenticated, !self.initialVerifyDone else { return }
-                await withCheckedContinuation { continuation in
-                    if !self.hasCredentials || self.authenticated || self.initialVerifyDone {
-                        continuation.resume()
-                    } else {
-                        self.initialVerifyWaiters.append(continuation)
-                    }
-                }
+    /// Returns false on timeout or cancellation. Waiting without a deadline still respects cancellation.
+    @discardableResult
+    func waitForInitialVerificationIfNeeded(timeout: TimeInterval? = 2.5) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard awaitingInitialVerification else { return true }
+        // A cancelled task group would keep waiting for a suspended checked continuation.
+        // Each AsyncStream ends independently on cancellation, timeout or verification.
+        let id = UUID()
+        let (stream, waiter) = AsyncStream<Void>.makeStream()
+        initialVerifyWaiters[id] = waiter
+        let timer = timeout.map { seconds in
+            Task {
+                try? await Task.sleep(for: .seconds(max(0, seconds)))
+                waiter.finish()
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
-            }
-            _ = await group.next()
-            group.cancelAll()
         }
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+        timer?.cancel()
+        initialVerifyWaiters[id] = nil
+        return !Task.isCancelled && !awaitingInitialVerification
     }
 
     private func finishInitialVerificationWaiters() {
         initialVerifyDone = true
-        let waiters = initialVerifyWaiters
+        for waiter in initialVerifyWaiters.values { waiter.finish() }
         initialVerifyWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
     }
 
     /// One 猜你喜欢 batch, or the continuation-first form when `direct` is set. A non-nil owner carries that account's

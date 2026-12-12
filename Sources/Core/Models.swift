@@ -466,6 +466,41 @@ struct LibraryEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+/// Only progress that affects playback is relevant. A title or timestamp refresh shouldn't reset a preview.
+struct FeedWatchPoint: Equatable {
+    let id: String
+    let index: Int
+    let completed: Bool
+    let position: Double
+
+    init(_ entry: LibraryEntry) {
+        id = entry.episodeID
+        index = entry.episodeIndex
+        completed = entry.completed
+        position = entry.position
+    }
+
+    /// Older records only store an episode number. When both IDs are present, they are authoritative.
+    func matches(_ other: FeedWatchPoint) -> Bool {
+        guard completed == other.completed, position == other.position else { return false }
+        if !id.isEmpty && !other.id.isEmpty { return id == other.id }
+        return index > 0 && index == other.index
+    }
+
+    static func unchanged(_ saved: FeedWatchPoint?, _ current: LibraryEntry?) -> Bool {
+        guard let saved, let current else { return saved == nil && current == nil }
+        return saved.matches(FeedWatchPoint(current))
+    }
+}
+
+extension DramaDetail {
+    func feedSelection(_ resume: LibraryEntry?) -> (episode: Episode, position: Double)? {
+        guard let first = episodes.first else { return nil }
+        guard let resume, resume.id == drama.id, let index = resume.resumeIndex(in: episodes) else { return (first, 0) }
+        return (episodes[index], resume.completed ? 0 : max(0, resume.position))
+    }
+}
+
 extension LibraryEntry {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)

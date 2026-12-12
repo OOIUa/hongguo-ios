@@ -68,6 +68,7 @@ struct PlaybackRequest: Identifiable {
     let position: Double
     let recordsLocalHistory: Bool
     var onClose: (@MainActor (LibraryEntry) -> Void)? = nil
+    var feedHandoff: FeedPlaybackHandoff? = nil
 }
 
 @MainActor
@@ -77,7 +78,7 @@ final class TabSelection: ObservableObject {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var theme: AppTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") } }
+    @Published var theme: AppTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme"); recommendationPreloads.clear() } }
     /// nil until the user picks a mode; defaults to following the system appearance.
     @Published var appearanceMode: AppearanceMode? { didSet { UserDefaults.standard.set(appearanceMode?.rawValue, forKey: "appearanceMode") } }
     /// 沉浸暗场's video feed stays dark in every mode, including its status bar and tab bar.
@@ -86,10 +87,18 @@ final class AppModel: ObservableObject {
     @Published var automaticPictureInPicture: Bool { didSet { UserDefaults.standard.set(automaticPictureInPicture, forKey: "automaticPictureInPicture") } }
     @Published var backgroundPlayback: Bool { didSet { UserDefaults.standard.set(backgroundPlayback, forKey: "backgroundPlayback") } }
     @Published var portraitHideStatusBar: Bool { didSet { UserDefaults.standard.set(portraitHideStatusBar, forKey: "portraitHideStatusBar") } }
+    let recommendationPreloads = RecommendationPreloads()
+    @Published var preloadRecommend: Bool {
+        didSet {
+            UserDefaults.standard.set(preloadRecommend, forKey: "preloadRecommend")
+            if !preloadRecommend { recommendationPreloads.clear() }
+        }
+    }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     @Published var playbackQuality: String {
         didSet {
+            recommendationPreloads.clear()
             let normalized = PlaybackQuality.normalize(playbackQuality)
             if normalized != playbackQuality { playbackQuality = normalized; return }
             UserDefaults.standard.set(normalized, forKey: "playbackQuality")
@@ -150,6 +159,7 @@ final class AppModel: ObservableObject {
         automaticPictureInPicture = defaults.bool(forKey: "automaticPictureInPicture")
         backgroundPlayback = defaults.bool(forKey: "backgroundPlayback")
         portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
+        preloadRecommend = defaults.object(forKey: "preloadRecommend") as? Bool ?? true
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)
@@ -240,19 +250,34 @@ final class AppModel: ObservableObject {
     }
 
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil,
+              feedPreview: FeedPreview? = nil,
               onClose: (@MainActor (LibraryEntry) -> Void)? = nil) {
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
         let entry = resume ?? progress(for: detail.drama.id)
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
         let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
+        recommendationPreloads.clear(keeping: detail.drama.id)
+        let handoff = feedPreview?.makeHandoff(for: detail, episodeID: detail.episodes[bounded].id, quality: playbackQuality)
         playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition,
-                                   recordsLocalHistory: recordsLocalHistory ?? (resume == nil), onClose: onClose)
+                                   recordsLocalHistory: recordsLocalHistory ?? (resume == nil), onClose: onClose,
+                                   feedHandoff: handoff)
     }
 
     func play(_ drama: Drama, resume: LibraryEntry? = nil) {
+        loadPlaybackDetail(drama) { [weak self] detail in
+            self?.play(detail, resume: resume, recordsLocalHistory: true)
+        }
+    }
+
+    func loadPlaybackDetail(_ drama: Drama, onLoad: @escaping @MainActor (DramaDetail) -> Void) {
         openTask?.cancel()
         let owner = AccountService.shared.historyOwner
+        if let detail = recommendationPreloads.cachedDetail(for: drama.id, owner: owner) {
+            openingDramaID = nil
+            onLoad(detail)
+            return
+        }
         openingDramaID = drama.id
         openTask = Task { [weak self] in
             do {
@@ -260,105 +285,13 @@ final class AppModel: ObservableObject {
                 try Task.checkCancellation()
                 guard let self else { return }
                 self.openingDramaID = nil
-                if AccountService.shared.historyOwner == owner { self.play(detail, resume: resume, recordsLocalHistory: true) }
-            } catch is CancellationError { }
-            catch { self?.openingDramaID = nil; self?.openError = friendlyError(error) }
-        }
-    }
-}
-
-@MainActor
-final class CatalogLoader: ObservableObject {
-    @Published private(set) var dramas: [Drama] = []
-    @Published private(set) var isLoading = false
-    @Published private(set) var hasMore = false
-    @Published private(set) var error: String?
-    private var offset = 0
-    private var generation = UUID()
-    private var task: Task<Void, Never>?
-    private var preloadedCovers = Set<String>()
-
-    func hydrateStartupCache(_ cached: [Drama]) {
-        guard dramas.isEmpty, !cached.isEmpty else { return }
-        dramas = cached
-        hasMore = true
-        isLoading = false
-        error = nil
-    }
-
-    func loadBehindStartupCache(onComplete: (([Drama]?) -> Void)? = nil, fetch: @escaping () async throws -> DramaPage) {
-        task?.cancel()
-        let ticket = UUID(); generation = ticket
-        error = nil
-        task = Task { [weak self] in
-            do {
-                let page = try await fetch()
-                try Task.checkCancellation()
-                guard let self, self.generation == ticket else { return }
-                let kept = Array(self.dramas.prefix(1))
-                var existing = Set(kept.map(\.id))
-                let fresh = page.dramas.filter { existing.insert($0.id).inserted }
-                let combined = kept + fresh
-                self.dramas = combined
-                self.hasMore = page.hasMore && !fresh.isEmpty
-                self.offset = page.nextOffset
-                self.isLoading = false
-                onComplete?(combined)
+                if AccountService.shared.historyOwner == owner { onLoad(detail) }
             } catch is CancellationError { }
             catch {
-                guard let self, self.generation == ticket else { return }
-                self.isLoading = false
-                self.error = friendlyError(error)
-                onComplete?(nil)
+                guard !Task.isCancelled else { return }
+                self?.openingDramaID = nil
+                self?.openError = friendlyError(error)
             }
-        }
-    }
-
-    func load(reset: Bool = false, onSuccess: (([Drama]) -> Void)? = nil, fetch: @escaping (Int) async throws -> DramaPage) {
-        if isLoading && !reset { return }
-        if !reset && !dramas.isEmpty && !hasMore { return }
-        task?.cancel()
-        let ticket = UUID(); generation = ticket
-        let requestedOffset = reset ? 0 : offset
-        if reset { dramas = []; offset = 0; hasMore = false; preloadedCovers = [] }
-        isLoading = true; error = nil
-        task = Task { [weak self] in
-            do {
-                let page = try await fetch(requestedOffset)
-                try Task.checkCancellation()
-                guard let self, self.generation == ticket else { return }
-                var existing = Set(self.dramas.map(\.id))
-                let fresh = page.dramas.filter { existing.insert($0.id).inserted }
-                self.dramas += fresh
-                self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requestedOffset
-                self.offset = page.nextOffset
-                self.isLoading = false
-                onSuccess?(self.dramas)
-            } catch is CancellationError { }
-            catch {
-                guard let self, self.generation == ticket else { return }
-                self.isLoading = false; self.error = friendlyError(error)
-            }
-        }
-    }
-
-    func cancel() { task?.cancel(); generation = UUID(); isLoading = false }
-
-    /// Call as a row appears. Requests the next page once it is within 12 of the end, so it is in the list before the
-    /// user gets there. A failed page waits for the retry button, so a dead network cannot turn scrolling into a loop.
-    func itemAppeared(_ drama: Drama, load: () -> Void) {
-        guard let index = dramas.firstIndex(where: { $0.id == drama.id }) else { return }
-        preloadCovers(after: index)
-        guard hasMore, error == nil, !isLoading, index >= dramas.count - 12 else { return }
-        load()
-    }
-
-    /// Fills URLCache, which AsyncImage reads, with the next covers (about 50 KB each, cacheable for a year).
-    func preloadCovers(after index: Int) {
-        guard dramas.indices.contains(index) else { return }
-        for next in dramas[(index + 1)...].prefix(9) where preloadedCovers.insert(next.coverURL).inserted {
-            guard let url = URL(string: next.coverURL), url.scheme == "https" else { continue }
-            URLSession.shared.dataTask(with: url).resume()
         }
     }
 }

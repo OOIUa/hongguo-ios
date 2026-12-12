@@ -30,8 +30,11 @@ struct RootView: View {
         .onAppear { model.startAppearanceTracking(); if !hasChosenTheme { pendingTheme = model.theme; welcomeVisible = true } }
         .onChange(of: systemScheme) { _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { phase in
-            if phase != .active { library.flush() }
+            if phase != .active { model.recommendationPreloads.clear(); library.flush() }
             else { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            model.recommendationPreloads.clear()
         }
         .modifier(LaunchUpdatePrompt(deferred: updatePromptDeferred))
         .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }
@@ -73,6 +76,7 @@ private struct RootTabView: View {
                 Text("我的")
             }.tag(3)
         }
+        .onChange(of: selection.index) { if $0 != 0 { model.recommendationPreloads.clear() } }
         .tint(model.appearance.accent)
         .toolbarBackground(model.appearance.background, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)

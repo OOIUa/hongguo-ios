@@ -1,4 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+
+/// Drag on the stationary button relative to the last touch, even after reaching a limit.
+struct PlayerLevelPress {
+    let wasOpen: Bool
+    private(set) var level: Double
+    private(set) var held = false
+    private(set) var dragged = false
+    private var lastY: CGFloat = 0
+    private var excess: CGFloat = 0
+
+    init(level: Double, wasOpen: Bool) {
+        self.level = min(max(level, 0), 1)
+        self.wasOpen = wasOpen
+    }
+
+    var keepOpenOnRelease: Bool { !dragged && !wasOpen }
+    var offset: CGFloat { 4 * excess / (16 + abs(excess)) }
+
+    mutating func hold() { held = true }
+
+    mutating func move(to y: CGFloat) {
+        var delta = y - lastY
+        if !dragged {
+            let slop: CGFloat = held ? 4 : 8
+            guard abs(delta) > slop else { return }
+            delta += delta < 0 ? slop : -slop
+            dragged = true
+        }
+        lastY = y
+        let target = level - Double(delta / 140)
+        level = min(max(target, 0), 1)
+        if target < 0 || target > 1 {
+            excess = (excess.sign == delta.sign ? excess : 0) + CGFloat(level - target) * 140
+        } else {
+            excess = 0
+        }
+    }
+
+    static func trackLevel(at y: CGFloat, height: CGFloat) -> Double {
+        guard height > 0 else { return 0 }
+        return min(max(1 - Double(y / height), 0), 1)
+    }
+}
+
+#if os(iOS)
 import AVFoundation
 import MediaPlayer
 import SwiftUI
@@ -109,6 +155,184 @@ struct SystemVolumeBridgeView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
         uiView.subviews.forEach { $0.removeFromSuperview() }
+    }
+}
+
+enum PlayerLevelControl: String {
+    case brightness, volume
+
+    var label: String { self == .brightness ? "亮度" : "音量" }
+}
+
+/// The hit area never moves when the capsule expands, so the original finger retains the gesture.
+struct PlayerLevelButton: View {
+    let kind: PlayerLevelControl
+    let volume: SystemVolumeController
+    let height: CGFloat
+    @Binding var selection: PlayerLevelControl?
+    @Binding var touching: PlayerLevelControl?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var buttonDown = false
+    @GestureState private var trackDown = false
+    @State private var press: PlayerLevelPress?
+    @State private var level = 0.5
+
+    private var expanded: Bool { selection == kind }
+    private var active: Bool { press?.held == true || press?.dragged == true || trackDown }
+    private var percent: Int { Int((level * 100).rounded()) }
+    private var trackHeight: CGFloat { max(44, height - 60) }
+    private var tint: Color { Color(hex: 0xF08058) }
+    private var icon: String {
+        if kind == .brightness { return "sun.max.fill" }
+        if !expanded { return "speaker.wave.3.fill" }
+        if percent == 0 { return "speaker.slash.fill" }
+        return percent < 50 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            capsule.allowsHitTesting(false).accessibilityHidden(true)
+            if expanded {
+                trackTouchArea.padding(.top, 48)
+            }
+            Color.clear.frame(width: 48, height: 48)
+                .contentShape(Rectangle())
+                .gesture(buttonGesture)
+                .accessibilityElement()
+                .accessibilityLabel((expanded ? "关闭" : "调节") + kind.label)
+                .accessibilityIdentifier("player." + kind.rawValue)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction {
+                    level = readLevel()
+                    selection = expanded ? nil : kind
+                }
+        }
+        .frame(width: 48, height: height, alignment: .top)
+        .allowsHitTesting(touching == nil || touching == kind)
+        .task(id: buttonDown) {
+            guard buttonDown else { return }
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, press?.dragged == false else { return }
+            press?.hold()
+            beginAdjustment()
+        }
+        .onChange(of: buttonDown) { down in
+            // A system interruption can cancel a drag without calling onEnded.
+            if !down, press != nil { release(cancelled: true) }
+        }
+        .onChange(of: trackDown) { down in if !down && press == nil { finishAdjustment() } }
+    }
+
+    private var capsule: some View {
+        let offset = reduceMotion ? 0 : press?.offset ?? 0
+        return ZStack(alignment: .top) {
+            Capsule().fill(.black.opacity(expanded ? 0.78 : 0.56))
+                .overlay(Capsule().strokeBorder(.white.opacity(active ? 0.28 : 0.14), lineWidth: 1))
+                .frame(width: expanded ? 46 : 38, height: expanded ? height : 38)
+                .padding(.top, expanded ? 0 : 5)
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(expanded || buttonDown ? tint : .white)
+                .frame(width: 48, height: 48)
+            if expanded {
+                Capsule().fill(.white.opacity(0.22))
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(colors: [Color(hex: 0xFFB08B), tint], startPoint: .top, endPoint: .bottom)
+                            .frame(height: trackHeight * level)
+                    }
+                    .frame(width: active ? 14 : 10, height: trackHeight)
+                    .clipShape(Capsule())
+                    .padding(.top, 48)
+                    .transition(.opacity)
+                HStack(spacing: 6) {
+                    Text(kind.label).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.8))
+                    Text("\(percent)%").font(.system(size: 14, weight: .semibold).monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .fixedSize().padding(.horizontal, 11).padding(.vertical, 7)
+                .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14)))
+                .offset(x: kind == .brightness ? 78 : -78, y: 32 + trackHeight / 2)
+                .transition(.opacity)
+            }
+        }
+        .scaleEffect(reduceMotion ? 1 : active ? 1.04 : buttonDown ? 0.92 : 1, anchor: .top)
+        .offset(y: offset)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: expanded)
+        .animation(reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.75), value: active)
+    }
+
+    private var buttonGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($buttonDown) { _, down, _ in down = true }
+            .onChanged { event in
+                if press == nil {
+                    guard touching == nil else { return }
+                    touching = kind
+                    level = readLevel()
+                    press = PlayerLevelPress(level: level, wasOpen: expanded)
+                }
+                guard var next = press else { return }
+                let adjusting = next.held || next.dragged
+                next.move(to: event.translation.height)
+                if next.dragged && !adjusting { beginAdjustment() }
+                if next.offset != 0, press?.offset == 0 { UISelectionFeedbackGenerator().selectionChanged() }
+                if next.level != level { apply(next.level) }
+                press = next
+            }
+            .onEnded { _ in release(cancelled: false) }
+    }
+
+    private var trackTouchArea: some View {
+        Color.clear.frame(width: 48, height: trackHeight)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($trackDown) { _, down, _ in down = true }
+                .onChanged { event in
+                    guard press == nil, touching == nil || touching == kind else { return }
+                    if touching != kind {
+                        touching = kind
+                        if kind == .volume { volume.beginGesture() }
+                    }
+                    apply(PlayerLevelPress.trackLevel(at: event.location.y, height: trackHeight))
+                }
+                .onEnded { _ in if press == nil { finishAdjustment() } })
+            .accessibilityElement()
+            .accessibilityLabel(kind.label)
+            .accessibilityValue("\(percent)%")
+            .accessibilityIdentifier("player." + kind.rawValue + ".slider")
+            .accessibilityAdjustableAction { direction in
+                if kind == .volume { volume.beginGesture() }
+                apply(level + (direction == .increment ? 0.05 : -0.05))
+                if kind == .volume { volume.endGesture() }
+            }
+    }
+
+    private func readLevel() -> Double {
+        kind == .brightness ? SystemBrightnessController.currentLevel() : volume.currentLevel()
+    }
+
+    private func apply(_ target: Double) {
+        level = kind == .brightness ? SystemBrightnessController.setLevel(target) : volume.setLevel(target)
+    }
+
+    private func beginAdjustment() {
+        selection = kind
+        if kind == .volume { volume.beginGesture() }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func release(cancelled: Bool) {
+        guard let press else { return }
+        self.press = nil
+        selection = !cancelled && press.keepOpenOnRelease ? kind : nil
+        finishAdjustment()
+    }
+
+    private func finishAdjustment() {
+        guard touching == kind else { return }
+        touching = nil
+        if kind == .volume { volume.endGesture() }
     }
 }
 
@@ -289,3 +513,4 @@ private struct PlayerBatteryGlyph: View {
         }
     }
 }
+#endif

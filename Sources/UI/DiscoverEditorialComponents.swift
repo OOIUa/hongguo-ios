@@ -354,6 +354,8 @@ struct EditorialRankPosterStrip: View {
     var cardWidth: CGFloat = 102
     var showEpisodeBadge: Bool = true
     var identifierPrefix: String = "rank.strip"
+    var homeViewport: CGRect?
+    var onVisibility: ((String, Bool) -> Void)?
     @EnvironmentObject private var model: AppModel
 
     private func numeralColor(at index: Int) -> Color {
@@ -412,6 +414,7 @@ struct EditorialRankPosterStrip: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("\(identifierPrefix).\(drama.id)")
+                    .homeCardVisibility(drama.id, viewport: homeViewport, update: onVisibility)
                 }
             }
         }

@@ -36,6 +36,7 @@ private func check(_ condition: Bool, _ label: String) throws {
         print("fixture_bytes=\(fixture.encrypted.count)")
         let cache = ProgressiveCache(root: base.appendingPathComponent("cache"))
         let track = VideoTrack(url: URL(string: "https://test.qznovelvod.com/video.mp4")!, spadeA: fixture.spade, encrypted: true, definition: "test")
+        try await recommendationChecks(fixture: fixture, track: track, root: base.appendingPathComponent("feed-warm"))
         let server = FixtureServer(fixture.encrypted, delay: 80_000_000)
         let source = try await ProgressiveSource.open(track: track, episodeID: "test", cache: cache, fetch: { try await server.fetch($0) })
         let opened = await source.metrics()
@@ -153,6 +154,79 @@ private func check(_ condition: Bool, _ label: String) throws {
         let filesAfter = (FileManager.default.enumerator(at: base.appendingPathComponent("cache"), includingPropertiesForKeys: nil)?.allObjects as? [URL]) ?? []
         try check(!filesAfter.contains { $0.pathExtension == "chunk" }, "Closed cache could not be cleared")
         print("PASS 8/16-byte IVs, plain MP4, cache cleanup; no external network used")
+    }
+
+    private static func recommendationChecks(fixture: ProgressiveFixture, track: VideoTrack, root: URL) async throws {
+        // The generated clip runs at 20 fps without B frames. Find the last keyframe at 4.9s
+        // independently of the streaming index, including encoders that add extra keyframes.
+        let plain = fixture.plain
+        let moov = nodes(plain, 0, plain.count).first { $0.type == "moov" }!
+        let table = ["trak", "mdia", "minf", "stbl"].reduce(moov) { child(plain, $0, $1) }
+        var frame = 98
+        if let sync = nodes(plain, table.payload, table.end).first(where: { $0.type == "stss" }) {
+            let indices = (0..<u32(plain, sync.payload + 4)).map { u32(plain, sync.payload + 8 + 4 * $0) - 1 }
+            frame = indices.last(where: { $0 <= frame }) ?? 0
+        }
+        let offset = fixture.offsets[frame]
+        let size = ProgressiveCache.blockSize, first = offset / size
+        let expected = (first..<(first + 2)).map { ($0 * size)..<(($0 + 1) * size) }
+        let cache = ProgressiveCache(root: root)
+        let clear = VideoTrack(url: track.url, spadeA: "", encrypted: false, definition: "plain")
+        for candidate in [track, clear] {
+            let server = FixtureServer(candidate.encrypted ? fixture.encrypted : plain)
+            let source = try await ProgressiveSource.open(track: candidate, episodeID: "warm", cache: cache,
+                                                          fetch: { try await server.fetch($0) })
+            let playback = await ProgressivePlayback.make(source: source)
+            try await playback.warmRecommendation(at: 0)
+            try check(await server.requested().last == size..<(size * 2), "New episode did not warm from the start")
+            let opened = await server.requested().count
+            try await playback.warmRecommendation(at: 4.9)
+            let warmed = await server.requested()
+            try check(Array(warmed.dropFirst(opened)) == expected, "Warmup did not fetch only the two blocks at the preceding keyframe")
+            let bytes = (candidate.encrypted ? fixture.clear : plain).subdata(in: offset..<(offset + 64))
+            try check(try await source.read(at: offset, count: 64) == bytes, "Player cannot use warmed bytes")
+            try check(await playback.trimForFeed() > 0, "Missing parked index size")
+            try check(await source.metrics().availableBytes == 0, "Parked source retained active blocks")
+            try await playback.warmRecommendation(at: 4.9)
+            try check(await server.requested() == warmed, "Reopening a parked source fetched cached blocks again")
+
+            _ = await playback.trimForFeed()
+            try check(await playback.source.hasCachedBlocks(), "Expected parked media blocks")
+            try await cache.clear()
+            try check(!(await playback.source.hasCachedBlocks()), "Evicted source reported cached blocks")
+            await server.setDelay(15_000_000_000)
+            let warming = Task { try await playback.warmRecommendation(at: 4.9) }
+            for _ in 0..<100 {
+                if await server.requested().count > warmed.count { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try check(await server.requested().count == warmed.count + 1, "Parked source prevented disk eviction")
+            let start = Date()
+            warming.cancel()
+            do { try await warming.value; try check(false, "Cancelled warmup completed") } catch is CancellationError {}
+            try check(Date().timeIntervalSince(start) < 2, "Cancelled warmup waited for the network")
+            // The foreground player may start reading the same in-flight block before the
+            // old warmup owner is released. Cancelling that owner must keep this request alive.
+            await server.setDelay(400_000_000)
+            let restarted = Task { try await playback.warmRecommendation(at: 4.9) }
+            for _ in 0..<100 {
+                if await server.requested().count > warmed.count + 1 { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let release = Task {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                restarted.cancel()
+            }
+            try check(try await source.read(at: offset, count: 64) == bytes, "Cancelled warmup stopped foreground playback")
+            try await release.value
+            do { try await restarted.value; try check(false, "Released warmup continued") } catch is CancellationError {}
+            // The encrypted sample may straddle two blocks, in which case the player also needs the next one.
+            let takeover = await server.requested().dropFirst(warmed.count + 1)
+            try check(takeover.filter { $0 == expected[0] }.count == 1, "Foreground takeover fetched a shared range twice")
+            playback.close()
+            await source.close()
+        }
+        print("PASS bounded keyframe warmup, parked cache reuse/eviction, cancellation and playback handoff")
     }
 
     private static func preparedDurationChecks(fixture: Data, track: VideoTrack, root: URL) async throws {

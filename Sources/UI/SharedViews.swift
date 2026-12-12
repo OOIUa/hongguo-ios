@@ -96,7 +96,7 @@ struct LoadMoreView: View {
     let action: () -> Void
     var body: some View {
         Group {
-            if loader.isLoading { ProgressView("正在寻找好故事…").frame(maxWidth: .infinity).padding(20) }
+            if loader.isLoading { ProgressView(loader.error ?? "正在寻找好故事…").frame(maxWidth: .infinity).padding(20) }
             else if let error = loader.error { FailureView(message: error, retry: action) }
             else if loader.hasMore { ProgressView().frame(maxWidth: .infinity).padding(20) }
             else if !loader.dramas.isEmpty { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }

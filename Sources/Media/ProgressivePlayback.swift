@@ -10,6 +10,7 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     private let length: Int
     private let queue = DispatchQueue(label: "com.ooiua.hongguo.progressive-loader")
     private var requests: [ObjectIdentifier: (AVAssetResourceLoadingRequest, Task<Void, Never>)] = [:]
+    private var pauseChange: Task<Void, Never>?
     private var closed = false
 
     private init(source: ProgressiveSource, length: Int) {
@@ -30,6 +31,15 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
         let metrics = await source.metrics()
         return ProgressivePlayback(source: source, length: metrics.length)
     }
+
+    /// Speculative reads share verified blocks with the future player without starting a decoder.
+    func warmRecommendation(at position: Double) async throws {
+        try await source.warmRecommendation(at: position)
+    }
+
+    /// Called after detaching the player. Return the estimated bytes retained for a subsequent visit.
+    func trimForFeed() async -> Int { await source.trimForFeed() }
+
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
         guard !closed, request.request.url == asset.url else { request.finishLoading(with: CancellationError()); return true }
         if let info = request.contentInformationRequest {
@@ -93,8 +103,18 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
         requests.removeValue(forKey: ObjectIdentifier(request))?.1.cancel()
     }
-    func pause() { Task { await source.setPaused(true) } }
-    func resume() { Task { await source.setPaused(false) } }
+    func pause() { setPaused(true) }
+    func resume() { setPaused(false) }
+    private func setPaused(_ paused: Bool) {
+        queue.async { [self] in
+            guard !closed else { return }
+            // A quick swipe back can resume a parked item before its previous pause reaches the actor.
+            pauseChange = Task { [source, previous = pauseChange] in
+                await previous?.value
+                await source.setPaused(paused)
+            }
+        }
+    }
     func close() {
         queue.async { [self] in
             guard !closed else { return }; closed = true

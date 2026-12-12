@@ -97,13 +97,20 @@ enum MP4Processor {
     private struct Track { let handler: String, codec: String; let samples: [Sample]; let nalLengthBytes: Int }
 
     struct StreamPatch: Sendable { let offset: Int; let data: Data }
+    struct SyncSample: Sendable { let seconds: Double; let offset: Int }
     struct StreamPlan: Sendable {
         let length: Int
         let patches: [StreamPatch]
         let samples: [Sample]
+        let videoSyncSamples: [SyncSample]
         let key: Data?
         let probe: Sample?
         let nalLength: Int
+
+        func warmOffset(at seconds: Double) -> Int {
+            guard seconds.isFinite, seconds > 0 else { return 0 }
+            return videoSyncSamples.last { $0.seconds <= seconds }?.offset ?? 0
+        }
     }
 
     /// Builds a same-length clear virtual file using metadata alone, without reading mdat.
@@ -127,12 +134,67 @@ enum MP4Processor {
             guard sample.offset >= end else { throw MediaError.invalidMedia }
             end = sample.offset + sample.size
         }
+        // Warming is optional. Missing timing tables must not make an otherwise playable movie fail.
+        let syncSamples = (try? videoSyncSamples(bytes, moov: roots[0], layout: layout, video: video)) ?? []
         if encrypted { try repair(&bytes, boxes: roots) }
         var patches = [StreamPatch(offset: moovOffset, data: Data(bytes))]
         if encrypted { patches += psshOffsets.map { StreamPatch(offset: $0 + 4, data: Data("free".utf8)) } }
-        return StreamPlan(length: length, patches: patches, samples: all,
+        return StreamPlan(length: length, patches: patches, samples: all, videoSyncSamples: syncSamples,
                           key: encrypted ? try SpadeKey.decode(spade) : nil,
                           probe: video?.samples.first(where: { $0.size >= 8 }), nalLength: video?.nalLengthBytes ?? 4)
+    }
+
+    /// Seek hints use decode time. Only the sync sample offsets are retained for clear tracks.
+    private static func videoSyncSamples(_ bytes: [UInt8], moov: Box, layout: FileLayout, video: Track?) throws -> [SyncSample] {
+        for track in moov.children where track.type == "trak" {
+            let media = try track.require("mdia")
+            let handler = try media.require("hdlr")
+            guard try text(bytes, handler.payload + 8) == "vide" else { continue }
+            let table = try media.require("minf").require("stbl")
+            let description = try table.require("stsd")
+            guard (description.children.first?.type == "encv") == (video != nil) else { continue }
+            let header = try media.require("mdhd")
+            try require(header, 4)
+            guard bytes[header.payload] <= 1 else { return [] }
+            let scaleOffset = bytes[header.payload] == 0 ? 12 : 20
+            try require(header, scaleOffset + 4)
+            let scale = try u32(bytes, header.payload + scaleOffset)
+            guard scale > 0 else { return [] }
+
+            let timing = try table.require("stts")
+            try require(timing, 8)
+            let runs = try u32(bytes, timing.payload + 4)
+            guard runs > 0, runs <= maxSamples, timing.end - timing.payload == 8 + 8 * runs else { return [] }
+            let samples = try video?.samples ?? readSamples(bytes, stbl: table, layout: layout, encrypted: false, remaining: maxSamples)
+            let sync = try table.child("stss")
+            var syncCount = samples.count
+            if let sync {
+                try require(sync, 8)
+                syncCount = try u32(bytes, sync.payload + 4)
+                guard syncCount <= samples.count, sync.end - sync.payload == 8 + 4 * syncCount else { return [] }
+            }
+
+            // stss numbers samples from 1. When omitted every sample is independently decodable.
+            var result = [SyncSample](), sample = 0, ticks = 0
+            for run in 0..<runs {
+                let entry = timing.payload + 8 + run * 8
+                let count = try u32(bytes, entry), delta = try u32(bytes, entry + 4)
+                guard count > 0, count <= samples.count - sample, delta > 0 else { return [] }
+                while result.count < syncCount {
+                    let index = try sync.map { try u32(bytes, $0.payload + 8 + result.count * 4) - 1 } ?? result.count
+                    guard index >= sample, index < samples.count else { return [] }
+                    if index >= sample + count { break }
+                    guard samples[index].size > 0 else { return [] }
+                    let time = Double(ticks + (index - sample) * delta) / Double(scale)
+                    if let previous = result.last, previous.seconds >= time { return [] }
+                    result.append(SyncSample(seconds: time, offset: samples[index].offset))
+                }
+                ticks += count * delta
+                sample += count
+            }
+            return sample == samples.count && result.count == syncCount ? result : []
+        }
+        return []
     }
 
     static func validateStreamProbe(_ plain: Data, plan: StreamPlan) throws {
@@ -309,55 +371,8 @@ enum MP4Processor {
             guard try text(bytes, schm.payload + 4) == "cenc" else { throw MediaError.unsupported }
             let codec = try text(bytes, frma.payload)
             guard (handler == "vide" ? visual : audio).contains(codec), codec != "encv", codec != "enca" else { throw MediaError.unsupported }
-            let stsz = try stbl.require("stsz"); try require(stsz, 12)
-            let uniform = try u32(bytes, stsz.payload + 4), sampleCount = try u32(bytes, stsz.payload + 8)
-            totalSamples += sampleCount
-            guard sampleCount > 0, totalSamples <= maxSamples, uniform <= maxSampleBytes else { throw MediaError.invalidMedia }
-            guard stsz.end - stsz.payload == 12 + (uniform == 0 ? sampleCount * 4 : 0) else { throw MediaError.invalidMedia }
-            var sizes = [Int](); sizes.reserveCapacity(sampleCount)
-            for i in 0..<sampleCount {
-                let size = uniform == 0 ? try u32(bytes, stsz.payload + 12 + i * 4) : uniform
-                guard size <= maxSampleBytes else { throw MediaError.invalidMedia }; sizes.append(size)
-            }
-            let stco = try stbl.child("stco"), co64 = try stbl.child("co64")
-            guard (stco == nil) != (co64 == nil), let chunkBox = stco ?? co64 else { throw MediaError.invalidMedia }
-            try require(chunkBox, 8)
-            let width = stco == nil ? 8 : 4, chunkCount = try u32(bytes, chunkBox.payload + 4)
-            guard chunkCount > 0, chunkCount <= sampleCount, chunkBox.end - chunkBox.payload == 8 + chunkCount * width else { throw MediaError.invalidMedia }
-            var chunks = [Int](); chunks.reserveCapacity(chunkCount)
-            for i in 0..<chunkCount { chunks.append(try width == 4 ? u32(bytes, chunkBox.payload + 8 + i * width) : u64(bytes, chunkBox.payload + 8 + i * width)) }
-            let stsc = try stbl.require("stsc"); try require(stsc, 8)
-            let mappingCount = try u32(bytes, stsc.payload + 4)
-            guard mappingCount > 0, mappingCount <= chunkCount, stsc.end - stsc.payload == 8 + mappingCount * 12 else { throw MediaError.invalidMedia }
-            var mappings: [(Int, Int)] = []
-            for i in 0..<mappingCount {
-                let p = stsc.payload + 8 + i * 12, first = try u32(bytes, p), perChunk = try u32(bytes, p + 4)
-                guard first >= 1, first <= chunkCount, perChunk >= 1, perChunk <= sampleCount, try u32(bytes, p + 8) == 1,
-                      (i == 0 ? first == 1 : first > mappings[i - 1].0) else { throw MediaError.invalidMedia }
-                mappings.append((first, perChunk))
-            }
-            let senc = try stbl.require("senc"); try require(senc, 8)
-            guard try u32(bytes, senc.payload) == 0, try u32(bytes, senc.payload + 4) == sampleCount else { throw MediaError.unsupported }
-            let ivBytes = senc.end - senc.payload - 8
-            guard ivBytes == sampleCount * 8 || ivBytes == sampleCount * 16 else { throw MediaError.unsupported }
-            let ivWidth = ivBytes / sampleCount
-            var samples: [Sample] = []; samples.reserveCapacity(sampleCount)
-            var mapping = 0
-            for (chunkIndex, chunkOffset) in chunks.enumerated() {
-                while mapping + 1 < mappings.count && mappings[mapping + 1].0 <= chunkIndex + 1 { mapping += 1 }
-                var offset = chunkOffset
-                for _ in 0..<mappings[mapping].1 {
-                    guard samples.count < sampleCount else { throw MediaError.invalidMedia }
-                    let i = samples.count, size = sizes[i]
-                    guard offset >= 0, offset <= layout.length - size,
-                          size == 0 || layout.media.contains(where: { offset >= $0.lowerBound && offset + size <= $0.upperBound }) else { throw MediaError.invalidMedia }
-                    let ivStart = senc.payload + 8 + i * ivWidth
-                    var iv = Data(bytes[ivStart..<(ivStart + ivWidth)])
-                    if ivWidth == 8 { iv.append(Data(repeating: 0, count: 8)) }
-                    samples.append(Sample(offset: offset, size: size, iv: iv)); offset += size
-                }
-            }
-            guard samples.count == sampleCount else { throw MediaError.invalidMedia }
+            let samples = try readSamples(bytes, stbl: stbl, layout: layout, encrypted: true, remaining: maxSamples - totalSamples)
+            totalSamples += samples.count
             var nalLength = 4
             if handler == "vide" {
                 guard ["avc1", "avc3", "hvc1", "hev1"].contains(codec) else { throw MediaError.unsupported }
@@ -367,6 +382,62 @@ enum MP4Processor {
             tracks.append(Track(handler: handler, codec: codec, samples: samples, nalLengthBytes: nalLength))
         }
         return tracks
+    }
+
+    private static func readSamples(_ bytes: [UInt8], stbl: Box, layout: FileLayout, encrypted: Bool, remaining: Int) throws -> [Sample] {
+        let stsz = try stbl.require("stsz"); try require(stsz, 12)
+        let uniform = try u32(bytes, stsz.payload + 4), sampleCount = try u32(bytes, stsz.payload + 8)
+        guard sampleCount > 0, sampleCount <= remaining, uniform <= maxSampleBytes else { throw MediaError.invalidMedia }
+        guard stsz.end - stsz.payload == 12 + (uniform == 0 ? sampleCount * 4 : 0) else { throw MediaError.invalidMedia }
+        var sizes = [Int](); sizes.reserveCapacity(sampleCount)
+        for i in 0..<sampleCount {
+            let size = uniform == 0 ? try u32(bytes, stsz.payload + 12 + i * 4) : uniform
+            guard size <= maxSampleBytes else { throw MediaError.invalidMedia }; sizes.append(size)
+        }
+        let stco = try stbl.child("stco"), co64 = try stbl.child("co64")
+        guard (stco == nil) != (co64 == nil), let chunkBox = stco ?? co64 else { throw MediaError.invalidMedia }
+        try require(chunkBox, 8)
+        let width = stco == nil ? 8 : 4, chunkCount = try u32(bytes, chunkBox.payload + 4)
+        guard chunkCount > 0, chunkCount <= sampleCount, chunkBox.end - chunkBox.payload == 8 + chunkCount * width else { throw MediaError.invalidMedia }
+        var chunks = [Int](); chunks.reserveCapacity(chunkCount)
+        for i in 0..<chunkCount { chunks.append(try width == 4 ? u32(bytes, chunkBox.payload + 8 + i * width) : u64(bytes, chunkBox.payload + 8 + i * width)) }
+        let stsc = try stbl.require("stsc"); try require(stsc, 8)
+        let mappingCount = try u32(bytes, stsc.payload + 4)
+        guard mappingCount > 0, mappingCount <= chunkCount, stsc.end - stsc.payload == 8 + mappingCount * 12 else { throw MediaError.invalidMedia }
+        var mappings: [(Int, Int)] = []
+        for i in 0..<mappingCount {
+            let p = stsc.payload + 8 + i * 12, first = try u32(bytes, p), perChunk = try u32(bytes, p + 4)
+            guard first >= 1, first <= chunkCount, perChunk >= 1, perChunk <= sampleCount, try u32(bytes, p + 8) == 1,
+                  (i == 0 ? first == 1 : first > mappings[i - 1].0) else { throw MediaError.invalidMedia }
+            mappings.append((first, perChunk))
+        }
+        var ivBase = 0, ivWidth = 0
+        if encrypted {
+            let senc = try stbl.require("senc"); try require(senc, 8)
+            guard try u32(bytes, senc.payload) == 0, try u32(bytes, senc.payload + 4) == sampleCount else { throw MediaError.unsupported }
+            let ivBytes = senc.end - senc.payload - 8
+            guard ivBytes == sampleCount * 8 || ivBytes == sampleCount * 16 else { throw MediaError.unsupported }
+            ivBase = senc.payload + 8
+            ivWidth = ivBytes / sampleCount
+        }
+        var samples: [Sample] = []; samples.reserveCapacity(sampleCount)
+        var mapping = 0
+        for (chunkIndex, chunkOffset) in chunks.enumerated() {
+            while mapping + 1 < mappings.count && mappings[mapping + 1].0 <= chunkIndex + 1 { mapping += 1 }
+            var offset = chunkOffset
+            for _ in 0..<mappings[mapping].1 {
+                guard samples.count < sampleCount else { throw MediaError.invalidMedia }
+                let i = samples.count, size = sizes[i]
+                guard offset >= 0, offset <= layout.length - size,
+                      size == 0 || layout.media.contains(where: { offset >= $0.lowerBound && offset + size <= $0.upperBound }) else { throw MediaError.invalidMedia }
+                let ivStart = ivBase + i * ivWidth
+                var iv = encrypted ? Data(bytes[ivStart..<(ivStart + ivWidth)]) : Data()
+                if ivWidth == 8 { iv.append(Data(repeating: 0, count: 8)) }
+                samples.append(Sample(offset: offset, size: size, iv: iv)); offset += size
+            }
+        }
+        guard samples.count == sampleCount else { throw MediaError.invalidMedia }
+        return samples
     }
 
     private static func repair(_ bytes: inout [UInt8], boxes: [Box]) throws {

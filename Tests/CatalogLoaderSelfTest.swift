@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+
+func friendlyError(_ error: Error) -> String { error.localizedDescription }
+
+@main @MainActor
+struct CatalogLoaderSelfTest {
+    static func drama(_ id: String) -> Drama {
+        Drama(id: id, title: id, coverURL: "", summary: "", episodeCount: 4)
+    }
+
+    static func wait(until ready: () -> Bool) async {
+        for _ in 0..<500 {
+            if ready() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        preconditionFailure("A catalog request did not complete")
+    }
+
+    static func main() async {
+        let loader = CatalogLoader()
+        let first = drama("first"), second = drama("second"), third = drama("third")
+        let failIfRequested: (Int) async throws -> DramaPage = { _ in
+            preconditionFailure("Unexpected page request")
+        }
+        loader.beginStartup()
+        loader.load(fetch: failIfRequested)
+        loader.showStartupDelay()
+        precondition(loader.isLoading && !loader.hasLoaded && !loader.hasMore && loader.error != nil)
+        loader.hydrateStartupCache([first, second])
+        loader.hydrateStartupCache([third])
+        precondition(loader.dramas == [first] && loader.isLoading && !loader.hasLoaded && !loader.hasMore && loader.error == nil)
+        loader.itemAppeared(first) { preconditionFailure("Cached card started pagination") }
+        loader.load(fetch: failIfRequested)
+        var failed = false
+        loader.loadBehindStartupCache(onComplete: { failed = $0 == nil }) {
+            throw URLError(.timedOut)
+        }
+        loader.loadBehindStartupCache { preconditionFailure("Duplicate initial request") }
+        await wait { !loader.isLoading }
+        precondition(failed && loader.hasLoaded && loader.error != nil && !loader.hasMore && loader.dramas == [first])
+        loader.itemAppeared(first) { preconditionFailure("Retried automatically") }
+
+        // The same owner retries at zero without losing the card currently playing.
+        loader.load { offset in
+            precondition(offset == 0)
+            return DramaPage(dramas: [first, second, second], hasMore: true, nextOffset: 20)
+        }
+        precondition(loader.isLoading && loader.dramas == [first] && loader.error == nil)
+        await wait { !loader.isLoading }
+        precondition(loader.dramas == [first, second] && loader.hasMore)
+        loader.loadBehindStartupCache { preconditionFailure("Replaced a completed page") }
+        loader.itemAppeared(second) {
+            loader.load { offset in
+                precondition(offset == 20)
+                throw URLError(.notConnectedToInternet)
+            }
+        }
+        await wait { !loader.isLoading }
+        precondition(loader.error != nil && loader.dramas == [first, second])
+        loader.itemAppeared(second) { preconditionFailure("Repeated a failed page") }
+        loader.load { offset in
+            precondition(offset == 20)
+            return DramaPage(dramas: [first, second], hasMore: true, nextOffset: 40)
+        }
+        await wait { !loader.isLoading }
+        precondition(!loader.hasMore && loader.dramas == [first, second])
+        loader.load(fetch: failIfRequested)
+
+        let cached = CatalogLoader()
+        cached.hydrateStartupCache([first])
+        var requests = 0
+        cached.loadBehindStartupCache {
+            requests += 1
+            return DramaPage(dramas: [requests == 1 ? first : second], hasMore: true, nextOffset: requests)
+        }
+        await wait { !cached.isLoading }
+        precondition(requests == 2 && cached.dramas == [first, second] && cached.hasMore)
+        cached.load { offset in
+            precondition(offset == 2)
+            return DramaPage(dramas: [third], hasMore: true, nextOffset: offset)
+        }
+        await wait { !cached.isLoading }
+        precondition(!cached.hasMore && cached.dramas == [first, second, third])
+
+        // A server that repeats the first card indefinitely must stop after one follow-up.
+        let duplicate = CatalogLoader()
+        duplicate.hydrateStartupCache([first])
+        var repeats = 0
+        duplicate.loadBehindStartupCache {
+            repeats += 1
+            precondition(repeats <= 2)
+            return DramaPage(dramas: [first], hasMore: true, nextOffset: repeats)
+        }
+        await wait { !duplicate.isLoading }
+        precondition(repeats == 2 && !duplicate.hasMore && duplicate.dramas == [first])
+        duplicate.load(reset: true) { _ in DramaPage(dramas: [], hasMore: true, nextOffset: 5) }
+        await wait { !duplicate.isLoading }
+        precondition(duplicate.dramas.isEmpty && duplicate.hasLoaded && !duplicate.hasMore)
+        duplicate.load(fetch: failIfRequested)
+
+        // Simulate an old owner completing after the user switched feeds.
+        let changed = CatalogLoader()
+        changed.hydrateStartupCache([first])
+        var pending: CheckedContinuation<DramaPage, Never>?
+        changed.loadBehindStartupCache(onComplete: { _ in preconditionFailure("Published stale page") }) {
+            await withCheckedContinuation { pending = $0 }
+        }
+        await wait { pending != nil }
+        changed.load(reset: true) { _ in DramaPage(dramas: [third], hasMore: false, nextOffset: 1) }
+        precondition(changed.dramas.isEmpty)
+        pending?.resume(returning: DramaPage(dramas: [second], hasMore: true, nextOffset: 1))
+        await wait { !changed.isLoading }
+        precondition(changed.dramas == [third] && changed.error == nil)
+        print("Catalog startup, retry, pagination and cancellation passed")
+    }
+}
