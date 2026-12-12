@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Combine
+#if os(iOS)
 import UIKit
 import SwiftUI
 
@@ -8,6 +9,7 @@ import SwiftUI
 @MainActor enum Haptics {
     static func holdSpeedBegan() { let generator = UIImpactFeedbackGenerator(style: .medium); generator.prepare(); generator.impactOccurred() }
 }
+#endif
 
 /// Plays episode 1 of the drama on the current 沉浸暗场 feed page, like a short-video feed. One player at a time:
 /// switching pages, leaving the home tab, opening the full player or going to background releases it. A preview
@@ -23,6 +25,8 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var holding = false
     @Published private(set) var progress: Double = 0
     @Published private(set) var detail: DramaDetail?
+    // Only a new playback completion can open the full player.
+    let autoAdvance = PassthroughSubject<(detail: DramaDetail, completed: LibraryEntry), Never>()
     private var task: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var ticket = UUID()
@@ -82,7 +86,7 @@ final class FeedPreview: ObservableObject {
                 }
                 guard let self, self.ticket == ticket else { return }
                 if let loadedDetail { self.detail = loadedDetail }
-                self.install(item, ticket: ticket)
+                self.install(item, episodeID: episodeID, ticket: ticket)
             } catch is CancellationError {
             } catch {
                 guard let self, self.ticket == ticket else { return }
@@ -98,7 +102,7 @@ final class FeedPreview: ObservableObject {
         }
     }
 
-    private func install(_ item: AVPlayerItem, ticket: UUID) {
+    private func install(_ item: AVPlayerItem, episodeID: String, ticket: UUID) {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let player = AVPlayer(playerItem: item)
@@ -107,7 +111,21 @@ final class FeedPreview: ObservableObject {
             Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.failed = true }
         })
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.endHold(); self.progress = 1; self.ended = true; self.paused = true }
+            Task { @MainActor in
+                guard let self, self.ticket == ticket, !self.ended else { return }
+                let played = self.rendered && !self.paused
+                self.paused = true; self.ended = true; self.progress = 1
+                self.endHold()
+                guard played else { return }
+                if self.detail == nil { await self.detailTask?.value }
+                guard self.ticket == ticket, !self.failed, let detail = self.detail, detail.drama.id == self.dramaID,
+                      let index = detail.episodes.firstIndex(where: { $0.id == episodeID }),
+                      detail.episodes.indices.contains(index + 1) else { return }
+                let episode = detail.episodes[index]
+                let completed = LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
+                                             position: 0, updatedAt: Date(), completed: true)
+                self.autoAdvance.send((detail, completed))
+            }
         }
         observedPlayer = player
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
@@ -159,6 +177,7 @@ final class FeedPreview: ObservableObject {
     }
 }
 
+#if os(iOS)
 /// Tap and long-press for a feed page. No pan recognizer: vertical paging stays with the scroll view, and a
 /// finger that moves before the hold fires lets the scroll view take over.
 struct FeedGestureView: UIViewRepresentable {
@@ -186,3 +205,4 @@ struct FeedGestureView: UIViewRepresentable {
         }
     }
 }
+#endif

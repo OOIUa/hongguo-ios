@@ -1,7 +1,8 @@
 import AVFoundation
+import Combine
 import Foundation
 
-// Host-only doubles for the iOS shell and transport. PlayerSession and AVQueuePlayer
+// Host-only doubles for the iOS shell and transport. FeedPreview, PlayerSession and AVQueuePlayer
 // are the production ones, playing a locally generated, nine-second H.264 movie.
 struct PlaybackRequest {
     let detail: DramaDetail
@@ -37,11 +38,18 @@ enum Haptics { static func holdSpeedBegan() {} }
 func friendlyError(_ error: Error) -> String { error.localizedDescription }
 struct RelatedWork { let id: String, drama: Drama, season: String, upcoming: Bool }
 enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? { nil } }
+enum PublicEpisodeSource { struct Failure: Error {} }
 @MainActor final class DramaAPI {
+    struct PlaybackRefusal: Error {}
     static let shared = DramaAPI()
     var movie: URL!
+    var previewDetail: DramaDetail?
     var requests = [String]()
     var cancelledID: String?
+    func detail(drama: Drama) throws -> DramaDetail {
+        guard let previewDetail, previewDetail.drama.id == drama.id else { throw HGError.message("Missing test drama") }
+        return previewDetail
+    }
     func track(episodeID: String, seriesID: String, quality: String) async throws -> VideoTrack {
         requests.append(episodeID)
         if episodeID == cancelledID { throw CancellationError() }
@@ -216,10 +224,56 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         try await until("all media released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
         print("PASS missing queue advancement, disabling preloading and cancelled source request")
 
+        DramaAPI.shared.cancelledID = nil
+        try await verifyFeedAutoAdvance(detail: detail, root: root.appendingPathComponent("feed-auto"))
+        print("PASS feed episode 2 advances once to episode 3 and stops on the finale")
+
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
         verifyPortraitEpisodeDirection()
         print("PASS portrait episode swipe distance, direction and flick thresholds")
+    }
+
+    private static func verifyFeedAutoAdvance(detail: DramaDetail, root: URL) async throws {
+        DramaAPI.shared.previewDetail = detail
+        let preview = FeedPreview()
+        var advances: [(detail: DramaDetail, completed: LibraryEntry)] = []
+        let subscription = preview.autoAdvance.sink { advances.append($0) }
+        defer { subscription.cancel(); preview.stop(); DramaAPI.shared.previewDetail = nil }
+
+        // A feed card can identify its video before the episode list arrives.
+        func playEnding(of episodeID: String) async throws {
+            var card = detail.drama
+            card.firstEpisodeVID = episodeID
+            preview.play(card)
+            try await until("feed preview ready") { preview.player?.currentItem?.status == .readyToPlay }
+            precondition(DramaAPI.shared.requests.last == episodeID)
+            preview.markRendered()
+            await preview.player!.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            try await until("natural preview completion") { preview.ended }
+        }
+
+        try await playEnding(of: "2")
+        try await until("preview auto advance") { !advances.isEmpty }
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: preview.player!.currentItem)
+        try await Task.sleep(for: .milliseconds(80))
+        let (series, completed) = advances[0]
+        precondition(advances.count == 1 && completed.episodeID == "2" && completed.completed && completed.position == 0)
+        let next = completed.resumeIndex(in: series.episodes)!
+        precondition(series.drama.id == detail.drama.id && series.episodes[next].id == "3")
+        preview.stop()
+
+        let app = AppModel(root: root)
+        let request = PlaybackRequest(detail: series, index: next)
+        let session = PlayerSession(request: request, app: app)
+        session.start()
+        try await until("next episode loaded") { session.player?.currentItem?.status == .readyToPlay }
+        session.surfaceDisplayChanged(true)
+        try await until("next episode playing") { session.rendered && session.isPlaying }
+        precondition(session.episode.id == "3")
+        session.stop()
+        try await playEnding(of: "3")
+        precondition(advances.count == 1 && preview.paused)
     }
 
     private static func verifyPortraitEpisodeDirection() {

@@ -329,6 +329,8 @@ private struct ImmersiveFeed: View {
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.colorScheme) private var colorScheme
     @State private var current: String?
+    @State private var isPaging = false
+    @GestureState private var dragging = false
     @State private var legacyDetail: Drama?
     @State private var discussion: PreviewDiscussion?
     @Namespace private var immersiveTabNamespace
@@ -426,7 +428,12 @@ private struct ImmersiveFeed: View {
             if !onFeed { closeComments() }
             syncPreview()
         }
-        .onChange(of: scenePhase) { _ in syncPreview() }
+        .onChange(of: scenePhase) { phase in syncPreview(phase: phase) }
+        .onReceive(preview.autoAdvance) { event in
+            guard model.autoNext, model.openingDramaID == nil, discussion == nil, !isPaging, !dragging,
+                  isCurrentPage(event.detail.drama) else { return }
+            model.play(event.detail, resume: event.completed, recordsLocalHistory: true)
+        }
         .navigationDestination(isPresented: Binding(get: { legacyDetail != nil }, set: { if !$0 { legacyDetail = nil } })) {
             if let legacyDetail { DetailView(drama: legacyDetail) }
         }
@@ -434,7 +441,7 @@ private struct ImmersiveFeed: View {
 
     @ViewBuilder private func pages(size: CGSize, insets: EdgeInsets, videoAreaHeight: CGFloat) -> some View {
         if #available(iOS 17, *) {
-            ScrollView(.vertical) {
+            let pager = ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
                         page(drama, index: index, size: size, insets: insets, videoAreaHeight: videoAreaHeight).id(drama.id)
@@ -446,8 +453,13 @@ private struct ImmersiveFeed: View {
             .scrollDisabled(discussion != nil)
             // Keep the current page whole when the device folds or unfolds.
             .scrollPosition(id: $current, anchor: .top)
+            if #available(iOS 18, *) {
+                pager.onScrollPhaseChange { _, phase in isPaging = phase != .idle }
+            } else {
+                pager.simultaneousGesture(DragGesture().updating($dragging) { _, dragging, _ in dragging = true })
+            }
         } else {
-            LegacyImmersivePager(dramas: loader.dramas, current: $current, pagingLocked: discussion != nil) { index, drama in
+            LegacyImmersivePager(dramas: loader.dramas, current: $current, isPaging: $isPaging, pagingLocked: discussion != nil) { index, drama in
                 page(drama, index: index, size: size, insets: insets, videoAreaHeight: videoAreaHeight,
                      openDetail: { legacyDetail = drama })
                     .environmentObject(model)
@@ -474,7 +486,7 @@ private struct ImmersiveFeed: View {
     }
 
     private func showComments(_ drama: Drama) {
-        guard discussion == nil, isCurrentDiscussion(drama) else { return }
+        guard discussion == nil, isCurrentPage(drama) else { return }
         preview.endHold()
         let detail = preview.detail
         let episode = preview.dramaID == drama.id && detail?.drama.id == drama.id ? detail?.episodes.first : nil
@@ -488,23 +500,25 @@ private struct ImmersiveFeed: View {
         withAnimation(.easeInOut(duration: 0.25)) { discussion = nil }
     }
 
-    private func isCurrentDiscussion(_ drama: Drama) -> Bool {
-        visible && model.playback == nil && loader.dramas.indices.contains(index) && loader.dramas[index].id == drama.id
+    private func isCurrentPage(_ drama: Drama) -> Bool {
+        visible && scenePhase == .active && model.playback == nil
+            && model.theme == .immersive && model.tabSelection.index == 0
+            && loader.dramas.indices.contains(index) && loader.dramas[index].id == drama.id
     }
 
     private func loadCommentsEpisode(_ request: PreviewDiscussion) async {
-        guard request.episode == nil, isCurrentDiscussion(request.drama) else { return }
+        guard request.episode == nil, isCurrentPage(request.drama) else { return }
         do {
             let detail = try await DramaAPI.shared.detail(drama: request.drama)
             try Task.checkCancellation()
-            guard discussion?.id == request.id, isCurrentDiscussion(request.drama) else { return }
+            guard discussion?.id == request.id, isCurrentPage(request.drama) else { return }
             guard detail.drama.id == request.drama.id, let first = detail.episodes.first else {
                 throw HGError.message("暂时没有可查看评论的试播分集。")
             }
             discussion?.episode = first
         } catch is CancellationError {
         } catch {
-            guard !Task.isCancelled, discussion?.id == request.id, isCurrentDiscussion(request.drama) else { return }
+            guard !Task.isCancelled, discussion?.id == request.id, isCurrentPage(request.drama) else { return }
             discussion?.error = friendlyError(error)
         }
     }
@@ -533,8 +547,10 @@ private struct ImmersiveFeed: View {
         discussion?.id = UUID()
     }
 
-    private func syncPreview() {
-        guard visible, scenePhase == .active, model.playback == nil, loader.dramas.indices.contains(index) else { preview.stop(); return }
+    private func syncPreview(phase: ScenePhase? = nil) {
+        // The iOS 16 onChange closure can still capture the previous phase when cached cards load at launch.
+        guard visible, (phase ?? scenePhase) == .active, model.theme == .immersive, model.tabSelection.index == 0,
+              model.playback == nil, loader.dramas.indices.contains(index) else { preview.stop(); return }
         preview.play(loader.dramas[index])
     }
 
@@ -642,6 +658,7 @@ private struct ImmersiveFeed: View {
 private struct LegacyImmersivePager<Page: View>: UIViewControllerRepresentable {
     let dramas: [Drama]
     @Binding var current: String?
+    @Binding var isPaging: Bool
     let pagingLocked: Bool
     let page: (Int, Drama) -> Page
 
@@ -700,6 +717,7 @@ private struct LegacyImmersivePager<Page: View>: UIViewControllerRepresentable {
         }
 
         func pageViewController(_ controller: UIPageViewController, willTransitionTo pending: [UIViewController]) {
+            parent.isPaging = true
             swipingFrom = parent.current ?? parent.dramas.first?.id
             firstDramaAtSwipe = parent.dramas.first?.id
             if let page = pending.first as? HostingPage, let index = index(of: page) {
@@ -709,6 +727,7 @@ private struct LegacyImmersivePager<Page: View>: UIViewControllerRepresentable {
 
         func pageViewController(_ controller: UIPageViewController, didFinishAnimating finished: Bool,
                                 previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+            parent.isPaging = false
             let feedUnchanged = firstDramaAtSwipe == parent.dramas.first?.id
             let expectedPage = parent.current ?? parent.dramas.first?.id
             let previousPageID = (previousViewControllers.first as? HostingPage)?.dramaID
