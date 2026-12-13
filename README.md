@@ -20,13 +20,15 @@
 
 ### 全能签在线源
 
-推荐方式：在全能签的「软件源」中添加下面任一地址，之后有新版本会在源里直接显示。三条线路对应同一个 IPA，选当前网络能访问的即可。
+推荐方式：在全能签的「软件源」中添加下面任一地址，之后有新版本会在源里直接显示。三条线路共用一份 `source.json`，加速线路仅为订阅请求添加代理前缀。已使用旧加速地址的用户请重新添加下方地址。
+
+软件源同时列出最新正式版和等待转正的所有 Beta 版。正式版发布后，对应的 Beta 版会从列表移除，仍可在 [GitHub Releases](https://github.com/OOIUa/hongguo-ios/releases) 下载。
 
 | 线路 | 软件源地址 |
 | --- | --- |
 | 官方 GitHub | `https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json` |
-| 加速一 gh-proxy | `https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source-cn.json` |
-| 加速二 ghfast | `https://ghfast.top/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source-cn-backup.json` |
+| 加速一 gh-proxy | `https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json` |
+| 加速二 ghfast | `https://ghfast.top/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json` |
 
 加速线路由第三方提供，可用性取决于当地网络；连不上时换一条，或切回官方直连。源格式参考[全能签官方源](https://qnq.nuosike.cn/)。
 
@@ -127,7 +129,7 @@ bash scripts/test-progressive-live.sh --live
 
 ## 发布
 
-推送 `v<版本>` 标签后，GitHub Actions 会构建并校验无签名 IPA，上传 Release，再同步三条全能签源与应用内更新清单。完整流程、本机发布与故障恢复见 [RELEASING.md](RELEASING.md)。
+推送 `v<版本>` 标签后，GitHub Actions 会构建并校验无签名 IPA，上传 Release，再同步全能签软件源与应用内更新清单。完整流程、本机发布与故障恢复见 [RELEASING.md](RELEASING.md)。
 
 ## 开源与来源
 

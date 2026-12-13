@@ -1,6 +1,6 @@
 {
-  "name": "红果 iOS · GitHub 直连",
-  "message": "项目维护者发布的未签名 IPA；需要自行签名安装。",
+  "name": "红果独立版",
+  "message": "软件开源地址：https://github.com/OOIUa/hongguo-ios，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装",
   "identifier": "ooiua.hongguo-ios.source",
   "sourceURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json",
   "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.1/distribution/icon.png",
@@ -21,6 +21,40 @@
       "tintColor": "E8463F",
       "size": "3727769",
       "sha256": "9bd7e146550c9c744f096ccb766db324aae6ec99b13b40a37be87a93a0dcc378"
+    },
+    {
+      "name": "红果独立版（测试版 v0.2.2-beta.2）",
+      "type": "1",
+      "bundleIdentifier": "com.ooiua.hongguo.ios",
+      "version": "0.2.2-beta.2",
+      "build": 42,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-13T20:29:56Z",
+      "versionDescription": "测试版 v0.2.2-beta.2，供手动安装验证。\n片单新增概览和追更，可在连载剧详情页或选集面板添加追更，支持调整四个频道的顺序。\n发现页支持左右滑动切换短剧、漫剧和 AI 剧。播放器可切换原始比例和等比铺满，并记住选择。\n优化深色模式下的搜索框、上新日历和热门榜单，改进云端收藏和真人剧预约。\n修复首页试看和正片声音偏小、切换页面后首页试看从头播放的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "lock": "0",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.2-beta.2/Hongguo-iOS-0.2.2-beta.2-unsigned.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2-beta.2/distribution/icon.png",
+      "tintColor": "E8463F",
+      "size": "4382999",
+      "sha256": "13a1dd3593f1bc0abadb0ef0aef45ffb8b36ad27b371dad2b365b1d30fe4b0da"
+    },
+    {
+      "name": "红果独立版（测试版 v0.2.2-beta.1）",
+      "type": "1",
+      "bundleIdentifier": "com.ooiua.hongguo.ios",
+      "version": "0.2.2-beta.1",
+      "build": 41,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-12T12:41:44Z",
+      "versionDescription": "测试版 v0.2.2-beta.1，供手动安装验证。\n新增首页真人剧频道，支持在新剧日历、剧集详情和我的预约中取消预约。\n新增本机观看统计，可查看每日观看时长、连续观看天数和近 16 周热力图。\n沉浸暗场首页支持按历史进度续播、回滑恢复画面和自动播放下一集。推荐预加载可在播放设置中单独关闭。\n横屏播放时可点按或拖动按钮调节亮度和音量。优化首页加载和播放器衔接，修复首页顶部频道偶尔点不动的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "lock": "0",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.2-beta.1/Hongguo-iOS-0.2.2-beta.1-unsigned.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2-beta.1/distribution/icon.png",
+      "tintColor": "E8463F",
+      "size": "4053620",
+      "sha256": "ea42900580db528ad1a8dc8863ba17d93e597d916de08428f3a7915b32ab1579"
     }
   ]
 }
