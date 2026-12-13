@@ -1,9 +1,10 @@
 import AVFoundation
 import Combine
 import Foundation
+import MediaToolbox
 
 // Host-only doubles for the iOS shell and transport. FeedPreview, PlayerSession and AVQueuePlayer
-// are the production ones, playing a locally generated, nine-second H.264 movie.
+// are the production ones, playing a locally generated, nine-second H.264 movie with silent AAC.
 struct PlaybackRequest {
     let detail: DramaDetail
     var index = 0
@@ -96,6 +97,43 @@ enum PublicEpisodeSource { struct Failure: Error {} }
 }
 
 @main @MainActor enum PlayerSessionSelfTest {
+    private static func makeMovie(in root: URL) async throws -> URL {
+        let video = root.appendingPathComponent("video.mp4")
+        let audio = root.appendingPathComponent("silence.m4a")
+        let movie = root.appendingPathComponent("local.mp4")
+        try await ProgressiveFixture.make().plain.write(to: video)
+        do {
+            let file = try AVAudioFile(forWriting: audio, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1
+            ])
+            let second = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 44_100)!
+            second.frameLength = second.frameCapacity
+            second.floatChannelData![0].update(repeating: 0, count: Int(second.frameLength))
+            for _ in 0..<9 { try file.write(from: second) }
+        }
+        let composition = AVMutableComposition()
+        for (type, url) in [(AVMediaType.video, video), (.audio, audio)] {
+            let asset = AVURLAsset(url: url)
+            let source = try await asset.loadTracks(withMediaType: type).first!
+            let track = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)!
+            try track.insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(value: 9, timescale: 1)),
+                                      of: source, at: .zero)
+        }
+        let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough)!
+        export.outputURL = movie
+        export.outputFileType = .mp4
+        await export.export()
+        guard export.status == .completed else { throw export.error ?? HGError.message("Movie export failed") }
+        return movie
+    }
+
+    @discardableResult private static func audioTap(_ item: AVPlayerItem?) -> MTAudioProcessingTap {
+        guard let tap = item?.audioMix?.inputParameters.first?.audioTapProcessor else {
+            fatalError("Missing playback audio tap")
+        }
+        return tap
+    }
+
     static func until(_ reason: String, check: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(9)
         while !check() {
@@ -126,8 +164,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let movie = root.appendingPathComponent("local.mp4")
-        try await ProgressiveFixture.make().plain.write(to: movie)
+        let movie = try await makeMovie(in: root)
         DramaAPI.shared.movie = movie
         let detail = DramaDetail(
             drama: Drama(id: "demo", title: "test", coverURL: "", summary: "", episodeCount: 3),
@@ -143,6 +180,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("second item queued") { player.items().count == 2 }
         let first = player.currentItem!
         let second = player.items()[1]
+        let nextTap = audioTap(second)
+        precondition(audioTap(first) !== nextTap, "Episodes must not share gain history")
 
         // AVFoundation can deliver the end notification before it updates currentItem.
         // Keep the queued item intact until that update and ignore a duplicate late notification.
@@ -155,6 +194,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
         precondition(player.currentItem === second && player.rate == app.speed)
+        precondition(audioTap(player.currentItem) === nextTap)
         try await until("third item queued") { player.items().count == 2 }
         await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try await until("natural queue advancement") {
@@ -181,6 +221,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         pip.setPictureInPicture(true)
         pip.surfaceDisplayChanged(false)
         try await until("PiP next stream") { inline.items().count == 2 }
+        precondition(audioTap(inline.currentItem) !== audioTap(inline.items()[1]))
         await inline.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try await until("PiP continued without inline surface") {
             pip.index == 1 && pip.isPlaying && pip.rendered && inline.items().count == 2
@@ -218,6 +259,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("item before stall") { stuck.items().count == 2 }
         stuck.advanceToNextItem()
         try await until("adopted before stall") { stalled.index == 1 }
+        let stalledTap = audioTap(stuck.currentItem)
         // Model a stopped playback clock after AVQueuePlayer advances. There is
         // still autoplay intent, unlike a user pause through PlayerSession.
         stuck.pause()
@@ -228,6 +270,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
             stalled.playID != ticket && stalled.isPlaying && stuck.currentTime().seconds > 0.1
         }
         precondition(stalled.index == 1 && DramaAPI.shared.requests.filter { $0 == "2" }.count == lookups)
+        precondition(audioTap(stuck.currentItem) !== stalledTap, "Rebuilt item needs a fresh tap")
         stalled.stop()
         try await until("recovered pin released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
         print("PASS bounded recovery of stalled next episode without another lookup")
@@ -287,6 +330,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         preview.play(detail.drama)
         try await until("timed preview") { preview.player?.timeControlStatus == .playing }
         let player = preview.player!
+        let previewTap = audioTap(player.currentItem)
         preview.markRendered(for: player)
         preview.beginHold()
         precondition(player.rate == 2)
@@ -304,6 +348,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         session.surfaceDisplayChanged(true)
         try await until("timed full player") { session.rendered && session.isPlaying && session.duration > 0 }
         precondition(session.player === player)
+        precondition(audioTap(session.player?.currentItem) === previewTap, "Handoff replaced the preview tap")
         try await Task.sleep(for: .milliseconds(200))
         precondition(session.beginDragSeek())
         let beforeDrag = store.total
@@ -350,6 +395,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("full player takes recommendation") { session.player?.currentItem?.status == .readyToPlay }
         session.surfaceDisplayChanged(true)
         try await until("preloaded item plays") { session.isPlaying && session.position >= 3 }
+        audioTap(session.player?.currentItem)
         precondition(api.requests == ["2"] && preloads.cachedDetail(for: "demo", owner: nil) == nil)
         session.stop()
         try await until("full recommendation released") { ProgressivePlayback.openStreams == 0 }
@@ -362,6 +408,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let preview = FeedPreview()
         preview.play(detail.drama, resume: completed, recommendations: preloads)
         try await until("in-flight preview") { preview.player?.currentItem?.status == .readyToPlay }
+        audioTap(preview.player?.currentItem)
         precondition(api.requests == ["2", "3"] && preview.episodeID == "3" && preview.position < 1)
         preview.resetFeed()
         try await until("in-flight released") { ProgressivePlayback.openStreams == 0 }
@@ -401,6 +448,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
             api.previewDetail = series
             preview.play(series.drama, resume: resume, recommendations: preloads)
             try await until("card ready") { preview.player?.currentItem?.status == .readyToPlay }
+            audioTap(preview.player?.currentItem)
             preview.markRendered(for: preview.player!)
             try await until("card displayed") { preview.rendered && preview.position > 0 }
             if !preview.paused { preview.toggle() }

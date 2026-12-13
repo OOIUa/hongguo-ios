@@ -105,6 +105,7 @@ final class PlayerSession: ObservableObject {
     private var warmDefinition = ""
     private var warmEpisodeID: String?
     private var warmQuality = ""
+    private var warmItem: AVPlayerItem?
     private var queuedItem: AVPlayerItem?
     private var warmStream: ProgressivePlayback?
     private var warmStreamTicket: UUID?
@@ -290,6 +291,7 @@ final class PlayerSession: ObservableObject {
                         item.preferredForwardBufferDuration = 3
                     }
                 }
+                await PlaybackAudioMix.install(on: item)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else {
                     newStream?.close()
                     if let newURL { await MediaPreparer.shared.unpin(newURL) }
@@ -707,16 +709,20 @@ final class PlayerSession: ObservableObject {
         if nextURL != nil { watchQueuedStart(ticket: ticket) }
     }
 
+    private func stalledMovieURL(for ticket: UUID) -> URL? {
+        guard !Task.isCancelled, playID == ticket, desiredAutoPlay, !scrubbing, !resumeAfterGesture,
+              !finished, error == nil, let qp = queuePlayer, qp.currentItem === activeItem,
+              !(qp.currentTime().seconds >= 0.05), !(pictureInPicture && qp.timeControlStatus == .paused)
+        else { return nil }
+        return currentURL
+    }
+
     // Retry a stalled handoff once from the same pinned movie, without another
     // network request. Never override a user pause, gesture, seek or item change.
     private func watchQueuedStart(ticket: UUID, retried: Bool = false) {
         queueRecovery = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self, self.playID == ticket, self.desiredAutoPlay,
-                  !self.scrubbing, !self.resumeAfterGesture, !self.finished, self.error == nil,
-                  let qp = self.queuePlayer, let url = self.currentURL,
-                  qp.currentItem === self.activeItem, !(qp.currentTime().seconds >= 0.05),
-                  !(self.pictureInPicture && qp.timeControlStatus == .paused) else { return }
+            guard let self, let url = self.stalledMovieURL(for: ticket) else { return }
             if retried {
                 self.pause()
                 self.buffering = false
@@ -724,12 +730,15 @@ final class PlayerSession: ObservableObject {
                 self.error = "下一集未能开始播放，请重试。"
                 return
             }
+            let replacement = AVPlayerItem(url: url)
+            await PlaybackAudioMix.install(on: replacement)
+            guard self.stalledMovieURL(for: ticket) == url else { return }
             self.cancelWarm()
             self.currentURL = nil // transfer the pin to the replacement
             self.playID = UUID()
             self.rendered = false
             self.prefetchStarted = false
-            self.install(item: AVPlayerItem(url: url), startAt: 0, autoPlay: true, ticket: self.playID,
+            self.install(item: replacement, startAt: 0, autoPlay: true, ticket: self.playID,
                          newStream: nil, newURL: url, quality: self.currentQuality)
             self.watchQueuedStart(ticket: self.playID, retried: true)
         }
@@ -827,20 +836,27 @@ final class PlayerSession: ObservableObject {
                             self.progress = min(max(fraction, 0), 1)
                         }
                     }
+                    let item = AVPlayerItem(asset: stream.asset)
+                    item.preferredForwardBufferDuration = 3
+                    await PlaybackAudioMix.install(on: item)
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                           self.app.playbackQuality == quality else { stream.close(); return }
                     self.warmStream = stream
+                    self.warmItem = item
                     self.syncQueuedNextItem()
                     return
                 }
                 let url = try await MediaPreparer.shared.prepare(track: track, episodeID: next.id) { _, _ in }
                 try Task.checkCancellation()
                 await MediaPreparer.shared.pin(url)
+                let item = AVPlayerItem(url: url)
+                await PlaybackAudioMix.install(on: item)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled,
                       self.app.preloadNext, self.app.playbackQuality == quality else {
                     await MediaPreparer.shared.unpin(url); return
                 }
                 self.warmURL = url
+                self.warmItem = item
                 self.warmDefinition = track.definition
                 self.syncQueuedNextItem()
             } catch { }
@@ -859,13 +875,7 @@ final class PlayerSession: ObservableObject {
         guard queuedItem == nil, index + 1 < detail.episodes.count,
               let current = activeItem, qp.currentItem === current,
               warmEpisodeID == detail.episodes[index + 1].id,
-              warmQuality == app.playbackQuality else { return }
-        let nextItem: AVPlayerItem
-        if let url = warmURL { nextItem = AVPlayerItem(url: url) }
-        else if let stream = warmStream {
-            nextItem = AVPlayerItem(asset: stream.asset)
-            nextItem.preferredForwardBufferDuration = 3
-        } else { return }
+              warmQuality == app.playbackQuality, let nextItem = warmItem else { return }
         nextItem.audioTimePitchAlgorithm = .spectral
         guard qp.canInsert(nextItem, after: current) else { return }
         queuedItem = nextItem
@@ -879,6 +889,7 @@ final class PlayerSession: ObservableObject {
         queuePlayer?.actionAtItemEnd = .pause
         if let queued = queuedItem { queuePlayer?.remove(queued) }
         queuedItem = nil
+        warmItem = nil
         warmStream?.close(); warmStream = nil; warmStreamTicket = nil
         if let url = warmURL { Task { await MediaPreparer.shared.unpin(url) } }
         warmURL = nil; warmDefinition = ""; warmEpisodeID = nil; warmQuality = ""

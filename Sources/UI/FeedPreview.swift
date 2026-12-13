@@ -131,7 +131,9 @@ final class FeedPreview: ObservableObject {
                         self.pinnedURL = media.file
                         self.retryReusedSource = true
                         let saved = cached.detail?.feedSelection(resume)?.position ?? resume?.position ?? 0
-                        self.startPreview(media.item, episodeID: cached.episodeID, saved: saved)
+                        // A parked stream may have been paused before its track metadata was loaded.
+                        media.stream?.resume()
+                        await self.startPreview(media.item, episodeID: cached.episodeID, saved: saved)
                         return
                     }
                 }
@@ -171,7 +173,7 @@ final class FeedPreview: ObservableObject {
                     item.preferredForwardBufferDuration = 3
                 }
                 guard let self, self.ticket == ticket else { return }
-                self.startPreview(item, episodeID: episodeID, saved: startPosition)
+                await self.startPreview(item, episodeID: episodeID, saved: startPosition)
             } catch is CancellationError {
             } catch {
                 guard let self, self.ticket == ticket else { return }
@@ -198,8 +200,10 @@ final class FeedPreview: ObservableObject {
         }
     }
 
-    private func startPreview(_ item: AVPlayerItem, episodeID: String, saved: Double) {
-        guard let dramaID else { return }
+    private func startPreview(_ item: AVPlayerItem, episodeID: String, saved: Double) async {
+        let ticket = self.ticket
+        await PlaybackAudioMix.install(on: item)
+        guard let dramaID, ticket == self.ticket, !Task.isCancelled else { return }
         let offset = recommendations == nil ? nil : recent.position(dramaID, episodeID: episodeID, owner: activeOwner,
                                                                      quality: currentQuality, resume: historyAtStart)
         let finished = offset != nil && recent.finished(dramaID)

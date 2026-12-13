@@ -256,6 +256,7 @@ private func check(_ condition: Bool, _ label: String) throws {
         let playback = await ProgressivePlayback.make(source: source)
         let item = AVPlayerItem(asset: playback.asset)
         item.preferredForwardBufferDuration = 1
+        await PlaybackAudioMix.install(on: item)
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
         item.add(output)
         let player = AVPlayer(playerItem: item)
