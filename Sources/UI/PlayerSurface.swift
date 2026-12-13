@@ -11,7 +11,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     @Published private(set) var pipPossible = false
     @Published private(set) var pipActive = false
     /// Keep playback running while a manual or system request is opening the small window.
-    private(set) var pipStarting = false
+    @Published private(set) var pipStarting = false
     /// Pause playback if PiP stops or fails to open while the app is in the background.
     var closedInBackground: (() -> Void)?
     private var pip: AVPictureInPictureController?
@@ -29,6 +29,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     override init() {
         super.init()
         view.backgroundColor = .black
+        view.clipsToBounds = true
         view.playerLayer.videoGravity = .resizeAspect
     }
 
@@ -231,8 +232,12 @@ struct PlayerLayerView: UIViewRepresentable {
 
 struct PlayerSurfaceView: UIViewRepresentable {
     let surface: PlayerSurface
+    let aspectMode: PlayerAspectMode
     func makeUIView(context: Context) -> PlayerLayerHost { surface.view }
-    func updateUIView(_ uiView: PlayerLayerHost, context: Context) { }
+    func updateUIView(_ uiView: PlayerLayerHost, context: Context) {
+        let gravity: AVLayerVideoGravity = aspectMode == .zoom ? .resizeAspectFill : .resizeAspect
+        if uiView.playerLayer.videoGravity != gravity { uiView.playerLayer.videoGravity = gravity }
+    }
 }
 
 /// The app follows the phone's rotation except while the player locks it: 全屏观看 holds landscape, and leaving

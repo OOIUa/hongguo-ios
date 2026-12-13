@@ -96,6 +96,7 @@ final class AppModel: ObservableObject {
     }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
+    @Published var playerAspectMode: PlayerAspectMode { didSet { playerAspectMode.store(in: .standard) } }
     @Published var playbackQuality: String {
         didSet {
             recommendationPreloads.clear()
@@ -163,6 +164,7 @@ final class AppModel: ObservableObject {
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)
+        playerAspectMode = PlayerAspectMode.load(from: defaults)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
         playerGestures = PlayerGestureSettings.load(from: defaults)

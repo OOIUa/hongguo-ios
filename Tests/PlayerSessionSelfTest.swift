@@ -104,7 +104,24 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
     }
 
+    static func verifyAspectModes() {
+        let suite = "hongguo.aspect.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        precondition(PlayerAspectMode.load(from: defaults) == .fit)
+        defaults.set("unknown", forKey: "playerAspectMode")
+        precondition(PlayerAspectMode.load(from: defaults) == .fit)
+        for mode in PlayerAspectMode.allCases {
+            mode.store(in: defaults)
+            precondition(mode.effective(commentsVisible: true, pictureInPicture: false) == .fit)
+            precondition(mode.effective(commentsVisible: false, pictureInPicture: true) == .fit)
+            let restored = PlayerAspectMode.load(from: defaults)
+            precondition(restored == mode && restored.effective(commentsVisible: false, pictureInPicture: false) == mode)
+        }
+    }
+
     static func main() async throws {
+        verifyAspectModes()
         WatchTimeTrackerSelfTest.verify()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

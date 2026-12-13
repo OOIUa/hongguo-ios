@@ -2,6 +2,44 @@ import XCTest
 
 @MainActor
 final class HongguoQATests: XCTestCase {
+    /// Guest playback on a fresh task simulator. Check both the live player and the saved choice.
+    func testPlayerAspectMode() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        app.launchArguments = ["--live", "-theme", "immersive", "-hasChosenTheme", "YES",
+                               "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
+        let more = app.buttons["player.more"]
+        let fit = app.buttons["player.more.aspect.fit"]
+        let zoom = app.buttons["player.more.aspect.zoom"]
+        func openPlayer() {
+            app.launch()
+            let play = app.buttons["immersive_play_0"]
+            XCTAssertTrue(play.waitForExistence(timeout: 45))
+            play.tap()
+            XCTAssertTrue(more.waitForExistence(timeout: 30))
+        }
+        func openMenu() {
+            more.tap()
+            XCTAssertTrue(zoom.waitForExistence(timeout: 5))
+        }
+        openPlayer()
+        openMenu()
+        XCTAssertTrue(fit.isSelected)
+        zoom.tap()
+        XCTAssertTrue(zoom.isSelected)
+        XCTAssertFalse(fit.isSelected)
+        capture("player-aspect-zoom")
+        app.buttons["关闭更多设置"].tap()
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        app.terminate()
+        openPlayer()
+        openMenu()
+        XCTAssertTrue(zoom.isSelected)
+        fit.tap()
+        XCTAssertTrue(fit.isSelected)
+        XCTAssertFalse(zoom.isSelected)
+    }
+
     /// Explicit anonymous real playback; run only on a task simulator.
     func testV5PlaybackAndEpisodeSwitching() throws {
         continueAfterFailure = false

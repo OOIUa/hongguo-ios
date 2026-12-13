@@ -264,6 +264,8 @@ struct PlayerMoreSheet: View {
                 }
             }
 
+            aspectModeCard
+
             // Quality Grouped Card
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
@@ -336,6 +338,41 @@ struct PlayerMoreSheet: View {
             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
         }
+    }
+
+    private var aspectModeCard: some View {
+        HStack(spacing: 16) {
+            Text("画面比例")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.9))
+            HStack(spacing: 4) {
+                ForEach(PlayerAspectMode.allCases, id: \.self) { mode in
+                    let selected = model.playerAspectMode == mode
+                    Button {
+                        if !selected { model.playerAspectMode = mode }
+                    } label: {
+                        Text(mode.label)
+                            .font(.caption.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? .white : .white.opacity(0.72))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("player.more.aspect.\(mode.rawValue)")
+                }
+            }
+            .padding(4)
+            .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.06), lineWidth: 1))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
     }
 
     private var headerSummary: String {

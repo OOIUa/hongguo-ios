@@ -66,6 +66,9 @@ struct PlayerScreen: View {
     }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
     private var showsLoading: Bool { (!session.switchedEpisode && !session.seamlessTransition) || loadingAllowedFor == loadingPhase }
+    private var effectiveAspectMode: PlayerAspectMode {
+        model.playerAspectMode.effective(commentsVisible: commentsVisible, pictureInPicture: surface.pipStarting || surface.pipActive)
+    }
     /// Just under a picture wider than tall, as in the official app.
     private var fullScreenOffered: Bool {
         !landscape && !chromeHidden && session.rendered && session.error == nil && !dragging && !sliding && !surface.pipActive
@@ -275,7 +278,9 @@ struct PlayerScreen: View {
                     let pictureHeight = min(full.size.height, full.size.width * session.videoSize.height / session.videoSize.width)
                     Button(action: enterFullScreen) {
                         Label("全屏观看", systemImage: "rotate.right").font(.footnote.weight(.medium))
-                            .padding(.horizontal, 13).padding(.vertical, 8).background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            .padding(.horizontal, 13).padding(.vertical, 8)
+                            .background(effectiveAspectMode == .zoom ? Color.black.opacity(0.55) : Color.white.opacity(0.14),
+                                        in: RoundedRectangle(cornerRadius: 8))
                     }.buttonStyle(.plain).accessibilityIdentifier("player.fullScreen")
                     .position(x: full.size.width / 2, y: (full.size.height + pictureHeight) / 2 + 30)
                 }.ignoresSafeArea().zIndex(1.5).transition(.opacity)
@@ -603,7 +608,7 @@ struct PlayerScreen: View {
     private func currentPage(height: CGFloat) -> some View {
         ZStack {
             Color.black
-            PlayerSurfaceView(surface: surface)
+            PlayerSurfaceView(surface: surface, aspectMode: effectiveAspectMode)
             // 弹幕在画面之上、手势层之下：开关和设置都不影响单击、双击与长按手势。
             // 带子从顶部开始（竖屏让出顶栏和底部控制，横屏保留窄顶距），底部信息区不受影响。
             if model.danmaku.enabled, !surface.pipActive, session.duration > 0 {
@@ -1081,7 +1086,7 @@ struct PlayerScreen: View {
             },
             onDismiss: { moreVisible = false }
         )
-        .presentationDetents([.height(moreSubview == .timer ? 500 : 410), .large])
+        .presentationDetents([.height(moreSubview == .main || moreSubview == .timer ? 500 : 410), .large])
         .presentationDragIndicator(.visible)
         .preferredColorScheme(.dark)
     }

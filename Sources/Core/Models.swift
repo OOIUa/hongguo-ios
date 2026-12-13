@@ -200,6 +200,24 @@ enum PlaybackSpeed {
     }
 }
 
+enum PlayerAspectMode: String, CaseIterable, Sendable {
+    case fit, zoom
+
+    var label: String { self == .fit ? "原始比例" : "等比铺满" }
+
+    static func load(from defaults: UserDefaults) -> Self {
+        defaults.string(forKey: "playerAspectMode").flatMap(Self.init(rawValue:)) ?? .fit
+    }
+
+    func store(in defaults: UserDefaults) {
+        defaults.set(rawValue, forKey: "playerAspectMode")
+    }
+
+    func effective(commentsVisible: Bool, pictureInPicture: Bool) -> Self {
+        commentsVisible || pictureInPicture ? .fit : self
+    }
+}
+
 enum PlaybackQuality {
     static let options: [String] = ["", "480p", "720p", "1080p"]
 
