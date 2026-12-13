@@ -1258,8 +1258,14 @@ private struct ImmersivePage: View {
 
 struct DiscoverView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.layoutDirection) private var layoutDirection
     @StateObject private var loader = CatalogLoader()
     @State private var genre = "short_play"
+    @State private var viewportWidth: CGFloat = 0
+    @State private var channelFrame = CGRect.null
+    @State private var filterFrame = CGRect.null
+    @GestureState(resetTransaction: Transaction(animation: .interactiveSpring(response: 0.32, dampingFraction: 0.86)))
+    private var swipePage: CGFloat?
     @State private var groups: [FilterGroup] = []
     @State private var selection: [String: String] = [:]
     @State private var draft: [String: String] = [:]
@@ -1280,7 +1286,8 @@ struct DiscoverView: View {
     var body: some View {
         CatalogColumns(spacing: 16) {
             HStack(spacing: 10) {
-                ChannelStrip(items: genres, selection: $genre, prefix: "discover", title: genreTitle)
+                ChannelStrip(items: genres, selection: $genre, prefix: "discover", page: swipePage, title: genreTitle)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("discoverViewport")) } action: { channelFrame = $0 }
                 Spacer(minLength: 4)
                 NavigationLink { SearchView() } label: {
                     HStack(spacing: 5) {
@@ -1324,6 +1331,7 @@ struct DiscoverView: View {
             }
 
             quickFilterBar
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("discoverViewport")) } action: { filterFrame = $0 }
         } results: {
             if model.appearance == .cards {
                 LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
@@ -1340,11 +1348,50 @@ struct DiscoverView: View {
             }
             if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "没有符合条件的剧集", message: "试试减少筛选条件，或切换内容类型。") }
             LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
-        }.navigationTitle("发现")
-            .appBackground(model.appearance).tabRoot(model.appearance)
-            .refreshable { load(reset: true) }
-            .task(id: genre) { selection = [:]; draft = [:]; load(reset: true); await loadFilters() }
-            .sheet(isPresented: $filtersVisible) { filterSheet }
+        }
+        .contentShape(Rectangle())
+        .coordinateSpace(name: "discoverViewport")
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+        // A short drag can end over the same poster. Cancel the link press once a horizontal drag starts.
+        .disabled(swipePage != nil)
+        .simultaneousGesture(channelSwipe)
+        .navigationTitle("发现")
+        .appBackground(model.appearance).tabRoot(model.appearance)
+        .refreshable { load(reset: true) }
+        .task(id: genre) {
+            selection = [:]
+            draft = [:]
+            groups = []
+            load(reset: true)
+            await loadFilters()
+        }
+        .sheet(isPresented: $filtersVisible) { filterSheet }
+    }
+
+    private var channelSwipe: some Gesture {
+        DragGesture(minimumDistance: 18, coordinateSpace: .named("discoverViewport"))
+            .updating($swipePage) { value, page, _ in
+                page = channelPosition(for: value)
+            }
+            .onEnded { value in
+                guard let page = channelPosition(for: value) else { return }
+                let index = Int(page.rounded())
+                if genres[index] != genre { genre = genres[index] }
+            }
+    }
+
+    private func channelPosition(for value: DragGesture.Value) -> CGFloat? {
+        // Keep edge gestures, horizontal strips and vertical list scrolling independent.
+        let start = value.startLocation
+        let drag = value.translation
+        guard start.x > 24, start.x < viewportWidth - 24,
+              !channelFrame.contains(start), !filterFrame.contains(start),
+              abs(drag.width) > 1.5 * abs(drag.height),
+              let index = genres.firstIndex(of: genre) else { return nil }
+
+        let distance = min(180, viewportWidth / 3)
+        let delta = (layoutDirection == .rightToLeft ? drag.width : -drag.width) / distance
+        return min(CGFloat(genres.count - 1), max(0, CGFloat(index) + min(1, max(-1, delta))))
     }
 
     private var quickFilterBar: some View {

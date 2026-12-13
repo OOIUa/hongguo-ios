@@ -69,6 +69,52 @@ final class HongguoQATests: XCTestCase {
         checkOrder(original)
     }
 
+    func testDiscoverChannelSwipes() {
+        let app = darkApp(live: true)
+        tap(app.buttons["发现"].firstMatch)
+        func check(_ id: String, line: UInt = #line) {
+            let button = app.buttons["discover.\(id)"]
+            XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 5), id, line: line)
+        }
+        func drag(_ from: CGFloat, _ to: CGFloat, y: CGFloat = 0.62) {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: from, dy: y))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: to, dy: y))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+        check("short_play")
+        drag(0.25, 0.8)
+        check("short_play")
+        drag(0.8, 0.25)
+        check("comic_series")
+        drag(0.8, 0.25)
+        check("ai_series")
+        drag(0.8, 0.25)
+        check("ai_series")
+        drag(0.25, 0.8)
+        check("comic_series")
+        drag(0.5, 0.59)
+        check("comic_series")
+        selectChannel(app.buttons["discover.short_play"])
+        let filter = app.buttons["筛选"].firstMatch
+        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        let filterFrame = filter.frame
+        drag(min(0.75, (filterFrame.minX + 210) / app.frame.width), filterFrame.midX / app.frame.width,
+             y: filterFrame.midY / app.frame.height)
+        check("short_play")
+        app.swipeUp()
+        if app.frame.width < 640 {
+            XCTAssertFalse(filter.isHittable)
+        }
+        app.swipeDown()
+        check("short_play")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        drag(0.86, 0.54)
+        check("comic_series")
+        drag(0.54, 0.86)
+        check("short_play")
+    }
+
     /// Use persistent header controls as landmarks even when the catalogue is unavailable.
     func testDiscoverDarkNavigation() {
         let app = darkApp()
