@@ -8,6 +8,8 @@ final class LibraryStore: ObservableObject {
     static let shared = LibraryStore()
     @Published private(set) var favorites: [LibraryEntry] = []
     @Published private(set) var history: [LibraryEntry] = []
+    /// A nil drama ID means the user cleared all visible history for this owner.
+    let historyRemoved = PassthroughSubject<(owner: String?, dramaID: String?), Never>()
     @Published private(set) var storageError: String?
     @Published private(set) var storageLocked = false
     private let fileURL: URL
@@ -90,11 +92,13 @@ final class LibraryStore: ObservableObject {
     }
 
     func removeFromVisibleHistory(_ entry: LibraryEntry, owner: String?) {
-        guard let owner else { removeHistory(id: entry.id); return }
         let scoped = historyStore(for: owner)
         guard !scoped.storageLocked else { return }
-        scoped.hiddenThrough[entry.id] = max(scoped.hiddenThrough[entry.id] ?? .distantPast, max(entry.updatedAt, Date()))
+        if owner != nil {
+            scoped.hiddenThrough[entry.id] = max(scoped.hiddenThrough[entry.id] ?? .distantPast, max(entry.updatedAt, Date()))
+        }
         scoped.removeHistory(id: entry.id)
+        historyRemoved.send((owner, entry.id))
     }
 
     func visibleFavorites(cloud: [Drama], progress: [LibraryEntry]) -> [LibraryEntry] {
@@ -111,16 +115,18 @@ final class LibraryStore: ObservableObject {
     }
 
     func clearVisibleHistory(_ visible: [LibraryEntry], owner: String?) {
-        guard let owner else { clearHistory(); return }
         let scoped = historyStore(for: owner)
         guard !scoped.storageLocked else { return }
-        let cutoff = max(Date(), scoped.clearedThrough ?? .distantPast)
-        scoped.clearedThrough = cutoff
-        scoped.hiddenThrough = scoped.hiddenThrough.filter { $0.value > cutoff }
-        for entry in visible where entry.updatedAt > cutoff {
-            scoped.hiddenThrough[entry.id] = max(entry.updatedAt, scoped.hiddenThrough[entry.id] ?? .distantPast)
+        if owner != nil {
+            let cutoff = max(Date(), scoped.clearedThrough ?? .distantPast)
+            scoped.clearedThrough = cutoff
+            scoped.hiddenThrough = scoped.hiddenThrough.filter { $0.value > cutoff }
+            for entry in visible where entry.updatedAt > cutoff {
+                scoped.hiddenThrough[entry.id] = max(entry.updatedAt, scoped.hiddenThrough[entry.id] ?? .distantPast)
+            }
         }
         scoped.clearHistory()
+        historyRemoved.send((owner, nil))
     }
 
     func toggleFavorite(_ drama: Drama) {

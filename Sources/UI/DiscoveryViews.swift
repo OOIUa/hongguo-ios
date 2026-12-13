@@ -413,7 +413,7 @@ private struct ImmersiveFeed: View {
     @State private var legacyDetail: Drama?
     @State private var discussion: PreviewDiscussion?
     @Namespace private var immersiveTabNamespace
-    @StateObject private var preview = FeedPreview()
+    @StateObject private var preview = FeedPreview(library: .shared)
     @ObservedObject private var account = AccountService.shared
     @State private var visible = false
     @Environment(\.scenePhase) private var scenePhase
@@ -666,10 +666,13 @@ private struct ImmersiveFeed: View {
 
     private func syncPreview(phase: ScenePhase? = nil) {
         // The iOS 16 onChange closure can still capture the previous phase when cached cards load at launch.
-        guard (phase ?? scenePhase) == .active, model.theme == .immersive, model.tabSelection.index == 0 else { preview.stop(); return }
+        guard (phase ?? scenePhase) == .active, model.theme == .immersive else { preview.stop(); return }
         if model.playback != nil {
             preview.suspendForFullPlayer()
-        } else if visible, loader.dramas.indices.contains(index) {
+        } else if !visible || model.tabSelection.index != 0 {
+            preview.leavePage()
+            model.recommendationPreloads.clear()
+        } else if loader.dramas.indices.contains(index) {
             let drama = loader.dramas[index]
             preview.play(drama, resume: model.watchedEntry(for: drama),
                          recommendations: feed == .recommendation ? model.recommendationPreloads : nil)
@@ -1115,7 +1118,7 @@ private struct ImmersivePage: View {
     private var watchedEntry: LibraryEntry? { model.watchedEntry(for: drama) }
 
     private func continueEpisodeNumber(for saved: LibraryEntry?) -> Int? {
-        if let detail, (saved != nil || preview.ended), let entry = resumeEntry(in: detail, saved: saved),
+        if let detail, (saved != nil || preview.ended), let entry = preview.resumeEntry(in: detail, saved: saved),
            let index = entry.resumeIndex(in: detail.episodes), saved != nil || detail.episodes[index].id != entry.episodeID {
             return detail.episodes[index].index
         }
@@ -1219,6 +1222,7 @@ private struct ImmersivePage: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(continues ? "继续播放" : "立即播放")
+        .accessibilityValue(active && preview.rendered ? "试看 \(Int(preview.position)) 秒" : "")
         .accessibilityIdentifier("immersive_play_\(index)")
         .animation(.spring(response: 0.45, dampingFraction: 0.78), value: continues)
     }
@@ -1231,24 +1235,8 @@ private struct ImmersivePage: View {
 
     private func playFull(_ detail: DramaDetail) {
         guard isCurrent(), detail.drama.id == drama.id else { return }
-        model.play(detail, resume: resumeEntry(in: detail, saved: watchedEntry), recordsLocalHistory: true, feedPreview: preview)
-    }
-
-    private func resumeEntry(in detail: DramaDetail, saved: LibraryEntry?) -> LibraryEntry? {
-        guard active, !preview.failed, preview.player?.currentItem?.status == .readyToPlay,
-              let episode = detail.episodes.first(where: { $0.id == preview.episodeID }) else { return saved }
-        if let saved, let index = saved.resumeIndex(in: detail.episodes) {
-            let selected = detail.episodes[index]
-            let replayingCompleted = saved.completed && (saved.episodeID == episode.id || saved.episodeIndex == episode.index)
-            guard selected.id == episode.id, !replayingCompleted else { return saved }
-        }
-        let savedPosition: Double
-        if let saved, !saved.completed, saved.episodeID == episode.id || saved.episodeIndex == episode.index {
-            savedPosition = saved.position
-        } else { savedPosition = 0 }
-        return LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
-                            position: preview.ended ? 0 : max(preview.position, savedPosition),
-                            updatedAt: Date(), completed: preview.ended)
+        model.play(detail, resume: preview.resumeEntry(in: detail, saved: watchedEntry),
+                   recordsLocalHistory: true, feedPreview: preview)
     }
 
     private func rail(_ symbol: String, _ label: String, tint: Color = .white) -> some View {

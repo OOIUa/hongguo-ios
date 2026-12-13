@@ -246,6 +246,11 @@ final class RecentFeedPreviews {
         return source
     }
 
+    func forget(_ id: String) {
+        checkpoints.removeValue(forKey: id)
+        sources.removeAll { $0.id == id }
+    }
+
     func clearMedia() { sources.removeAll() }
     func clear() { clearMedia(); checkpoints.removeAll() }
 }

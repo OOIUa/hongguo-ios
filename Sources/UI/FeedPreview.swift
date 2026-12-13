@@ -55,6 +55,21 @@ final class FeedPreview: ObservableObject {
     private var timeObserver: Any?
     private weak var observedPlayer: AVPlayer?
     private var watchToken: UUID?
+    private var historyRemoval: AnyCancellable?
+
+    init(library: LibraryStore) {
+        // The feed view is off screen while the library is being edited.
+        historyRemoval = library.historyRemoved.sink { [weak self] change in
+            guard let self, change.owner == AccountService.shared.historyOwner else { return }
+            if let id = change.dramaID {
+                self.recent.forget(id)
+                self.frames.forget(id)
+            } else {
+                self.recent.clear()
+                self.frames.clear()
+            }
+        }
+    }
 
     deinit {
         task?.cancel()
@@ -94,7 +109,7 @@ final class FeedPreview: ObservableObject {
             if returned.media.quality == quality, returned.media.item.status == .readyToPlay,
                canRestore(returned.progress, resume: resume) {
                 self.recommendations = recommendations
-                restore(returned.media, progress: returned.progress, detail: handoff.detail)
+                restore(returned.media, progress: returned.progress, detail: handoff.detail, resume: resume)
                 return
             }
             returned.media.release()
@@ -204,8 +219,8 @@ final class FeedPreview: ObservableObject {
         let ticket = self.ticket
         await PlaybackAudioMix.install(on: item)
         guard let dramaID, ticket == self.ticket, !Task.isCancelled else { return }
-        let offset = recommendations == nil ? nil : recent.position(dramaID, episodeID: episodeID, owner: activeOwner,
-                                                                     quality: currentQuality, resume: historyAtStart)
+        let offset = recent.position(dramaID, episodeID: episodeID, owner: activeOwner,
+                                     quality: currentQuality, resume: historyAtStart)
         let finished = offset != nil && recent.finished(dramaID)
         install(AVQueuePlayer(items: [item]), item: item, startAt: offset ?? saved, finished: finished)
     }
@@ -235,6 +250,33 @@ final class FeedPreview: ObservableObject {
         play(drama, resume: historyAtStart, recommendations: recommendations, retry: false)
     }
 
+    func resumeEntry(in detail: DramaDetail, saved: LibraryEntry?) -> LibraryEntry? {
+        guard dramaID == detail.drama.id, !failed, activeOwner == AccountService.shared.historyOwner,
+              let selected = detail.feedSelection(saved) else { return saved }
+        let episode: Episode
+        let offset: Double
+        let completed: Bool
+        if player?.currentItem?.status == .readyToPlay, let current = detail.episodes.first(where: { $0.id == episodeID }) {
+            episode = current
+            offset = position
+            completed = ended
+        } else {
+            // The user can tap Play before the preview has rebuilt its player after returning.
+            episode = selected.episode
+            guard let point = recent.position(detail.drama.id, episodeID: episode.id, owner: activeOwner,
+                                              quality: currentQuality, resume: saved) else { return saved }
+            offset = point
+            completed = recent.finished(detail.drama.id)
+        }
+        if let saved {
+            let replayingCompleted = saved.completed && (saved.episodeID == episode.id || saved.episodeIndex == episode.index)
+            guard selected.episode.id == episode.id, !replayingCompleted else { return saved }
+        }
+        return LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
+                            position: completed ? 0 : max(offset, selected.position),
+                            updatedAt: Date(), completed: completed)
+    }
+
     func makeHandoff(for detail: DramaDetail, episodeID: String, quality: String) -> FeedPlaybackHandoff {
         discardHandoff()
         let context = Handoff(detail: detail)
@@ -262,7 +304,7 @@ final class FeedPreview: ObservableObject {
                     return false
                 }
                 self.handoff = nil
-                self.restore(media, progress: progress, detail: context.detail)
+                self.restore(media, progress: progress, detail: context.detail, resume: handoff.resumeOnReturn)
             } else {
                 self.handoff?.returned = (media, progress)
             }
@@ -275,11 +317,12 @@ final class FeedPreview: ObservableObject {
         return resume.episodeID == returned.episodeID && resume.completed == returned.completed && abs(resume.position - returned.position) <= 0.01
     }
 
-    private func restore(_ media: FeedPlaybackMedia, progress: LibraryEntry, detail: DramaDetail) {
+    private func restore(_ media: FeedPlaybackMedia, progress: LibraryEntry, detail: DramaDetail, resume: LibraryEntry?) {
         clearPlayback()
         activeDrama = detail.drama
         activeOwner = AccountService.shared.historyOwner
-        historyAtStart = progress
+        // Closing before the first frame returns media without writing the closing position to history.
+        historyAtStart = resume
         dramaID = progress.id
         episodeID = media.episodeID
         currentQuality = media.quality
@@ -411,6 +454,16 @@ final class FeedPreview: ObservableObject {
         stop()
         recent.clear()
         frames.clear()
+    }
+
+    /// Navigation keeps just the displayed position. Only swiping between recommendations parks media.
+    func leavePage() {
+        if rendered, !failed, pendingSeek == nil, player?.currentItem?.status == .readyToPlay,
+           let dramaID, let episodeID, activeOwner == AccountService.shared.historyOwner {
+            recent.savePosition(dramaID, episodeID: episodeID, owner: activeOwner, quality: currentQuality,
+                                resume: historyAtStart, position: position, ended: ended)
+        }
+        stop()
     }
 
     func stop() {

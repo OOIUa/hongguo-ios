@@ -309,8 +309,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
 
         try await verifyRecommendationPreload(detail: detail, root: root.appendingPathComponent("recommendation"))
         print("PASS preloading, duplicate/in-flight handoff, quality, account and episode isolation")
-        try await verifyRecentPreviews(detail: detail)
+        try await verifyRecentPreviews(detail: detail, root: root.appendingPathComponent("recent"))
         print("PASS backscroll, late history, changed position, eviction, pinned files and session reset")
+        try await verifyPreviewNavigation(detail: detail, root: root.appendingPathComponent("navigation"))
+        print("PASS feed navigation, media release, history removal and non-recommendation resume")
 
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
@@ -319,10 +321,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     }
 
     private static func verifyWatchTime(detail: DramaDetail, root: URL) async throws {
-        let preview = FeedPreview()
+        let app = AppModel(root: root)
+        let preview = FeedPreview(library: app.library)
         DramaAPI.shared.previewDetail = detail
         defer { preview.stop(); DramaAPI.shared.previewDetail = nil }
-        let app = AppModel(root: root)
         app.playbackQuality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
         app.autoNext = false
         app.preloadNext = false
@@ -405,7 +407,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         api.trackDelay = .milliseconds(120)
         await preloads.request(detail.drama, owner: nil, quality: quality, resume: completed)
         try await until("preload in flight") { api.requests == ["2", "3"] }
-        let preview = FeedPreview()
+        let preview = FeedPreview(library: app.library)
         preview.play(detail.drama, resume: completed, recommendations: preloads)
         try await until("in-flight preview") { preview.player?.currentItem?.status == .readyToPlay }
         audioTap(preview.player?.currentItem)
@@ -435,10 +437,11 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("preloading disabled") { ProgressivePlayback.openStreams == 0 }
     }
 
-    private static func verifyRecentPreviews(detail: DramaDetail) async throws {
+    private static func verifyRecentPreviews(detail: DramaDetail, root: URL) async throws {
         let api = DramaAPI.shared
         let preloads = RecommendationPreloads()
-        let preview = FeedPreview()
+        let library = LibraryStore(directory: root)
+        let preview = FeedPreview(library: library)
         let other = Drama(id: "other", title: "test", coverURL: "", summary: "", episodeCount: 1, firstEpisodeVID: "other-1")
         let second = DramaDetail(drama: other, episodes: [Episode(id: "other-1", index: 1, title: "")])
         let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
@@ -506,9 +509,89 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("evicted stream released") { ProgressivePlayback.openStreams == 0 }
     }
 
+    private static func verifyPreviewNavigation(detail: DramaDetail, root: URL) async throws {
+        let app = AppModel(root: root)
+        let library = app.library
+        let preview = FeedPreview(library: library)
+        let preloads = RecommendationPreloads()
+        let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
+        app.playbackQuality = quality
+        app.preloadNext = false
+        let drama = detail.drama
+        DramaAPI.shared.previewDetail = detail
+        defer { preview.resetFeed(); DramaAPI.shared.previewDetail = nil; MediaPreparer.shared.cachedEpisodeID = nil }
+        func show(_ entry: LibraryEntry?, recommendations: RecommendationPreloads? = nil) async throws {
+            preview.play(drama, resume: entry, recommendations: recommendations)
+            try await until("return player ready") { preview.player?.currentItem?.status == .readyToPlay }
+            preview.markRendered(for: preview.player!)
+            try await until("return seek complete") { preview.rendered && preview.position > 0 }
+            preview.toggle()
+        }
+        func leave(at seconds: Double) async throws {
+            let player = preview.player!
+            await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            preview.leavePage()
+            preview.leavePage() // Both tab selection and disappearance can trigger cleanup.
+            precondition(preview.player == nil && player.items().isEmpty)
+            try await until("navigation released media") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+        }
+
+        try await show(nil, recommendations: preloads)
+        try await leave(at: 4)
+        precondition(library.history.isEmpty)
+        preview.play(drama, recommendations: preloads)
+        let pending = preview.resumeEntry(in: detail, saved: nil)
+        precondition(preview.player == nil && pending?.episodeID == "1" && abs((pending?.position ?? 0) - 4) < 0.5)
+        preview.leavePage() // A second navigation before the first frame must not replace the offset with zero.
+        try await show(nil, recommendations: preloads)
+        precondition(preview.episodeID == "1" && abs(preview.position - 4) < 0.5)
+
+        // Dismiss the full player before it records a first frame, then navigate away from the feed again.
+        let original = preview.player!
+        let position = preview.resumeEntry(in: detail, saved: nil)!.position
+        let handoff = preview.makeHandoff(for: detail, episodeID: "1", quality: quality)
+        let session = PlayerSession(request: PlaybackRequest(detail: detail, position: position, feedHandoff: handoff), app: app)
+        session.start()
+        precondition(!session.rendered && session.player === original)
+        session.stop()
+        try await show(nil, recommendations: preloads)
+        precondition(preview.player === original && library.history.isEmpty)
+        try await leave(at: 5)
+        library.clearVisibleHistory([], owner: "another-account")
+        let latest = preview.recent.position(drama.id, episodeID: "1", owner: nil, quality: quality, resume: nil)
+        precondition(abs((latest ?? 0) - 5) < 0.5)
+        library.clearVisibleHistory([], owner: nil)
+        try await show(nil, recommendations: preloads)
+        precondition(preview.position < 1)
+
+        preview.resetFeed()
+        MediaPreparer.shared.cachedEpisodeID = "2"
+        library.record(drama: drama, episode: detail.episodes[1], position: 1)
+        library.toggleFavorite(drama)
+        let saved = library.history[0]
+        try await show(saved)
+        try await leave(at: 4)
+        precondition(library.history == [saved])
+        precondition(preview.recent.position(drama.id, episodeID: "1", owner: nil, quality: quality, resume: saved) == nil)
+        precondition(preview.recent.position(drama.id, episodeID: "2", owner: nil, quality: "different", resume: saved) == nil)
+        try await show(saved)
+        precondition(preview.episodeID == "2" && abs(preview.position - 4) < 0.5)
+        try await leave(at: 5)
+        library.updatePosition(dramaID: drama.id, episodeID: "2", position: 2)
+        preview.play(drama, resume: library.history[0])
+        precondition(preview.resumeEntry(in: detail, saved: library.history[0]) == library.history[0])
+        try await show(library.history[0])
+        precondition(abs(preview.position - 2) < 0.5)
+        try await leave(at: 6)
+        library.removeFromVisibleHistory(library.history[0], owner: nil)
+        try await show(library.progress(for: drama.id)) // The favorite still carries the same full-player progress.
+        precondition(abs(preview.position - 2) < 0.5)
+    }
+
     private static func verifyFeedAutoAdvance(detail: DramaDetail, root: URL) async throws {
         DramaAPI.shared.previewDetail = detail
-        let preview = FeedPreview()
+        let app = AppModel(root: root)
+        let preview = FeedPreview(library: app.library)
         var advances: [(detail: DramaDetail, completed: LibraryEntry)] = []
         let subscription = preview.autoAdvance.sink { advances.append($0) }
         defer { subscription.cancel(); preview.stop(); DramaAPI.shared.previewDetail = nil }
@@ -526,7 +609,6 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let next = completed.resumeIndex(in: series.episodes)!
         precondition(series.drama.id == detail.drama.id && series.episodes[next].id == "3")
 
-        let app = AppModel(root: root)
         app.playbackQuality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
         let handoff = preview.makeHandoff(for: series, episodeID: series.episodes[next].id, quality: app.playbackQuality)
         let request = PlaybackRequest(detail: series, index: next, feedHandoff: handoff)
@@ -543,6 +625,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         await third.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try await until("finale ends on feed") { preview.ended }
         precondition(advances.count == 1 && preview.paused)
+        preview.leavePage()
+        preview.play(detail.drama, resume: app.library.progress(for: detail.drama.id))
+        try await until("finale returns paused") { preview.player?.currentItem?.status == .readyToPlay }
+        precondition(advances.count == 1 && preview.ended && preview.paused)
     }
 
     private static func makeFeedMedia(episodeID: String, quality: String, movie: URL) -> FeedPlaybackMedia {

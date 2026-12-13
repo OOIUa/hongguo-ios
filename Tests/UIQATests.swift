@@ -2,11 +2,12 @@ import XCTest
 
 @MainActor
 final class HongguoQATests: XCTestCase {
-    private func darkApp() -> XCUIApplication {
+    private func darkApp(live: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
         app.launchArguments = ["-hasChosenTheme", "YES", "-appearanceMode", "dark", "-theme", "immersive",
                                "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
+        if live { app.launchArguments.insert("--live", at: 0) }
         app.launch()
         return app
     }
@@ -200,6 +201,45 @@ final class HongguoQATests: XCTestCase {
             capture("home-\(theme)-unique-sections")
             app.terminate()
         }
+    }
+
+    /// Use the first displayed time after returning, so restarting at zero cannot eventually pass.
+    func testImmersivePreviewNavigation() {
+        let app = darkApp(live: true)
+        func displayedSeconds(card: Int = 0, minimum: Int = 0) -> Int {
+            let play = app.buttons["immersive_play_\(card)"]
+            let deadline = Date().addingTimeInterval(40)
+            repeat {
+                if play.exists, let value = play.value as? String,
+                   let time = Int(value.filter(\.isNumber)), time >= minimum { return time }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            } while Date() < deadline
+            XCTFail("No rendered preview at \(minimum)s")
+            return -1
+        }
+        let beforeTab = displayedSeconds(minimum: 5)
+        tap(app.buttons["发现"].firstMatch)
+        XCTAssertTrue(app.buttons["discover.short_play"].waitForExistence(timeout: 10))
+        tap(app.buttons["首页"].firstMatch)
+        let afterTab = displayedSeconds()
+        XCTAssertGreaterThanOrEqual(afterTab, beforeTab)
+        tap(app.buttons["搜索"].firstMatch)
+        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 5))
+        tap(app.buttons["返回"].firstMatch)
+        let afterSearch = displayedSeconds()
+        XCTAssertGreaterThanOrEqual(afterSearch, afterTab)
+        print("Preview seconds before navigation \(beforeTab), after tab \(afterTab), after search \(afterSearch)")
+        app.swipeUp()
+        let beforeDetail = displayedSeconds(card: 1, minimum: 4)
+        let detail = app.buttons["immersive_detail_1"]
+        let title = detail.label
+        tap(detail)
+        XCTAssertTrue(app.buttons["detail.play"].waitForExistence(timeout: 15))
+        tap(app.buttons["BackButton"].firstMatch)
+        let afterDetail = displayedSeconds(card: 1)
+        XCTAssertEqual(detail.label, title)
+        XCTAssertGreaterThanOrEqual(afterDetail, beforeDetail)
+        print("Second card preview seconds before details \(beforeDetail), after details \(afterDetail)")
     }
 
     func testHomeChannelsOpenOnRecommendationAndRespondToTouches() {
