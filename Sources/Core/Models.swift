@@ -99,6 +99,21 @@ struct DramaDetail: Sendable {
     var hotScore: Int64 = 0
     var heatText: String = ""
     var favorites: Int64 = 0
+    /// Only known when the catalogue explicitly reports a running or completed series.
+    var serializing: Bool? = nil
+    var updateFrequency: String = ""
+
+    /// The announced episode count may include episodes that cannot be played yet.
+    var latestEpisodeIndex: Int {
+        let last = episodes.lazy.map(\.index).max() ?? 0
+        return last > 0 ? last : episodes.count
+    }
+
+    var followDrama: Drama {
+        Drama(id: drama.id, title: drama.title, coverURL: drama.coverURL, summary: drama.summary,
+              episodeCount: latestEpisodeIndex, firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
+              commentCount: drama.commentCount)
+    }
 }
 
 enum SeriesMetricFormat {

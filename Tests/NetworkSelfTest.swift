@@ -979,7 +979,7 @@ private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
         switch number {
         case 1: body = #"{"code":0,"data":{}}"#
         case 2:
-            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"followed_cnt":59100,"video_list":[{"vid":18446744073709551615,"vid_index":2,"comment_count":12500},{"vid":"1234","vid_index":1,"comment_count":856}]}}}}"#
+            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"followed_cnt":59100,"series_status":0,"status":1,"update_info":{"show_update_frequency":" <b>每日18:00更新</b> "},"video_list":[{"vid":18446744073709551615,"vid_index":2,"comment_count":12500},{"vid":"1234","vid_index":1,"comment_count":856}]}}}}"#
         case 3: body = #"{"code":110001}"#
         case 4: body = #"{"code":0,"search_tabs":[{"data":[],"has_more":false}]}"#
         case 5...7: body = #"{"code":0,"data":{}}"#
@@ -995,6 +995,30 @@ private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
             let rows = (firstPage ? firstIDs : ["1017", "2001"]).map { ["series_id": $0, "title": "测试剧 \($0)"] }
             let data: [String: Any] = ["video_data": rows, "next_offset": firstPage ? 33 : 35, "has_more": firstPage]
             body = String(decoding: try! ProtocolJSON.data(["code": 0, "data": data]), as: UTF8.self)
+        case 10:
+            let payload = try! ProtocolJSON.object(requestBody())
+            precondition(request.httpMethod == "POST" && ProtocolJSON.text(payload["series_id"]) == "123,124,125,126,127,128,129,130,131,132")
+            body = #"""
+            {"code":0,"data":{
+              "123":{"video_data":{"series_status":"1","episode_cnt":80,"update_info":{"show_update_frequency":"旧频率"},
+                "video_list":[{"vid":"1234","vid_index":1},{"vid":18446744073709551615,"vid_index":2},{"vid":"1239","vid_index":5},
+                              {"vid":"","vid_index":79},{"vid":true,"vid_index":80}]}},
+              "124":{"video_data":{"status":1,"update_info":{"show_update_frequency":"每周更新"},"video_list":[{"vid":"1241"}]}},
+              "125":{"video_data":{"series_status":false,"video_list":[{"vid":"1251"}]}},
+              "126":{"video_data":{"series_status":2,"video_list":[{"vid":"1261"}]}},
+              "127":{"video_data":{"series_status":" 0 ","video_list":[{"vid":"1271"},{"vid":"1272"}]}},
+              "128":{"video_data":{"series_status":1,"video_list":[{"vid":"1281"}]}},
+              "129":{"video_data":{"series_status":0,"video_list":[]}},
+              "130":{"video_data":{"series_id":"999","video_list":[{"vid":"9991"}]}},
+              "132":{"video_data":{"series_status":0,"video_list":[{"vid":"1321"}]}},
+              "999":{"video_data":{"video_list":[{"vid":"9991"}]}}
+            }}
+            """#
+        case 11:
+            body = #"{"code":0,"data":{"123":{"video_data":{"series_status":0,"video_list":[{"vid":"1234","vid_index":1}]}}}}"#
+        case 12: body = #"{"code":110001}"#
+        case 13: body = #"{"code":0,"data":{"132":{"video_data":{"video_list":[{"vid":"1322","vid_index":2}]}}}}"#
+        case 14: body = #"{"code":0,"data":{"132":{"video_data":{"video_list":[{"vid":"1323","vid_index":3}]}}}}"#
         default: fatalError("Unexpected catalogue request")
         }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -1028,6 +1052,7 @@ private func checkCatalogue(resources: URL) async throws {
     precondition(result.drama.title == "测试剧" && result.drama.summary == "简介" && result.drama.episodeCount == 2)
     precondition(result.episodes.map(\.id) == ["1234", "18446744073709551615"])
     precondition(result.favorites == 59_100 && result.episodes.map(\.commentCount) == [856, 12_500])
+    precondition(result.serializing == true && result.updateFrequency == "每日18:00更新")
     _ = try await api.detail(drama: drama("123")) // Successful response is cached.
     do {
         _ = try await api.detail(drama: drama("456"))
@@ -1058,4 +1083,49 @@ private func checkCatalogue(resources: URL) async throws {
     let category = "/reading/distribution/category/landpage/v"
     precondition(CatalogueFixture.requests == detailAndSearch + [category, category])
     print("PASS home channel order, default recommendation and live-action pagination")
+
+    let persisted = Drama(id: "132", title: "", coverURL: "", summary: "", episodeCount: 2)
+    let followed = [result.followDrama, drama("123"), drama("invalid")] + (124...131).map { drama(String($0)) } + [persisted]
+    let refreshed = try await api.refreshedDetails(followed)
+    precondition(Set(refreshed.keys) == Set(["123", "124", "125", "126", "127", "128"]))
+    let latest = refreshed["123"]!
+    precondition(latest.serializing == false && latest.updateFrequency.isEmpty)
+    precondition(latest.episodes.count == 3 && latest.latestEpisodeIndex == 5 && latest.drama.episodeCount == 80)
+    precondition(latest.followDrama.episodeCount == 5 && latest.followDrama.firstEpisodeVID == "1234" && latest.followDrama.title == "测试剧")
+    for id in ["124", "125", "126"] {
+        precondition(refreshed[id]?.serializing == nil && refreshed[id]?.updateFrequency == "")
+    }
+    precondition(refreshed["127"]?.serializing == true && refreshed["127"]?.latestEpisodeIndex == 2)
+    precondition(refreshed["128"]?.serializing == false)
+    let partial = try await api.refreshedDetails([result.drama])
+    precondition(partial.isEmpty)
+    do {
+        _ = try await api.refreshedDetails([result.drama])
+        fatalError("Expected a follow refresh refusal")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("限制访问"))
+    }
+    do {
+        _ = try await api.refreshedDetails((1...21).map { drama(String($0)) })
+        fatalError("Follow refresh must reject oversized batches")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("单次查询上限"))
+    }
+    let cached = try await api.detail(drama: result.drama)
+    precondition(cached.serializing == false && cached.latestEpisodeIndex == 5)
+    try await Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        do {
+            _ = try await api.refreshedDetails([result.drama])
+            fatalError("A cancelled follow refresh must stop before requesting details")
+        } catch is CancellationError {}
+    }.value
+    precondition(CatalogueFixture.requests == detailAndSearch + [category, category, detail, detail, detail])
+    // A partial response on cold launch cannot poison the cache, and a later follow snapshot
+    // must bypass an older cached catalogue when opening the episode sheet.
+    let cold = try await api.detail(drama: persisted)
+    precondition(cold.latestEpisodeIndex == 2)
+    let advanced = try await api.detail(drama: persisted, minimumEpisodeIndex: 3)
+    precondition(advanced.latestEpisodeIndex == 3)
+    print("PASS follow refresh, catalogue status, playable episode indices, partial responses and cancellation")
 }

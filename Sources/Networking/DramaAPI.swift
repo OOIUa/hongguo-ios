@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from OOIUa/hongguo-android Client/WebSource/AppSource and their attributed upstreams.
 import Foundation
+import CoreFoundation
 import CoreMedia
 import VideoToolbox
 
@@ -11,6 +12,7 @@ final class ProtocolSessionDelegate: NSObject, URLSessionTaskDelegate {
 
 actor DramaAPI {
     static let shared = DramaAPI(playbackIdentityFile: PlaybackIdentityStore.applicationFile)
+    static let detailBatchSize = 20
     private static let playbackBudget: TimeInterval = 20
     // A lookup and its child requests share a deadline even while this actor serves other episodes.
     @TaskLocal static var playbackDeadline: TimeInterval?
@@ -213,48 +215,102 @@ actor DramaAPI {
         return DramaPage(dramas: page, hasMore: !page.isEmpty && (start + page.count < cursor.results.count || cursor.hasMore), nextOffset: start + page.count)
     }
 
-    func detail(drama: Drama) async throws -> DramaDetail {
+    func detail(drama: Drama, minimumEpisodeIndex: Int = 0) async throws -> DramaDetail {
         guard ProtocolJSON.identifier(drama.id) != nil else { throw HGError.message("剧集编号无效") }
-        if let cached = detailCache[drama.id], (detailExpiry[drama.id] ?? .distantPast) > Date() { return cached }
-        let biz: [String: Any] = ["detail_page_version":0, "disable_digg_stat":false,
-            "image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d",
-            "need_all_video_definition":false, "need_mp4_align":false, "screen_width_px":"900", "source":7, "use_os_player":false, "use_server_dns":false]
+        if let cached = cachedDetail(drama.id), cached.latestEpisodeIndex >= minimumEpisodeIndex { return cached }
         // The website now lists only preview episodes. Retry empty catalogue data, never explicit refusals.
         for attempt in 0..<3 {
             if attempt > 0 { try await Task.sleep(nanoseconds: 400_000_000) }
-            let response = try await api(path: "/novel/player/multi_video_detail/v1", body: ["biz_param":biz, "dr_scene":"preload", "series_id":drama.id])
-            let data = ProtocolJSON.dictionary(response["data"]), entry = ProtocolJSON.dictionary(data[drama.id]), video = ProtocolJSON.dictionary(entry["video_data"])
-            let intro = ProtocolJSON.text(video["series_intro"])
-            let episodes: [Episode] = ProtocolJSON.array(video["video_list"]).compactMap { value in
-                let row = ProtocolJSON.dictionary(value)
-                guard let id = ProtocolJSON.identifier(row["vid"]) else { return nil }
-                let index = max(1, ProtocolJSON.integer(row["vid_index"]))
-                let rawTitle = ProtocolJSON.text(row["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let title = rawTitle.isEmpty || (!intro.isEmpty && intro.contains(rawTitle)) ? "第\(index)集" : String(rawTitle.prefix(30))
-                let comments = max(0, ProtocolJSON.int64(row["comment_count"]))
-                return Episode(id: id, index: index, title: title, commentCount: comments)
-            }.sorted { $0.index < $1.index }
-            guard !episodes.isEmpty else { continue }
-            let updated = Drama(
-                id: drama.id,
-                title: firstText(video["series_title"], drama.title),
-                coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)),
-                summary: intro.isEmpty ? drama.summary : intro,
-                episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])),
-                firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
-                commentCount: max(episodes.first?.commentCount ?? 0, drama.commentCount)
-            )
-            let result = DramaDetail(
-                drama: updated,
-                episodes: episodes,
-                cast: castMembers(video),
-                hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
-                heatText: Self.heatText(from: video),
-                favorites: max(0, ProtocolJSON.int64(video["followed_cnt"]))
-            )
-            cacheDetail(result); return result
+            let data = try await catalogue(ids: [drama.id])
+            // A concurrent follow refresh may have populated the cache while we were waiting.
+            if let cached = cachedDetail(drama.id), cached.latestEpisodeIndex >= minimumEpisodeIndex { return cached }
+            guard let result = parseDetail(drama, in: data), result.latestEpisodeIndex >= minimumEpisodeIndex else { continue }
+            cacheDetail(result)
+            return result
         }
         throw HGError.message("暂未取得分集列表")
+    }
+
+    /// Pass only followDrama snapshots here. Their counts represent known playable episodes,
+    /// unlike catalogue cards which can include episodes that have not aired yet.
+    func refreshedDetails(_ dramas: [Drama]) async throws -> [String: DramaDetail] {
+        try Task.checkCancellation()
+        var seen = Set<String>()
+        let valid = dramas.filter { ProtocolJSON.identifier($0.id) != nil && seen.insert($0.id).inserted }
+        guard !valid.isEmpty else { return [:] }
+        guard valid.count <= Self.detailBatchSize else { throw HGError.message("剧集数量超出单次查询上限") }
+        let data = try await catalogue(ids: valid.map(\.id))
+        var updated = [String: DramaDetail]()
+        for drama in valid {
+            try Task.checkCancellation()
+            guard let result = parseDetail(drama, in: data), result.latestEpisodeIndex >= drama.episodeCount else { continue }
+            if let old = cachedDetail(drama.id),
+               old.episodes.count > result.episodes.count || old.latestEpisodeIndex > result.latestEpisodeIndex { continue }
+            cacheDetail(result)
+            updated[drama.id] = result
+        }
+        return updated
+    }
+
+    private func catalogue(ids: [String]) async throws -> [String: Any] {
+        let biz: [String: Any] = ["detail_page_version":0, "disable_digg_stat":false,
+            "image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d",
+            "need_all_video_definition":false, "need_mp4_align":false, "screen_width_px":"900", "source":7, "use_os_player":false, "use_server_dns":false]
+        let response = try await api(path: "/novel/player/multi_video_detail/v1",
+            body: ["biz_param":biz, "dr_scene":"preload", "series_id":ids.joined(separator: ",")])
+        return ProtocolJSON.dictionary(response["data"])
+    }
+
+    private func parseDetail(_ drama: Drama, in data: [String: Any]) -> DramaDetail? {
+        let entry = ProtocolJSON.dictionary(data[drama.id]), video = ProtocolJSON.dictionary(entry["video_data"])
+        if let series = ProtocolJSON.identifier(video["series_id"]), series != drama.id { return nil }
+        let intro = ProtocolJSON.text(video["series_intro"])
+        var episodes = [Episode]()
+        for value in ProtocolJSON.array(video["video_list"]) {
+            let row = ProtocolJSON.dictionary(value)
+            if let vid = row["vid"] as? NSNumber, CFGetTypeID(vid) == CFBooleanGetTypeID() { continue }
+            guard let id = ProtocolJSON.identifier(row["vid"]) else { continue }
+            let number = ProtocolJSON.integer(row["vid_index"])
+            let index = number > 0 ? number : episodes.count + 1
+            let rawTitle = ProtocolJSON.text(row["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = rawTitle.isEmpty || (!intro.isEmpty && intro.contains(rawTitle)) ? "第\(index)集" : String(rawTitle.prefix(30))
+            let comments = max(0, ProtocolJSON.int64(row["comment_count"]))
+            episodes.append(Episode(id: id, index: index, title: title, commentCount: comments))
+        }
+        guard !episodes.isEmpty else { return nil }
+        episodes.sort { $0.index < $1.index }
+        let updated = Drama(
+            id: drama.id,
+            title: firstText(video["series_title"], drama.title),
+            coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)),
+            summary: intro.isEmpty ? drama.summary : intro,
+            episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])),
+            firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
+            commentCount: max(episodes.first?.commentCount ?? 0, drama.commentCount)
+        )
+        let serializing = Self.serializing(video["series_status"])
+        let update = ProtocolJSON.dictionary(video["update_info"])
+        let frequency = stripHTML(update["show_update_frequency"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return DramaDetail(
+            drama: updated,
+            episodes: episodes,
+            cast: castMembers(video),
+            hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
+            heatText: Self.heatText(from: video),
+            favorites: max(0, ProtocolJSON.int64(video["followed_cnt"])),
+            serializing: serializing,
+            updateFrequency: serializing == true ? String(frequency.prefix(64)) : ""
+        )
+    }
+
+    /// A running series can also have status=1. Only series_status describes publication.
+    private static func serializing(_ raw: Any?) -> Bool? {
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        switch ProtocolJSON.text(raw).trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "0": return true
+        case "1": return false
+        default: return nil
+        }
     }
 
     func rank(board: RankBoard, page: Int) async throws -> RankPage {
@@ -563,6 +619,11 @@ actor DramaAPI {
                 roleName: ProtocolJSON.text(row["role_name"]).trimmingCharacters(in: .whitespacesAndNewlines),
                 avatarURL: cleanURL(ProtocolJSON.text(row["avatar"])), intro: stripHTML(ProtocolJSON.text(row["intro"])))
         }
+    }
+
+    private func cachedDetail(_ id: String) -> DramaDetail? {
+        guard let expiry = detailExpiry[id], expiry > Date() else { return nil }
+        return detailCache[id]
     }
 
     private func cacheDetail(_ result: DramaDetail) {

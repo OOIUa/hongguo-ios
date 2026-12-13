@@ -1,5 +1,85 @@
 import SwiftUI
 
+extension DramaDetail {
+    func episodeCountLabel(_ prefix: String = "共") -> String {
+        guard serializing == true else { return "\(prefix) \(episodes.count) 集" }
+        return episodes.isEmpty ? "连载中" : "更新至 \(latestEpisodeIndex) 集"
+    }
+}
+
+/// Detail and both episode pickers share the same eligibility and confirmation rules.
+struct FollowSeriesRow: View {
+    @ObservedObject var model: AppModel
+    let detail: DramaDetail
+    let colors: ThemeColors
+    @State private var confirming = false
+
+    private var status: String {
+        switch detail.serializing {
+        case .some(true):
+            let frequency = detail.updateFrequency.trimmingCharacters(in: .whitespacesAndNewlines)
+            return frequency.isEmpty ? "连载中" : "连载中 · \(frequency)"
+        case .some(false): return "已完结"
+        case .none: return "我的追更"
+        }
+    }
+
+    var body: some View {
+        let following = model.followingEntry(for: detail.drama.id) != nil
+        if following || (detail.serializing == true && !detail.episodes.isEmpty) {
+            HStack(spacing: 10) {
+                Text(status)
+                    .font(.footnote)
+                    .foregroundStyle(colors.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    if following { confirming = true }
+                    else { model.toggleFollowing(detail) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: following ? "checkmark" : "plus")
+                        Text(following ? "已追更" : "追更")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize()
+                    .foregroundStyle(following ? colors.ink : colors.accent)
+                    .padding(.horizontal, 13).padding(.vertical, 8)
+                    .background(following ? colors.surface : colors.soft, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(following ? "取消追更" : "追更")
+                .accessibilityIdentifier("series.follow")
+                .alert("取消追更《\(detail.drama.title)》？", isPresented: $confirming) {
+                    Button("取消追更", role: .destructive) {
+                        if model.followingEntry(for: detail.drama.id) != nil {
+                            model.toggleFollowing(detail)
+                        }
+                    }
+                    Button("保留追更", role: .cancel) {}
+                } message: {
+                    Text("收藏和观看历史会保留。")
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    func episodeMarker(_ episode: Episode, newAfter baseline: Int?, color: Color) -> some View {
+        let isNew = baseline.map { episode.index > $0 } ?? false
+        return overlay(alignment: .topLeading) {
+            if isNew {
+                Circle().fill(color).frame(width: 6, height: 6).padding(5)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .accessibilityLabel(isNew ? "播放第 \(episode.index) 集，新集" : "播放第 \(episode.index) 集")
+    }
+}
+
 struct DetailView: View {
     let drama: Drama
     var resume: LibraryEntry? = nil
@@ -107,12 +187,12 @@ struct DetailView: View {
 
     private var information: some View {
         let current = detail?.drama ?? drama
-        let totalEpisodes = detail?.episodes.count ?? drama.episodeCount
-        let episodesText = totalEpisodes > 0 ? "全 \(totalEpisodes) 集" : (loading ? "正在读取剧集" : "短剧详情")
+        let episodesText = detail?.episodeCountLabel("全")
+            ?? (drama.episodeCount > 0 ? "共 \(drama.episodeCount) 集" : (loading ? "正在读取剧集" : "短剧详情"))
         let progressEntry = resume ?? model.progress(for: drama.id)
         let watchedCaption: String? = {
             if let entry = progressEntry {
-                if entry.seriesCompleted { return "全剧已看完" }
+                if entry.seriesCompleted, detail?.serializing != true { return "全剧已看完" }
                 if entry.episodeIndex > 0 { return "看至第 \(entry.episodeIndex) 集" }
             }
             return nil
@@ -153,6 +233,7 @@ struct DetailView: View {
                         HStack(spacing: 5) {
                             Text(episodesText)
                                 .foregroundStyle(model.appearance.muted)
+                                .layoutPriority(1)
                             if let watchedCaption {
                                 Text("·")
                                     .foregroundStyle(model.appearance.muted)
@@ -202,7 +283,13 @@ struct DetailView: View {
                 .allowsHitTesting(false)
             }
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            favoriteButton
+            VStack(spacing: 8) {
+                favoriteButton
+                if let detail {
+                    FollowSeriesRow(model: model, detail: detail, colors: model.appearance)
+                        .id(account.historyOwner)
+                }
+            }
             if let message = account.message, !message.isEmpty {
                 HStack(spacing: 8) {
                     Text(message)
@@ -233,9 +320,10 @@ struct DetailView: View {
         if let detail {
             let indexed = Array(detail.episodes.enumerated())
             let displayed = reverseEpisodes ? Array(indexed.reversed()) : indexed
+            let baseline = model.followingEntry(for: detail.drama.id)?.baseline
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    SectionHeading(title: "选集", subtitle: "共 \(detail.episodes.count) 集")
+                    SectionHeading(title: "选集", subtitle: detail.episodeCountLabel())
                     if detail.episodes.count > 1 {
                         Button { reverseEpisodes.toggle() } label: {
                             Label(reverseEpisodes ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
@@ -249,8 +337,12 @@ struct DetailView: View {
                         .accessibilityIdentifier("detail.episodes.sort")
                     }
                 }
-                if let label = (resume ?? model.progress(for: drama.id))?.progressLabel {
-                    Text(label).font(.caption).foregroundStyle(model.appearance.accent)
+                if let progress = resume ?? model.progress(for: drama.id), let label = progress.progressLabel {
+                    let caption = detail.serializing == true && progress.completed
+                        ? (progress.episodeIndex >= detail.latestEpisodeIndex
+                            ? "已看至最新一集" : "第 \(progress.episodeIndex) 集已看完 · 接着看下一集")
+                        : label
+                    Text(caption).font(.caption).foregroundStyle(model.appearance.accent)
                 }
                 if detail.episodes.isEmpty { EmptyStateView(symbol: "film", title: "暂无可播放剧集", message: "可以稍后重试获取选集。") }
                 let grid = LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
@@ -259,7 +351,9 @@ struct DetailView: View {
                             Text("\(episode.index)").font(.subheadline.weight(selected == index ? .bold : .regular)).frame(maxWidth: .infinity).frame(height: 46)
                                 .foregroundStyle(selected == index ? .white : model.appearance.ink)
                                 .background(selected == index ? model.appearance.accent : model.appearance.surface, in: RoundedRectangle(cornerRadius: 11))
-                        }.buttonStyle(.plain).id(episode.id).accessibilityLabel("播放第 \(episode.index) 集")
+                        }.buttonStyle(.plain)
+                            .episodeMarker(episode, newAfter: baseline, color: selected == index ? .white : model.appearance.accent)
+                            .id(episode.id)
                     }
                 }
                 if #available(iOS 17, *) {
@@ -452,16 +546,20 @@ struct DetailView: View {
 
     private func load() async {
         loading = true; error = nil
+        let owner = account.historyOwner
         do {
             model.recommendationPreloads.clear(keeping: drama.id)
             let loaded: DramaDetail
-            if let cached = model.recommendationPreloads.cachedDetail(for: drama.id, owner: account.historyOwner) {
+            // A follow refresh replaces the API catalogue, but a recommendation may still hold an older copy.
+            if model.followingEntry(for: drama.id) == nil,
+               let cached = model.recommendationPreloads.cachedDetail(for: drama.id, owner: owner) {
                 loaded = cached
             } else {
-                loaded = try await DramaAPI.shared.detail(drama: drama)
+                loaded = try await model.libraryDetail(drama)
             }
             try Task.checkCancellation()
             detail = loaded
+            if owner == account.historyOwner { model.updateFollowingDetail(loaded) }
             let lastEpisodeID = lastPlayback?.episodeID
             selected = loaded.episodes.firstIndex { $0.id == lastEpisodeID }
                 ?? (resume ?? model.progress(for: drama.id))?.resumeIndex(in: loaded.episodes) ?? 0

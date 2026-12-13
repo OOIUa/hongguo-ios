@@ -69,6 +69,8 @@ struct NewDramaCalendarView: View {
     }
 
     var body: some View {
+        let theme = model.appearance
+        let stampShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(spacing: 0) {
             EditorialHeroHeader(
                 onBack: { dismiss() },
@@ -77,19 +79,19 @@ struct NewDramaCalendarView: View {
                         VStack(spacing: 0) {
                             Text(todayStamp.monthLabel)
                                 .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.dark ? theme.accent : .white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 1.5)
-                                .background(Color.white.opacity(0.24))
+                                .background(theme.dark ? theme.accent.opacity(0.12) : Color.white.opacity(0.24))
                             Text(todayStamp.dayLabel)
                                 .font(.system(size: 13.5, weight: .black))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.dark ? theme.ink : .white)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                         .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.28), lineWidth: 1))
+                        .background(theme.dark ? theme.surface : Color.white.opacity(0.14), in: stampShape)
+                        .clipShape(stampShape)
+                        .overlay(stampShape.stroke(theme.dark ? EditorialPalette.accentBorder(theme) : Color.white.opacity(0.28)))
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text("新剧上新日历")
@@ -107,11 +109,7 @@ struct NewDramaCalendarView: View {
                             Button {
                                 Task { await account.refresh() }
                             } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
-                                    .background(Color.white.opacity(0.16), in: Circle())
+                                EditorialHeroIcon(symbol: "arrow.clockwise", size: 15)
                             }
                             .buttonStyle(.plain)
                             .disabled(account.busy)
@@ -119,22 +117,14 @@ struct NewDramaCalendarView: View {
                         }
                     } else if tab == .upcoming {
                         Button { loadUpcoming(page: 1, force: true) } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.white.opacity(0.16), in: Circle())
+                            EditorialHeroIcon(symbol: "arrow.clockwise", size: 15)
                         }
                         .buttonStyle(.plain)
                         .disabled(upcomingLoading)
                         .accessibilityLabel("刷新官方预约榜")
                     } else {
                         Button { loadRecent(reset: true) } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.white.opacity(0.16), in: Circle())
+                            EditorialHeroIcon(symbol: "arrow.clockwise", size: 15)
                         }
                         .buttonStyle(.plain)
                         .disabled(loader.isLoading)

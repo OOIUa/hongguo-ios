@@ -5,16 +5,16 @@ import SwiftUI
 
 /// Warm cinema hero gradient tokens tuned for light and dark appearance modes.
 enum EditorialPalette {
-    static func heroStart(dark: Bool) -> Color {
-        dark ? Color(hex: 0x3D1A12) : Color(hex: 0xB8321A)
+    static func heroSelection(_ theme: ThemeColors) -> Color {
+        theme.dark ? theme.accent.opacity(0.16) : .white
     }
 
-    static func heroEnd(dark: Bool) -> Color {
-        dark ? Color(hex: 0x221410) : Color(hex: 0xE25B33)
+    static func heroSelectionInk(_ theme: ThemeColors) -> Color {
+        theme.dark ? theme.accent : Color(hex: 0xA8321B)
     }
 
-    static func heroGlow(dark: Bool) -> Color {
-        dark ? Color(hex: 0xFF8659).opacity(0.24) : Color(hex: 0xFFB078).opacity(0.32)
+    static func heroControl(_ theme: ThemeColors) -> Color {
+        Color.white.opacity(theme.dark ? 0.08 : 0.16)
     }
 
     static func cardBorder(dark: Bool) -> Color {
@@ -52,6 +52,7 @@ struct EditorialSlidingPillBar<Item: Hashable>: View {
     @Namespace private var namespace
 
     var body: some View {
+        let theme = model.appearance
         let trackFill: Color = {
             switch style {
             case .surface: return model.appearance.soft
@@ -61,19 +62,19 @@ struct EditorialSlidingPillBar<Item: Hashable>: View {
         let pillFill: Color = {
             switch style {
             case .surface: return model.appearance.surface
-            case .hero: return .white
+            case .hero: return EditorialPalette.heroSelection(theme)
             }
         }()
         let activeInk: Color = {
             switch style {
             case .surface: return model.appearance.accent
-            case .hero: return Color(hex: 0xA8321B)
+            case .hero: return EditorialPalette.heroSelectionInk(theme)
             }
         }()
         let inactiveInk: Color = {
             switch style {
             case .surface: return model.appearance.muted
-            case .hero: return .white.opacity(0.90)
+            case .hero: return theme.dark ? theme.ink.opacity(0.80) : .white.opacity(0.90)
             }
         }()
 
@@ -96,6 +97,11 @@ struct EditorialSlidingPillBar<Item: Hashable>: View {
                             if active {
                                 Capsule()
                                     .fill(pillFill)
+                                    .overlay {
+                                        if style == .hero && theme.dark {
+                                            Capsule().strokeBorder(EditorialPalette.accentBorder(theme))
+                                        }
+                                    }
                                     .shadow(color: .black.opacity(style == .surface ? (model.appearance.dark ? 0.22 : 0.08) : 0.14), radius: 4, y: 1)
                                     .matchedGeometryEffect(id: "editorialSlidingPill", in: namespace)
                             }
@@ -269,7 +275,37 @@ struct EditorialPosterTile: View {
     }
 }
 
-/// Unified Scheme-A warm cinema gradient hero header for pushed pages (Rank, NewDramaCalendar, Search).
+struct EditorialHeroBackground: View {
+    let theme: ThemeColors
+    var glowRadius: CGFloat = 220
+
+    var body: some View {
+        let colors = theme.dark ? [theme.soft, theme.background] : [Color(hex: 0xB8321A), Color(hex: 0xE25B33)]
+        let glow = theme.dark ? theme.accent.opacity(0.10) : Color(hex: 0xFFB078).opacity(0.32)
+        ZStack {
+            LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: [glow, .clear], center: .topTrailing, startRadius: 8, endRadius: glowRadius)
+        }
+        .ignoresSafeArea(edges: .top)
+    }
+}
+
+struct EditorialHeroIcon: View {
+    let symbol: String
+    let size: CGFloat
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        let theme = model.appearance
+        Image(systemName: symbol)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(theme.dark ? theme.ink : .white)
+            .frame(width: 36, height: 36)
+            .background(EditorialPalette.heroControl(theme), in: Circle())
+    }
+}
+
+/// Shared navigation and tab header for Rank and New Drama Calendar.
 struct EditorialHeroHeader<Center: View, Trailing: View, Bottom: View>: View {
     let onBack: () -> Void
     private let center: () -> Center
@@ -290,16 +326,11 @@ struct EditorialHeroHeader<Center: View, Trailing: View, Bottom: View>: View {
     }
 
     var body: some View {
-        let dark = model.appearance.dark
         VStack(spacing: 12) {
             ZStack {
                 HStack {
                     Button(action: onBack) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Color.white.opacity(0.16), in: Circle())
+                        EditorialHeroIcon(symbol: "chevron.left", size: 16)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("返回")
@@ -319,22 +350,7 @@ struct EditorialHeroHeader<Center: View, Trailing: View, Bottom: View>: View {
         .padding(.top, 8)
         .padding(.bottom, 14)
         .frame(maxWidth: .infinity)
-        .background {
-            ZStack(alignment: .topTrailing) {
-                LinearGradient(
-                    colors: [EditorialPalette.heroStart(dark: dark), EditorialPalette.heroEnd(dark: dark)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [EditorialPalette.heroGlow(dark: dark), .clear],
-                    center: .topTrailing,
-                    startRadius: 8,
-                    endRadius: 220
-                )
-            }
-            .ignoresSafeArea(edges: .top)
-        }
+        .background { EditorialHeroBackground(theme: model.appearance) }
     }
 }
 

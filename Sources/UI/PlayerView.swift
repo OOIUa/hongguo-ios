@@ -801,7 +801,7 @@ struct PlayerScreen: View {
             Button(action: openDetail) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 3) { Text(session.detail.drama.title).font(.subheadline.weight(.semibold)).lineLimit(1); Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.6)) }
-                    Text("第 \(visibleEpisode.index) 集 / 共 \(session.detail.episodes.count) 集").font(.caption).foregroundStyle(.white.opacity(0.7))
+                    Text("第 \(visibleEpisode.index) 集 / \(session.detail.episodeCountLabel())").font(.caption).foregroundStyle(.white.opacity(0.7))
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.accessibilityLabel("\(session.detail.drama.title)，第 \(visibleEpisode.index) 集").accessibilityHint("打开短剧详情").accessibilityIdentifier("player.dramaTitle")
             PlayerSystemStatusView()
@@ -942,10 +942,11 @@ struct PlayerScreen: View {
                         Image(systemName: "list.bullet")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color(hex: 0xF08058))
-                        Text("选集 · 共 \(session.detail.episodes.count) 集")
+                        Text("选集 · \(session.detail.episodeCountLabel())")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.white)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.up")
                             .font(.caption2.weight(.bold))
@@ -1027,7 +1028,14 @@ struct PlayerScreen: View {
 
     private var episodeSheet: some View {
         NavigationStack {
-            ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) { ForEach(Array(session.detail.episodes.enumerated()), id: \.element.id) { index, episode in Button { episodesVisible = false; if index != session.index { session.go(to: index) } else if session.error != nil { session.retry() } } label: { Text("\(episode.index)").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 48).background(index == session.index ? Color(hex: 0xC94426) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11)) }.buttonStyle(.plain) } }.padding(20) }.background(Color(hex: 0x171719)).navigationTitle("全部 \(session.detail.episodes.count) 集").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
+            EpisodeSelectionGrid(model: model, detail: session.detail, selected: session.index, inPlayer: true) { index in
+                episodesVisible = false
+                if index != session.index { session.go(to: index) }
+                else if session.error != nil { session.retry() }
+            }
+            .navigationTitle(session.detail.episodeCountLabel("全部"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 
@@ -1096,6 +1104,106 @@ struct PlayerScreen: View {
             .navigationTitle("弹幕设置").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { danmakuVisible = false } } }
         }.presentationDetents([.height(415), .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+    }
+}
+
+/// Both library channels can open a picker without starting the player or touching watch progress.
+struct LibraryEpisodeSheet: View {
+    let drama: Drama
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var account = AccountService.shared
+    @State private var detail: DramaDetail?
+    @State private var error: String?
+    @State private var attempt = 0
+    @State private var pendingIndex: Int?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let detail {
+                    let selected = model.visibleHistory.first { $0.id == drama.id }?.resumeIndex(in: detail.episodes) ?? 0
+                    EpisodeSelectionGrid(model: model, detail: detail, selected: selected, inPlayer: false) { index in
+                        pendingIndex = index
+                        dismiss()
+                    }
+                } else if let error {
+                    FailureView(message: error) { attempt += 1 }.padding(20)
+                } else {
+                    ProgressView("正在获取选集…")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .appBackground(model.appearance)
+            .navigationTitle(detail?.episodeCountLabel("全部") ?? "选集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .task(id: attempt) {
+            error = nil
+            let owner = account.historyOwner
+            do {
+                let loaded = try await model.libraryDetail(drama)
+                guard !Task.isCancelled, owner == account.historyOwner else { return }
+                model.updateFollowingDetail(loaded)
+                detail = loaded
+            } catch {
+                if !Task.isCancelled { self.error = friendlyError(error) }
+            }
+        }
+        .onChange(of: account.historyOwner) { _ in pendingIndex = nil; dismiss() }
+        .onDisappear {
+            // Wait for the sheet to close before the root presents its full-screen player.
+            guard let detail, let index = pendingIndex else { return }
+            pendingIndex = nil
+            model.playFromLibrary(detail, index: index)
+        }
+    }
+}
+
+private struct EpisodeSelectionGrid: View {
+    @ObservedObject var model: AppModel
+    let detail: DramaDetail
+    let selected: Int
+    let inPlayer: Bool
+    let select: (Int) -> Void
+    @ObservedObject private var account = AccountService.shared
+
+    var body: some View {
+        let colors = inPlayer ? AppTheme.immersive.colors(dark: true) : model.appearance
+        let unselectedBackground = inPlayer ? Color.white.opacity(0.08) : colors.surface
+        let baseline = model.followingEntry(for: detail.drama.id)?.baseline
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text(detail.drama.title).font(.headline).foregroundStyle(colors.ink).lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if detail.episodes.indices.contains(selected) {
+                        Text("第 \(detail.episodes[selected].index) 集").font(.caption)
+                            .foregroundStyle(colors.muted).fixedSize()
+                    }
+                }
+                FollowSeriesRow(model: model, detail: detail, colors: colors)
+                    .id(account.historyOwner)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
+                    ForEach(Array(detail.episodes.enumerated()), id: \.element.id) { index, episode in
+                        let current = index == selected
+                        Button { select(index) } label: {
+                            Text("\(episode.index)").font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity).frame(height: 48)
+                                .foregroundStyle(current ? Color.white : colors.ink)
+                                .background(current ? Color(hex: 0xC94426) : unselectedBackground, in: RoundedRectangle(cornerRadius: 11))
+                        }
+                        .buttonStyle(.plain)
+                        .episodeMarker(episode, newAfter: baseline, color: current ? .white : colors.accent)
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .background(inPlayer ? Color(hex: 0x171719) : colors.background)
     }
 }
 

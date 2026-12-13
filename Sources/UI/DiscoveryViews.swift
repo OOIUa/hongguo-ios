@@ -1292,7 +1292,7 @@ struct DiscoverView: View {
     var body: some View {
         CatalogColumns(spacing: 16) {
             HStack(spacing: 10) {
-                EditorialSlidingPillBar(items: genres, selection: $genre, title: genreTitle)
+                ChannelStrip(items: genres, selection: $genre, prefix: "discover", title: genreTitle)
                 Spacer(minLength: 4)
                 NavigationLink { SearchView() } label: {
                     HStack(spacing: 5) {
@@ -1551,17 +1551,17 @@ struct SearchView: View {
     }
 
     private var searchHeroHeader: some View {
-        let dark = model.appearance.dark
+        let theme = model.appearance
+        let placeholder = theme.dark ? theme.muted : Color(hex: 0x8A817A)
+        let submitInk = theme.dark ? theme.background : Color.white
+        let submitFill = theme.dark ? theme.accent : Color(hex: 0xD14626)
+        let disabledFill = theme.dark ? theme.ink.opacity(0.08) : Color(hex: 0xEEE8E2)
         return HStack(spacing: 10) {
             Button {
                 focused = false
                 dismiss()
             } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.16), in: Circle())
+                EditorialHeroIcon(symbol: "chevron.left", size: 16)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("返回")
@@ -1569,15 +1569,15 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color(hex: 0x6B625C))
+                    .foregroundStyle(theme.dark ? theme.muted : Color(hex: 0x6B625C))
                 TextField(
                     "",
                     text: $query,
-                    prompt: Text("搜索剧名或关键词").foregroundColor(Color(hex: 0x8A817A))
+                    prompt: Text("搜索剧名或关键词").foregroundColor(placeholder)
                 )
                 .font(.system(size: 14.5))
-                .foregroundStyle(Color(hex: 0x292421))
-                .tint(Color(hex: 0xC94426))
+                .foregroundStyle(theme.dark ? theme.ink : Color(hex: 0x292421))
+                .tint(theme.accent)
                 .submitLabel(.search)
                 .focused($focused)
                 .onSubmit(submit)
@@ -1590,7 +1590,7 @@ struct SearchView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 15))
-                            .foregroundStyle(Color(hex: 0x9B9088))
+                            .foregroundStyle(theme.dark ? theme.muted : Color(hex: 0x9B9088))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清空搜索词")
@@ -1599,10 +1599,10 @@ struct SearchView: View {
                 Button(action: submit) {
                     Text("搜索")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(canSubmit ? .white : Color(hex: 0x8A817A))
+                        .foregroundStyle(canSubmit ? submitInk : placeholder)
                         .padding(.horizontal, 14)
                         .frame(height: 32)
-                        .background(canSubmit ? Color(hex: 0xD14626) : Color(hex: 0xEEE8E2), in: Capsule())
+                        .background(canSubmit ? submitFill : disabledFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSubmit)
@@ -1610,29 +1610,20 @@ struct SearchView: View {
             .padding(.leading, 13)
             .padding(.trailing, 4)
             .frame(minHeight: 40)
-            .background(Color.white, in: Capsule())
-            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+            .background(theme.surface, in: Capsule())
+            .overlay {
+                if theme.dark {
+                    Capsule().strokeBorder(focused ? theme.accent.opacity(0.70) : theme.ink.opacity(0.18))
+                        .allowsHitTesting(false)
+                }
+            }
+            .shadow(color: .black.opacity(theme.dark ? 0 : 0.12), radius: 6, y: 2)
         }
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
-        .background {
-            ZStack(alignment: .topTrailing) {
-                LinearGradient(
-                    colors: [EditorialPalette.heroStart(dark: dark), EditorialPalette.heroEnd(dark: dark)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [EditorialPalette.heroGlow(dark: dark), .clear],
-                    center: .topTrailing,
-                    startRadius: 8,
-                    endRadius: 200
-                )
-            }
-            .ignoresSafeArea(edges: .top)
-        }
+        .background { EditorialHeroBackground(theme: theme, glowRadius: 200) }
     }
 
     private var searchTrendingSection: some View {

@@ -58,7 +58,10 @@ private struct RootTabView: View {
     @ObservedObject var selection: TabSelection
 
     var body: some View {
-        TabView(selection: $selection.index) {
+        TabView(selection: Binding(get: { selection.index }, set: { index in
+            if index == 2 { selection.libraryVisit += 1 }
+            selection.index = index
+        })) {
             stack { HomeView() }.tabItem {
                 Image(uiImage: AppTabIcons.image(for: .home, selected: selection.index == 0, theme: model.theme))
                 Text("首页")
@@ -67,7 +70,7 @@ private struct RootTabView: View {
                 Image(uiImage: AppTabIcons.image(for: .explore, selected: selection.index == 1, theme: model.theme))
                 Text("发现")
             }.tag(1)
-            stack { LibraryView() }.tabItem {
+            stack { LibraryView(visit: selection.libraryVisit) }.tabItem {
                 Image(uiImage: AppTabIcons.image(for: .videoLibrary, selected: selection.index == 2, theme: model.theme))
                 Text("片单")
             }.tag(2)

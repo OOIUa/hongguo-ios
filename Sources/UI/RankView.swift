@@ -74,21 +74,28 @@ struct RankView: View {
     }
 
     private func boardPill(label: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let theme = model.appearance
+        let inactiveInk = theme.dark ? theme.ink.opacity(0.8) : Color.white.opacity(0.92)
+        return Button(action: action) {
             Text(label)
                 .font(.system(size: 13, weight: selected ? .bold : .medium))
-                .foregroundStyle(selected ? Color(hex: 0xA8321B) : .white.opacity(0.92))
+                .foregroundStyle(selected ? EditorialPalette.heroSelectionInk(theme) : inactiveInk)
                 .lineLimit(1)
                 .padding(.horizontal, 15)
                 .frame(minHeight: 34)
                 .background {
                     if selected {
                         Capsule()
-                            .fill(Color.white)
+                            .fill(EditorialPalette.heroSelection(theme))
+                            .overlay {
+                                if theme.dark {
+                                    Capsule().strokeBorder(EditorialPalette.accentBorder(theme))
+                                }
+                            }
                             .matchedGeometryEffect(id: "rankBoardPill", in: boardNamespace)
                     } else {
                         Capsule()
-                            .fill(Color.white.opacity(0.16))
+                            .fill(EditorialPalette.heroControl(theme))
                     }
                 }
         }

@@ -2,6 +2,102 @@ import XCTest
 
 @MainActor
 final class HongguoQATests: XCTestCase {
+    private func darkApp() -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        app.launchArguments = ["-hasChosenTheme", "YES", "-appearanceMode", "dark", "-theme", "immersive",
+                               "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
+        app.launch()
+        return app
+    }
+
+    private func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(element.waitForExistence(timeout: 10), file: file, line: line)
+        XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 5), file: file, line: line)
+        element.tap()
+    }
+
+    private func selectChannel(_ button: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        tap(button, file: file, line: line)
+        XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 5), file: file, line: line)
+    }
+
+    /// Fresh guest library. Moving a channel must change both the current page and the next launch.
+    func testLibraryChannelsAndOrder() {
+        let app = darkApp()
+        let original = ["overview", "following", "favorites", "history"]
+        let reordered = ["following", "overview", "favorites", "history"]
+        func checkOrder(_ expected: [String]) {
+            let buttons = original.map { app.buttons["library.\($0)"] }
+            for button in buttons { XCTAssertTrue(button.waitForExistence(timeout: 5)) }
+            let first = app.buttons["library.\(expected[0])"]
+            XCTAssertTrue(first.wait(for: \.isSelected, toEqual: true, timeout: 5))
+            XCTAssertEqual(buttons.sorted { $0.frame.minX < $1.frame.minX }.map(\.identifier),
+                           expected.map { "library.\($0)" })
+        }
+        func moveFollowing(_ direction: String) {
+            tap(app.buttons["library.sort"])
+            tap(app.buttons["library.sort.\(direction).following"])
+            if direction == "up" { capture("library-sort") }
+            tap(app.buttons["library.sort.save"])
+            XCTAssertTrue(app.buttons["library.sort"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+
+        // A tab can also be a button on the Duo's vertical rail.
+        tap(app.buttons["片单"].firstMatch)
+        checkOrder(original)
+        XCTAssertTrue(app.staticTexts["片单还是空的"].waitForExistence(timeout: 5))
+        let channels = [("following", "还没有追更的剧"), ("favorites", "把喜欢的故事留在这里"),
+                        ("history", "从一部好剧开始"), ("overview", "片单还是空的")]
+        for (id, title) in channels {
+            selectChannel(app.buttons["library.\(id)"])
+            XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 5), id)
+            capture("library-empty-\(id)")
+        }
+
+        moveFollowing("up")
+        checkOrder(reordered)
+        XCTAssertTrue(app.staticTexts["还没有追更的剧"].waitForExistence(timeout: 5))
+        app.terminate()
+        app.launch()
+        tap(app.buttons["片单"].firstMatch)
+        checkOrder(reordered)
+        XCTAssertTrue(app.staticTexts["还没有追更的剧"].waitForExistence(timeout: 5))
+        capture("library-order-relaunched")
+        moveFollowing("down")
+        checkOrder(original)
+    }
+
+    /// Use persistent header controls as landmarks even when the catalogue is unavailable.
+    func testDiscoverDarkNavigation() {
+        let app = darkApp()
+        tap(app.buttons["发现"].firstMatch)
+        let shortPlay = app.buttons["discover.short_play"]
+        XCTAssertTrue(shortPlay.waitForExistence(timeout: 10))
+        XCTAssertTrue(shortPlay.isSelected)
+        for id in ["comic_series", "ai_series", "short_play"] {
+            selectChannel(app.buttons["discover.\(id)"])
+            capture("discover-dark-\(id)")
+        }
+
+        tap(app.buttons["新剧上新日历"])
+        XCTAssertTrue(app.buttons["刷新新剧"].waitForExistence(timeout: 5))
+        capture("discover-dark-calendar")
+        tap(app.buttons["返回"])
+
+        tap(app.buttons["榜单"])
+        XCTAssertTrue(app.staticTexts["红果热播榜单"].waitForExistence(timeout: 5))
+        capture("discover-dark-rank")
+        tap(app.buttons["返回"])
+
+        tap(app.buttons["搜索短剧"])
+        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 5))
+        capture("discover-dark-search")
+        tap(app.buttons["返回"])
+        XCTAssertTrue(shortPlay.waitForExistence(timeout: 5))
+        XCTAssertTrue(shortPlay.isSelected)
+    }
+
     /// Guest playback on a fresh task simulator. Check both the live player and the saved choice.
     func testPlayerAspectMode() throws {
         continueAfterFailure = false
@@ -67,7 +163,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(resume.waitForExistence(timeout: 5)); resume.tap()
         let episodes = app.buttons["player.episodes"]
         XCTAssertTrue(episodes.waitForExistence(timeout: 10)); episodes.tap()
-        XCTAssertTrue(app.buttons["2"].waitForExistence(timeout: 5)); app.buttons["2"].tap()
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "播放第 2 集")).firstMatch)
         let second = app.staticTexts["第 2 集"].firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 10))
         XCTAssertTrue(fullScreen.waitForExistence(timeout: 60))
@@ -229,8 +325,9 @@ final class HongguoQATests: XCTestCase {
         }
         XCTAssertTrue(app.tabBars.buttons["首页"].waitForExistence(timeout: 10))
         capture("02-home")
-        app.tabBars.buttons["片单"].tap()
-        XCTAssertTrue(app.staticTexts["把喜欢的故事留在这里"].waitForExistence(timeout: 5))
+        tap(app.buttons["片单"].firstMatch)
+        selectChannel(app.buttons["library.overview"])
+        XCTAssertTrue(app.staticTexts["片单还是空的"].waitForExistence(timeout: 5))
         capture("03-library-empty")
         app.tabBars.buttons["我的"].tap(); capture("04-my")
         app.buttons["my.settings"].tap()
@@ -242,7 +339,7 @@ final class HongguoQATests: XCTestCase {
         app.tabBars.buttons["发现"].tap()
         XCTAssertTrue(app.buttons["搜索短剧"].waitForExistence(timeout: 10))
         capture("07-discover")
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "筛选条件")).firstMatch.tap()
+        tap(app.buttons["筛选"])
         capture("07b-filters"); app.buttons["查看结果"].tap()
         app.buttons["搜索短剧"].tap()
         let input = app.textFields["搜索剧名或关键词"]
@@ -269,34 +366,37 @@ final class HongguoQATests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.45)).press(forDuration: 0.7)
         XCTAssertEqual(app.buttons["player.speed"].value as? String, "1.5×")
         app.buttons["下一集"].tap()
-        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集 / 共")).firstMatch
+        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集 / ")).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         capture("12-player-next")
         app.buttons["视频画面"].swipeDown()
-        let first = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 1 集 / 共")).firstMatch
+        let first = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 1 集 / ")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         capture("12a-drag-previous")
         app.buttons["player.episodes"].tap()
-        XCTAssertTrue(app.buttons["3"].waitForExistence(timeout: 5))
-        capture("12b-episode-picker"); app.buttons["3"].tap()
-        let third = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 3 集 / 共")).firstMatch
+        let episodeThree = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "播放第 3 集")).firstMatch
+        XCTAssertTrue(episodeThree.waitForExistence(timeout: 5))
+        capture("12b-episode-picker"); episodeThree.tap()
+        let third = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 3 集 / ")).firstMatch
         XCTAssertTrue(third.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         capture("12c-third-episode")
         app.buttons["关闭播放器"].tap()
-        app.tabBars.buttons["片单"].tap()
-        let resume = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "继续观看")).firstMatch
+        tap(app.buttons["片单"].firstMatch)
+        selectChannel(app.buttons["library.overview"])
+        let resume = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library.overview.resume.")).firstMatch
         XCTAssertTrue(resume.waitForExistence(timeout: 10))
+        selectChannel(app.buttons["library.history"])
         capture("13-library-history")
         app.tabBars.buttons["我的"].tap()
         XCTAssertTrue(app.staticTexts["内容卡片"].waitForExistence(timeout: 5))
         app.staticTexts["内容卡片"].tap(); app.tabBars.buttons["首页"].tap()
         capture("14-cards-home")
         app.terminate(); app.launch()
-        XCTAssertTrue(app.tabBars.buttons["片单"].waitForExistence(timeout: 10))
-        app.tabBars.buttons["片单"].tap()
+        tap(app.buttons["片单"].firstMatch)
+        selectChannel(app.buttons["library.history"])
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "第 3 集")).firstMatch.waitForExistence(timeout: 10))
         capture("15-library-after-relaunch")
     }
@@ -306,8 +406,9 @@ final class HongguoQATests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
         app.launch()
-        app.tabBars.buttons["片单"].tap()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "有间客栈")).firstMatch.tap()
+        tap(app.buttons["片单"].firstMatch)
+        selectChannel(app.buttons["library.history"])
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "有间客栈")).firstMatch)
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         let video = app.buttons["视频画面"]
         func point(_ x: CGFloat) -> XCUICoordinate { video.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)) }

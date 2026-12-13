@@ -16,6 +16,14 @@ private func fixtureDrama(_ number: Int) -> Drama {
 private func fixtureEpisode(_ number: Int = 1) -> Episode {
     Episode(id: "18446744073700\(String(format: "%06d", number))", index: number, title: "第 \(number) 集")
 }
+private func catalogue(_ number: Int, _ playable: Int, serializing: Bool? = true) -> DramaDetail {
+    DramaDetail(drama: fixtureDrama(number), episodes: (0..<playable).map { fixtureEpisode($0 + 1) },
+                serializing: serializing, updateFrequency: "每日更新")
+}
+private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> LibraryEntry {
+    LibraryEntry(drama: fixtureDrama(number), episodeID: fixtureEpisode(episode).id, episodeIndex: episode,
+                 position: 0, updatedAt: Date(), completed: completed)
+}
 
 @main struct LibrarySelfTest {
     @MainActor static func main() async {
@@ -31,6 +39,10 @@ private func fixtureEpisode(_ number: Int = 1) -> Episode {
             try listIndependenceAndLateCallbacks(root.appendingPathComponent("independence"))
             try completionAndAccounts(root.appendingPathComponent("scoped"))
             print("PASS: Completed-episode resume, finale replay, legacy history decoding, account isolation, local-only removal and merged favorites.")
+            try followingProgress(root.appendingPathComponent("following"))
+            try followingPersistence(root.appendingPathComponent("following-scoped"))
+            try overviewAndChannels()
+            print("PASS: Follow eligibility, playable updates and progress, per-account undo, corruption recovery, overview previews and channel order.")
             try boundedLists(root.appendingPathComponent("bounded"))
             try corruptFiles(root.appendingPathComponent("corrupt"))
             try cryptoVectorsAndRoundTrips()
@@ -154,6 +166,101 @@ private func fixtureEpisode(_ number: Int = 1) -> Episode {
         try expect(favorites.map(\.id) == [drama.id, secondDrama.id] && favorites[0].completed, "Favorite sources should deduplicate and use watch progress")
         restart.removeFavorite(id: drama.id)
         try expect(restart.visibleFavorites(cloud: [drama], progress: []).first?.id == drama.id, "Removing a local favorite must preserve the account copy")
+    }
+
+    @MainActor private static func followingProgress(_ root: URL) throws {
+        let store = FollowingStore(directory: root), id = fixtureDrama(1).id
+        for detail in [catalogue(1, 3, serializing: false), catalogue(1, 3, serializing: nil), catalogue(1, 0)] {
+            store.toggle(detail)
+            try expect(store.entries.isEmpty, "Only a confirmed running series with playable episodes can be followed")
+        }
+        store.toggle(catalogue(1, 3))
+        guard let added = store.entries.first else { throw TestFailure(description: "Could not follow a running series") }
+        try expect(added.baseline == 3 && added.drama.episodeCount == 3 && added.newEpisodeCount == 0,
+                   "Announced episodes and existing backlog must not count as updates")
+        try expect(added.resumeLabel(nil) == "看第 1 集" && added.updateFrequency == "每日更新", "Missing initial follow metadata")
+
+        let fresh = DramaDetail(drama: fixtureDrama(1), episodes: [1, 5, 3].map(fixtureEpisode))
+        store.merge([id: fresh], history: [])
+        let updated = store.entries[0]
+        try expect(updated.newEpisodeCount == 2 && updated.baseline == 3 && updated.drama.episodeCount == 5,
+                   "Use the latest playable index, not the advertised total or page size")
+        try expect(updated.serializing == true && updated.updateFrequency == added.updateFrequency,
+                   "A partial metadata response must retain known schedule information")
+        store.merge([id: catalogue(1, 2, serializing: false)], history: [watched(2, 8)])
+        try expect(store.entries == [updated], "A shorter catalogue or unrelated history changed a followed series")
+        let fourth = watched(1, 4, completed: true), last = watched(1, 5)
+        store.merge([:], history: [fourth, watched(1, 2)])
+        try expect(store.entries[0].newEpisodeCount == 1 && updated.resumeLabel(fourth) == "看第 5 集", "Wrong next episode or unread count")
+        store.merge([:], history: [last])
+        let opened = store.entries[0]
+        try expect(opened.newEpisodeCount == 0 && !opened.isCaughtUp(last) && opened.resumeLabel(last) == "续看第 5 集",
+                   "Starting the latest episode reads its update but does not finish it")
+        store.merge([id: catalogue(1, 5, serializing: false)], history: [fourth])
+        let ended = store.entries[0], finale = watched(1, 5, completed: true)
+        try expect(ended.baseline == 5 && ended.serializing == false && ended.updateFrequency.isEmpty, "Rewatch rolled back progress or retained a stale schedule")
+        try expect(ended.isCaughtUp(finale) && ended.resumeLabel(finale) == "回看第 5 集", "Finished finale must be replayable")
+        try expect(FollowingStore(directory: root).entries == [ended], "Follow progress did not survive restart")
+    }
+
+    @MainActor private static func followingPersistence(_ root: URL) throws {
+        let store = FollowingStore(directory: root)
+        store.toggle(catalogue(1, 3))
+        let guest = store.entries
+        store.selectOwner("A")
+        try expect(store.entries.isEmpty, "Guest follows leaked into account A")
+        store.toggle(catalogue(2, 4))
+        store.toggle(catalogue(3, 5))
+        let removed = store.entries
+        try expect(removed.count == 2, "Both account follows must be saved")
+        store.remove(Set(removed.map(\.id)))
+        try expect(FollowingStore(directory: root, owner: "A").entries.isEmpty, "Batch removal did not persist")
+        store.selectOwner("B")
+        store.restore(removed, owner: "A")
+        try expect(store.entries.isEmpty, "Undo crossed an account switch")
+        store.selectOwner("A")
+        store.restore(removed, owner: "A")
+        store.restore(removed, owner: "A")
+        try expect(FollowingStore(directory: root, owner: "A").entries == removed, "Undo must preserve order without duplicates")
+        try expect(FollowingStore(directory: root, owner: "B").entries.isEmpty, "Account B inherited account A's follows")
+        store.selectOwner(nil)
+        try expect(store.entries == guest, "Account edits changed the guest list")
+
+        let url = root.appendingPathComponent("following-guest.json"), valid = try Data(contentsOf: url)
+        for damaged in [Data("{".utf8), try JSONEncoder().encode(guest + guest)] {
+            try damaged.write(to: url)
+            store.reload()
+            store.toggle(catalogue(4, 5))
+            let preserved = try Data(contentsOf: url)
+            try expect(store.storageError != nil && preserved == damaged, "Unreadable or duplicate follow records were overwritten")
+        }
+        try valid.write(to: url)
+        store.reload()
+        try expect(store.storageError == nil && store.entries == guest, "A repaired follow file must reload")
+        store.toggle(catalogue(1, 3))
+        try expect(FollowingStore(directory: root).entries.isEmpty, "Writes remained locked after recovery")
+    }
+
+    private static func overviewAndChannels() throws {
+        let history = [watched(1, 3), watched(2, 3, completed: true), watched(3, 12, completed: true), watched(4, 3, completed: true)]
+        let following = [1, 2, 5, 6].compactMap { number -> FollowingEntry? in
+            var entry = FollowingEntry(catalogue(number, 3))
+            entry?.update(catalogue(number, 5))
+            return entry
+        }
+        let items = LibraryOverviewItems(history: history, following: following, favorites: (1...8).map { watched($0, 1) }, columns: 2)
+        try expect(items.watching.map(\.id) == [1, 4].map { fixtureDrama($0).id }, "Resume unfinished episodes and skip finished series")
+        try expect(items.updates.map(\.id) == [2, 5].map { fixtureDrama($0).id }, "Show at most two updates not already in progress")
+        try expect(items.favorites.map(\.id) == [3, 6].map { fixtureDrama($0).id }, "Fill favorite slots after cross-section deduplication")
+
+        try expect(LibraryChannel.allCases == [.overview, .following, .favorites, .history], "Unexpected default channel order")
+        let custom: [LibraryChannel] = [.history, .favorites, .overview, .following]
+        let saved = custom.map(\.rawValue).joined(separator: ",")
+        try expect(LibraryChannel.order(saved) == custom, "Saved channel order must round-trip")
+        for invalid in ["", "history,following", "history,history,overview,following", "history,unknown,overview,following",
+                        saved + ",unknown", "history,,favorites,overview,following"] {
+            try expect(LibraryChannel.order(invalid) == LibraryChannel.allCases, "Invalid channel order accepted: \(invalid)")
+        }
     }
 
     @MainActor private static func boundedLists(_ root: URL) throws {

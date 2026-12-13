@@ -74,6 +74,7 @@ struct PlaybackRequest: Identifiable {
 @MainActor
 final class TabSelection: ObservableObject {
     @Published var index = 0
+    @Published var libraryVisit = 0
 }
 
 @MainActor
@@ -119,6 +120,12 @@ final class AppModel: ObservableObject {
     @Published var openError: String?
     private var openTask: Task<Void, Never>?
     let library = LibraryStore.shared
+    let follows = FollowingStore(owner: AccountService.shared.historyOwner)
+    private var followingObservers = Set<AnyCancellable>()
+    private var checkedFollowing: Date?
+    private var refreshID: UUID?
+    @Published private(set) var followingRefreshing = false
+    @Published private(set) var followingRefreshError: String?
     var currentMode: AppearanceMode { appearanceMode ?? .system }
     private var modeDark: Bool {
         switch currentMode { case .system: return systemDark; case .light: return false; case .dark: return true }
@@ -173,6 +180,12 @@ final class AppModel: ObservableObject {
             .filter { !$0.isEmpty }
             .prefix(15)
             .map { $0 }
+        follows.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &followingObservers)
+        Publishers.Merge(library.objectWillChange, AccountService.shared.objectWillChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncFollowingHistory() }
+            .store(in: &followingObservers)
+        syncFollowingHistory()
     }
 
     func recordSearchHistory(_ query: String) {
@@ -253,9 +266,11 @@ final class AppModel: ObservableObject {
 
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil,
               feedPreview: FeedPreview? = nil,
+              useFavoriteProgress: Bool = true,
               onClose: (@MainActor (LibraryEntry) -> Void)? = nil) {
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
-        let entry = resume ?? progress(for: detail.drama.id)
+        updateFollowingDetail(detail)
+        let entry = resume ?? (useFavoriteProgress ? progress(for: detail.drama.id) : nil)
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
         let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
@@ -275,7 +290,8 @@ final class AppModel: ObservableObject {
     func loadPlaybackDetail(_ drama: Drama, onLoad: @escaping @MainActor (DramaDetail) -> Void) {
         openTask?.cancel()
         let owner = AccountService.shared.historyOwner
-        if let detail = recommendationPreloads.cachedDetail(for: drama.id, owner: owner) {
+        if followingEntry(for: drama.id) == nil,
+           let detail = recommendationPreloads.cachedDetail(for: drama.id, owner: owner) {
             openingDramaID = nil
             onLoad(detail)
             return
@@ -283,9 +299,9 @@ final class AppModel: ObservableObject {
         openingDramaID = drama.id
         openTask = Task { [weak self] in
             do {
-                let detail = try await DramaAPI.shared.detail(drama: drama)
-                try Task.checkCancellation()
                 guard let self else { return }
+                let detail = try await self.libraryDetail(drama)
+                try Task.checkCancellation()
                 self.openingDramaID = nil
                 if AccountService.shared.historyOwner == owner { onLoad(detail) }
             } catch is CancellationError { }
@@ -294,6 +310,91 @@ final class AppModel: ObservableObject {
                 self?.openingDramaID = nil
                 self?.openError = friendlyError(error)
             }
+        }
+    }
+}
+
+extension AppModel {
+    var visibleHistory: [LibraryEntry] {
+        let account = AccountService.shared
+        return library.visibleHistory(owner: account.historyOwner, cloud: account.history)
+    }
+
+    var following: [FollowingEntry] {
+        follows.owner == AccountService.shared.historyOwner ? follows.entries : []
+    }
+
+    func followingEntry(for id: String) -> FollowingEntry? {
+        following.first { $0.id == id }
+    }
+
+    func libraryDetail(_ drama: Drama) async throws -> DramaDetail {
+        let latest = followingEntry(for: drama.id)?.drama.episodeCount ?? 0
+        return try await DramaAPI.shared.detail(drama: drama, minimumEpisodeIndex: latest)
+    }
+
+    private func syncFollowingHistory() {
+        let owner = AccountService.shared.historyOwner
+        if follows.owner != owner {
+            refreshID = nil
+            checkedFollowing = nil
+            followingRefreshing = false
+            followingRefreshError = nil
+            follows.selectOwner(owner)
+        }
+        if following.contains(where: { $0.newEpisodeCount > 0 }) {
+            follows.merge([:], history: visibleHistory)
+        }
+    }
+
+    func toggleFollowing(_ detail: DramaDetail) {
+        guard follows.owner == AccountService.shared.historyOwner else { return }
+        follows.toggle(detail)
+        if follows.entries.isEmpty { followingRefreshError = nil }
+    }
+
+    func updateFollowingDetail(_ detail: DramaDetail) {
+        guard followingEntry(for: detail.drama.id) != nil else { return }
+        follows.merge([detail.drama.id: detail], history: visibleHistory)
+    }
+
+    func playFromLibrary(_ drama: Drama) {
+        loadPlaybackDetail(drama) { [weak self] in self?.playFromLibrary($0) }
+    }
+
+    func playFromLibrary(_ detail: DramaDetail, index: Int? = nil) {
+        let resume = visibleHistory.first { $0.id == detail.drama.id }
+        play(detail, index: index, resume: resume, recordsLocalHistory: true, useFavoriteProgress: false)
+    }
+
+    func refreshFollowing(force: Bool = false) async {
+        syncFollowingHistory()
+        if force && follows.storageError != nil { follows.reload() }
+        guard !followingRefreshing, force || Date().timeIntervalSince(checkedFollowing ?? .distantPast) >= 600 else { return }
+        let dramas = following.filter { force || $0.serializing != false }.map(\.drama)
+        guard !dramas.isEmpty else { followingRefreshError = nil; return }
+        let id = UUID(), owner = follows.owner
+        refreshID = id
+        followingRefreshing = true
+        followingRefreshError = nil
+        defer { if refreshID == id { followingRefreshing = false; refreshID = nil } }
+        var missing = Set(dramas.map(\.id))
+        let size = DramaAPI.detailBatchSize
+        for start in stride(from: 0, to: dramas.count, by: size) {
+            do {
+                let batch = Array(dramas[start..<min(start + size, dramas.count)])
+                let details = try await DramaAPI.shared.refreshedDetails(batch)
+                guard !Task.isCancelled, refreshID == id, owner == AccountService.shared.historyOwner else { return }
+                // Merge into today's list, preserving removals made during the request.
+                follows.merge(details, history: visibleHistory)
+                missing.subtract(details.keys)
+            } catch is CancellationError { return }
+            catch { break }
+        }
+        guard !Task.isCancelled, refreshID == id, owner == AccountService.shared.historyOwner else { return }
+        checkedFollowing = Date()
+        if following.contains(where: { missing.contains($0.id) }) {
+            followingRefreshError = "部分剧集未能刷新，已保留上次记录。"
         }
     }
 }
