@@ -25,11 +25,7 @@ enum UpdateRoute: String, CaseIterable, Identifiable, Sendable {
         }
     }
     var manifestURL: URL { URL(string: prefix + UpdateRules.manifestURL.absoluteString)! }
-    var sourceURL: URL {
-        let filename: String
-        switch self { case .ghProxy: filename = "source-cn.json"; case .ghfast: filename = "source-cn-backup.json"; default: filename = "source.json" }
-        return URL(string: prefix + "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/" + filename)!
-    }
+    var sourceURL: URL { URL(string: prefix + UpdateRules.sourceURL.absoluteString)! }
 }
 
 struct UpdateManifest: Decodable, Sendable {
@@ -45,6 +41,14 @@ struct UpdateManifest: Decodable, Sendable {
     let channel: String?
     var isBeta: Bool { channel?.lowercased() == "beta" }
     var officialURL: URL { URL(string: downloadURL)! } // Constructed only by UpdateRules.decode.
+    var exportFilename: String {
+        // Older beta assets used the stable filename. The release directory identifies the beta number.
+        let tag = officialURL.deletingLastPathComponent().lastPathComponent
+        if UpdateRules.validBetaTag(tag), tag.hasPrefix("v\(version)-beta.") {
+            return "Hongguo-iOS-\(tag.dropFirst())-unsigned.ipa"
+        }
+        return "Hongguo-iOS-\(version)-\(build)-unsigned.ipa"
+    }
     func assetURL(for route: UpdateRoute) -> URL {
         if let mirror = mirrors[route.rawValue], let url = URL(string: mirror) { return url }
         return URL(string: route.prefix + downloadURL)!
@@ -73,7 +77,9 @@ enum UpdateError: LocalizedError {
 }
 
 enum UpdateRules {
-    static let manifestURL = URL(string: "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/update.json")!
+    private static let distributionURL = URL(string: "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/")!
+    static let manifestURL = distributionURL.appendingPathComponent("update.json")
+    static let sourceURL = distributionURL.appendingPathComponent("source.json")
     static let releasesAPIURL = URL(string: "https://api.github.com/repos/OOIUa/hongguo-ios/releases?per_page=10")!
     static let maximumManifestBytes = 64 * 1024
     static let maximumReleasesBytes = 512 * 1024

@@ -6,13 +6,13 @@ cd "$release_root"
 release_tag="${1:-}"
 release_mode="${2:-}"
 if [[ -z "$release_tag" || ( -n "$release_mode" && "$release_mode" != "--skip-build" ) ]]; then
-  echo "Usage: scripts/release.sh vX.Y.Z [--skip-build]" >&2
+  echo "Usage: scripts/release.sh vX.Y.Z[-beta.N] [--skip-build]" >&2
   exit 2
 fi
 python3 scripts/generate-feeds.py --tag "$release_tag" --config-only >/dev/null
 python3 scripts/test-feeds.py
 if [[ "$release_mode" != "--skip-build" ]]; then
-  bash scripts/build-unsigned.sh
+  bash scripts/build-unsigned.sh "$release_tag"
 fi
 release_feeds=distribution
 if [[ "$release_tag" == *-beta.* ]]; then
@@ -20,12 +20,12 @@ if [[ "$release_tag" == *-beta.* ]]; then
 fi
 python3 scripts/generate-feeds.py --tag "$release_tag" --output "$release_feeds"
 python3 scripts/generate-feeds.py --tag "$release_tag" --output "$release_feeds" --check
-python3 scripts/package-source.py
-python3 - <<'PY'
-import hashlib, json
+python3 scripts/package-source.py "$release_tag"
+python3 - "${release_tag#v}" <<'PY'
+import hashlib, json, sys
 from pathlib import Path
 config = json.loads(Path('Configuration/Release.json').read_text())
-ipa = Path(f"dist/Hongguo-iOS-{config['version']}-unsigned.ipa")
+ipa = Path(f"dist/Hongguo-iOS-{sys.argv[1]}-unsigned.ipa")
 digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
 ipa.with_name(ipa.name + '.sha256').write_text(digest + '  ' + ipa.name + '\n')
 notes = '\n'.join('- ' + item for item in config['releaseNotes'])

@@ -1,35 +1,23 @@
-# 发布清单与全能签软件源
+# 全能签订阅和应用内更新
 
-这四份 JSON 由 `scripts/generate-feeds.py` 从实际未签名 IPA 生成，请勿手工改版本、大小或校验值。
+[全能签订阅地址](../README.md#全能签在线源)共用 `source.json`。官方地址直接请求 GitHub Raw，两条加速地址分别添加 `https://gh-proxy.com/` 和 `https://ghfast.top/` 前缀。源内的图标和 IPA 使用 GitHub 官方链接，第三方加速服务的可用性取决于网络。
 
-- `source.json`：GitHub 直连下载。
-- `source-cn.json`：通过 `gh-proxy.com` 加速源、图标及 IPA。
-- `source-cn-backup.json`：通过 `ghfast.top` 备用加速。
-- `update.json`：应用检查更新使用的版本、build、最低系统、说明、下载地址、SHA-256、字节数及镜像。
+- `source.json` 首项是最新正式版，其后按版本号和 Beta 序号从高到低列出尚未转正的公开测试版。每个条目有自己的下载地址、build、字节数和 SHA-256。
+- 例如正式版为 `v0.2.1` 时，`v0.2.2-beta.2` 和 `v0.2.2-beta.1` 可同时下载。发布 `v0.2.2` 后，两项从订阅移除，原有文件仍保留在 GitHub Releases。
+- `update.json` 只供应用默认检查正式版更新。启用测试更新的客户端会另行读取 Beta Release 的 `update.json`。Release 附带的 `source.json` 描述该次发布的包，多版本列表请订阅 main 分支上的源。
 
-源的字段参照[全能签官方源](https://qnq.nuosike.cn/)。三条线路使用同一 IPA、版本、build、发布时间、大小和 SHA-256。加速服务由第三方提供。
+## 校验与恢复
 
-日常发布：先更新 `Configuration/Release.json`，提交到 main，再推送对应的 `vX.Y.Z` tag。GitHub Actions 会运行离线测试、构建未签名设备包，校验 IPA 内的真实版本/部署目标/签名状态，生成清单和对应源码 ZIP，再上传 Release 并同步这四份 JSON。
+版本信息来自各标签的 `Configuration/Release.json` 和实际发布的无签名 IPA。请按[发布流程](../RELEASING.md)更新，避免手改清单。
 
-本地仅准备材料（不会发布或提交）：
-
-```sh
-bash scripts/release.sh v0.1.1 --skip-build
-python3 scripts/generate-feeds.py --tag v0.1.1 --check
-python3 scripts/test-feeds.py
-```
-
-不传 `--skip-build` 会先构建。公开发布为独立步骤 `bash scripts/release-publish.sh v0.1.1`，通常交给 Actions 执行，以免本机与 CI 同时发布。
-
-测试版使用 `vX.Y.Z-beta.N` 标签，IPA 内保留数字版本和 build。例如发布已经验过的本地测试包时，先运行 `bash scripts/release.sh v0.1.32-beta.1 --skip-build`，再在推送对应提交和标签后运行 `bash scripts/release-publish.sh v0.1.32-beta.1`。GitHub 会以 Pre-release 公开测试包、源码、校验文件和四份测试清单。全能签测试源可从该次 Release 的 `source.json` 或两条加速源导入，只指向这个测试版本。应用内默认更新清单继续分发最新正式版。需要让已有全能签用户参与测试时，将已校验的测试版条目和提示同步到三条常用订阅，保留各订阅的名称、标识与刷新地址。下次正式版同步时，三条订阅会更新为正式版。
-
-若 Release 已公开而源同步失败，请不要重建并覆盖该版本的资产。可以在 Actions 手动运行 release workflow，填入已有 tag，并勾选 `recover_feeds_only`；也可以在已认证的本地仓库执行：
+在已登录 GitHub CLI 的仓库中，可用以下命令核对当前订阅。把标签替换为最新正式版或列表中的任一 Beta 版。
 
 ```sh
 git fetch origin --tags
-bash scripts/release-sync-feeds.sh v0.1.1 --from-release
+python3 scripts/test-feeds.py
+python3 scripts/generate-feeds.py --subscriptions --tag v0.2.2-beta.2 --check
 ```
 
-恢复会从该 tag 取配置，下载已发布的真实 IPA 和清单，重新校验 IPA 的 SHA-256/大小/版本/build/最低系统/未签名状态，再将四份清单提交到最新 main。只要实际 GitHub latest 或 main 清单已有更高版本，就跳过旧版同步，避免回退。同步使用普通 push；main 并发前进时从新 main 重试，最多三次，不能写入会明确失败。保护分支若禁止机器人直接提交，需要管理员允许该发布流程写入 main。
+若 Release 已公开而订阅同步失败，运行 `bash scripts/release-sync-feeds.sh v0.2.2-beta.2 --from-release` 或在 release 工作流中选择 `recover_feeds_only`。脚本会重新下载并核验各版本的 IPA 和清单，确认无误后基于最新 main 提交。发布 Beta 时保留正式版更新清单。若有其他提交先推到 main，会重新计算订阅并重试，最多三次。
 
-上传失败可能留下未公开草稿。先检查草稿资产及失败日志；清理该草稿后才可重新运行完整发布，脚本不会自动覆盖任何已存在的草稿或公开 Release。
+若上传只留下草稿，请先检查附件和失败日志。脚本不会用草稿生成订阅，也不会覆盖已有发布包。

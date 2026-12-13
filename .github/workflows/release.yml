@@ -24,8 +24,22 @@ concurrency:
   queue: max
 
 jobs:
+  recover-feeds:
+    if: ${{ inputs.recover_feeds_only }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      # Use the current subscription rules even when repairing a historical tag.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - run: bash scripts/release-sync-feeds.sh "$RELEASE_TAG" --from-release
+
   verify-beta:
-    if: ${{ contains(inputs.tag || github.ref_name, '-beta.') }}
+    if: ${{ !inputs.recover_feeds_only && contains(inputs.tag || github.ref_name, '-beta.') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -47,14 +61,13 @@ jobs:
           python3 scripts/test-feeds.py
 
   release:
-    if: ${{ !contains(inputs.tag || github.ref_name, '-beta.') }}
+    if: ${{ !inputs.recover_feeds_only && !contains(inputs.tag || github.ref_name, '-beta.') }}
     # macos-latest still ships Xcode 26; iPhone Duo runs only apps built with the iOS 27.1+ SDK at full size.
     runs-on: xcode-27
     timeout-minutes: 40
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RECOVER_FEEDS_ONLY: ${{ inputs.recover_feeds_only || false }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,7 +88,6 @@ jobs:
           PY
           xcodebuild -version
       - name: Offline protocol, account, library and media tests
-        if: ${{ !inputs.recover_feeds_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -86,18 +98,11 @@ jobs:
           bash scripts/test-media.sh
           bash scripts/test-progressive.sh
       - name: Build unsigned device IPA and generate verified feeds
-        if: ${{ !inputs.recover_feeds_only }}
         run: bash scripts/release.sh "$RELEASE_TAG"
       - name: Publish immutable IPA, checksum, feeds and update manifest
-        if: ${{ !inputs.recover_feeds_only }}
         run: bash scripts/release-publish.sh "$RELEASE_TAG"
       - name: Synchronize stable feed URLs on main
-        run: |
-          if [[ "$RECOVER_FEEDS_ONLY" == "true" ]]; then
-            bash scripts/release-sync-feeds.sh "$RELEASE_TAG" --from-release
-          else
-            bash scripts/release-sync-feeds.sh "$RELEASE_TAG"
-          fi
+        run: bash scripts/release-sync-feeds.sh "$RELEASE_TAG"
       - name: Preserve build log on failure
         if: failure()
         uses: actions/upload-artifact@v4

@@ -214,7 +214,7 @@ final class UpdateService: ObservableObject {
                     guard case .ipa(let file) = try await transfer.run() else { throw UpdateError.invalidIPA }
                     do { try Task.checkCancellation() } catch { try? FileManager.default.removeItem(at: file); throw error }
                     guard ticket == self.generation else { try? FileManager.default.removeItem(at: file); return }
-                    let readable = self.directory.appendingPathComponent("Hongguo-iOS-\(manifest.version)-\(manifest.build)-unsigned.ipa")
+                    let readable = self.directory.appendingPathComponent(manifest.exportFilename)
                     do { try FileManager.default.moveItem(at: file, to: readable) }
                     catch { try? FileManager.default.removeItem(at: file); throw UpdateError.storage }
                     self.verifiedFile = readable; self.usedRoute = line; self.progress = 1; self.phase = .ready

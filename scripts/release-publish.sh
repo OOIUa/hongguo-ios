@@ -5,7 +5,7 @@ release_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$release_root"
 release_tag="${1:-}"
 if [[ -z "$release_tag" ]]; then
-  echo "Usage: scripts/release-publish.sh vX.Y.Z" >&2
+  echo "Usage: scripts/release-publish.sh vX.Y.Z[-beta.N]" >&2
   exit 2
 fi
 python3 scripts/generate-feeds.py --tag "$release_tag" --config-only >/dev/null
@@ -17,20 +17,20 @@ if [[ "$release_tag" == *-beta.* ]]; then
 fi
 python3 scripts/generate-feeds.py --tag "$release_tag" --output "$release_feeds" --check
 release_repo="$(python3 -c 'import json;print(json.load(open("Configuration/Release.json"))["repository"])')"
-release_version="$(python3 -c 'import json;print(json.load(open("Configuration/Release.json"))["version"])')"
+release_version="${release_tag#v}"
 release_ipa="dist/Hongguo-iOS-${release_version}-unsigned.ipa"
 release_source="dist/Hongguo-iOS-${release_version}-source.zip"
 python3 scripts/release-common.py require-missing "$release_repo" "$release_tag"
-python3 - <<'PY'
-import hashlib, json, zipfile
+python3 - "$release_version" <<'PY'
+import hashlib, json, sys, zipfile
 from pathlib import Path
 config = json.loads(Path('Configuration/Release.json').read_text())
 for suffix in ('unsigned.ipa', 'source.zip'):
-    item = Path(f"dist/Hongguo-iOS-{config['version']}-{suffix}")
+    item = Path(f"dist/Hongguo-iOS-{sys.argv[1]}-{suffix}")
     expected = hashlib.sha256(item.read_bytes()).hexdigest() + '  ' + item.name
     if item.with_name(item.name + '.sha256').read_text().strip() != expected:
         raise SystemExit('Release checksum file does not match ' + item.name)
-with zipfile.ZipFile(f"dist/Hongguo-iOS-{config['version']}-source.zip") as archive:
+with zipfile.ZipFile(f"dist/Hongguo-iOS-{sys.argv[1]}-source.zip") as archive:
     assert archive.testzip() is None, 'Source archive is corrupt'
     assert json.loads(archive.read('hongguo-ios/Configuration/Release.json')) == config, 'Source archive is for another version'
 sections = config.get('releaseNotesSections')
@@ -50,14 +50,10 @@ if [[ "$release_feeds" == distribution ]]; then
   python3 scripts/release-common.py latest-flag "$release_repo" "$release_tag" >/dev/null
 fi
 release_assets=("$release_ipa" "${release_ipa}.sha256" "$release_source" "${release_source}.sha256"
-  "$release_feeds/update.json" "$release_feeds/source.json" "$release_feeds/source-cn.json" "$release_feeds/source-cn-backup.json")
-release_uploads=("${release_assets[@]}")
-if [[ "$release_feeds" != distribution ]]; then
-  release_uploads[0]="$release_ipa#红果 iOS 测试版（无签名 iPhone IPA）"
-fi
+  "$release_feeds/update.json" "$release_feeds/source.json")
 gh release create "$release_tag" --repo "$release_repo" --draft "${release_flags[@]}" \
   --title "${release_tag}" --notes-file build/release-notes.md \
-  "${release_uploads[@]}"
+  "${release_assets[@]}"
 if [[ "$release_feeds" == distribution ]]; then
   release_latest="$(python3 scripts/release-common.py latest-flag "$release_repo" "$release_tag")"
   release_flags=("--latest=$release_latest")
@@ -77,3 +73,6 @@ if remote != local:
 PY
 fi
 gh release edit "$release_tag" --repo "$release_repo" --draft=false "${release_flags[@]}"
+if [[ "$release_tag" == *-beta.* ]]; then
+  bash scripts/release-sync-feeds.sh "$release_tag" --from-release
+fi

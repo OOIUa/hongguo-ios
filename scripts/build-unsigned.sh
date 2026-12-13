@@ -3,6 +3,11 @@ set -euo pipefail
 TASK_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$TASK_ROOT"
 mkdir -p build dist
+TASK_VERSION="$(/usr/bin/python3 -c 'import json; print(json.load(open("Configuration/Release.json"))["version"])')"
+if [[ -n "${1:-}" ]]; then
+    python3 scripts/generate-feeds.py --tag "$1" --config-only >/dev/null
+    TASK_VERSION="${1#v}"
+fi
 # iPhone Duo shows apps linked against an older SDK letterboxed at classic iPhone size on its inner display.
 TASK_MIN_SDK="$(/usr/bin/python3 -c 'import json; print(json.load(open("Configuration/Release.json"))["minimumBuildSDK"])')"
 TASK_SDK="$(/usr/bin/xcrun --sdk iphoneos --show-sdk-version)"
@@ -24,7 +29,6 @@ TASK_PACKAGE="$(mktemp -d "$TASK_ROOT/build/package.XXXXXX")"
 trap 'rm -rf "$TASK_PACKAGE"' EXIT
 mkdir -p "$TASK_PACKAGE/Payload"
 /usr/bin/ditto "$TASK_APP" "$TASK_PACKAGE/Payload/Hongguo.app"
-TASK_VERSION="$(/usr/bin/python3 -c 'import json; print(json.load(open("Configuration/Release.json"))["version"])')"
 TASK_IPA="$TASK_ROOT/dist/Hongguo-iOS-$TASK_VERSION-unsigned.ipa"
 TASK_ZIP_TMP="$TASK_PACKAGE/package.zip"
 (cd "$TASK_PACKAGE" && COPYFILE_DISABLE=1 /usr/bin/zip -qry "$TASK_ZIP_TMP" Payload)

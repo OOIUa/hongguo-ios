@@ -20,7 +20,13 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_ID = "com.ooiua.hongguo.ios"
 MIRRORS = {"gh-proxy": "https://gh-proxy.com/", "ghfast": "https://ghfast.top/"}
-GENERATED = ("update.json", "source.json", "source-cn.json", "source-cn-backup.json")
+GENERATED = ("update.json", "source.json")
+SOURCE_NAME = "红果独立版"
+
+
+def announcement(repository: str) -> str:
+    return (f"软件开源地址：https://github.com/{repository}，如在使用中遇到问题/建议需求，请提交issue，"
+            "本仓库不提供签名功能，请自行使用签名安装")
 
 
 class ValidationError(ValueError):
@@ -83,9 +89,14 @@ def inspect_macho(binary: bytes, expected_minimum: str) -> None:
     require(position == 32 + command_bytes and device_platform, "Missing/invalid device build-version command")
 
 
-def validate_ipa(path: Path, config: dict, *, use_codesign: bool = True) -> dict:
+def ipa_filename(config: dict, tag: str | None = None) -> str:
+    version = tag.removeprefix("v") if tag else config["version"]
+    return f"Hongguo-iOS-{version}-unsigned.ipa"
+
+
+def validate_ipa(path: Path, config: dict, *, tag: str | None = None, use_codesign: bool = True) -> dict:
     require(path.is_file(), "IPA file does not exist")
-    require(path.name == f"Hongguo-iOS-{config['version']}-unsigned.ipa", "IPA filename disagrees with release version")
+    require(path.name == ipa_filename(config, tag), "IPA filename disagrees with release version")
     require(path.stat().st_size > 0, "IPA is empty")
     try:
         with zipfile.ZipFile(path) as archive:
@@ -141,7 +152,7 @@ def make_documents(config: dict, actual: dict, published_at: str, tag: str | Non
     release_tag = tag or f"v{version}"
     beta = release_tag != f"v{version}"
     assets = f"https://github.com/{repository}/releases/download/{release_tag}/"
-    download = assets + f"Hongguo-iOS-{version}-unsigned.ipa"
+    download = assets + ipa_filename(config, release_tag)
     source_base = assets if beta else f"https://raw.githubusercontent.com/{repository}/main/distribution/"
     icon_url = f"https://raw.githubusercontent.com/{repository}/{release_tag}/distribution/icon.png"
     mirrors = {name: prefix + download for name, prefix in MIRRORS.items()}
@@ -151,25 +162,70 @@ def make_documents(config: dict, actual: dict, published_at: str, tag: str | Non
     if beta:
         update["channel"] = "beta"
     documents = {"update.json": update}
-    name_prefix = "红果 iOS 测试版" if beta else "红果 iOS"
-    app_name = "红果独立版（测试版）" if beta else "红果独立版"
+    app_name = f"{SOURCE_NAME}（测试版 {release_tag}）" if beta else SOURCE_NAME
     beta_notice = f"测试版 {release_tag}，供手动安装验证。\n" if beta else ""
     identifier = repository.lower().replace("/", ".") + (f".{release_tag}" if beta else "")
-    routes = [("source.json", "GitHub 直连", "", download),
-              ("source-cn.json", "国内加速", MIRRORS["gh-proxy"], mirrors["gh-proxy"]),
-              ("source-cn-backup.json", "国内备用加速", MIRRORS["ghfast"], mirrors["ghfast"])]
-    for name, title, proxy, address in routes:
-        icon = proxy + icon_url
-        app = {"name": app_name, "type": "1", "bundleIdentifier": BUNDLE_ID,
-               "version": version, "build": config["build"], "minimumOSVersion": config["minimumOSVersion"],
-               "versionDate": published_at, "versionDescription": beta_notice + "\n".join(config["releaseNotes"]) + "\n未签名 IPA，需使用本人的证书签名后安装。",
-               "lock": "0", "downloadURL": address, "isLanZouCloud": "0", "iconURL": icon,
-               "tintColor": "E8463F", "size": str(actual["size"]), "sha256": actual["sha256"]}
-        documents[name] = {"name": name_prefix + " · " + title,
-                           "message": beta_notice + "项目维护者发布的未签名 IPA；需要自行签名安装。" + ("加速服务由第三方提供。" if proxy else ""),
-                           "identifier": identifier + "." + name.removesuffix(".json"),
-                           "sourceURL": proxy + source_base + name, "sourceicon": icon, "apps": [app]}
+    app = {"name": app_name, "type": "1", "bundleIdentifier": BUNDLE_ID,
+           "version": release_tag[1:], "build": config["build"], "minimumOSVersion": config["minimumOSVersion"],
+           "versionDate": published_at, "versionDescription": beta_notice + "\n".join(config["releaseNotes"]) + "\n未签名 IPA，需使用本人的证书签名后安装。",
+           "lock": "0", "downloadURL": download, "isLanZouCloud": "0", "iconURL": icon_url,
+           "tintColor": "E8463F", "size": str(actual["size"]), "sha256": actual["sha256"]}
+    documents["source.json"] = {"name": SOURCE_NAME, "message": announcement(repository),
+                                "identifier": identifier + ".source", "sourceURL": source_base + "source.json",
+                                "sourceicon": icon_url, "apps": [app]}
     return documents
+
+
+def subscription_tags(stable: str, releases: list[dict]) -> list[str]:
+    """Keep the stable app first, then every public beta still awaiting a stable release."""
+    require(re.fullmatch(r"v\d+\.\d+\.\d+", stable) is not None, "Invalid stable tag")
+    base = tuple(map(int, stable[1:].split(".")))
+    pending = {}
+    for release in releases:
+        tag = release["tag_name"]
+        match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)-beta\.([1-9]\d*)", tag)
+        if not match or release["draft"] or not release["prerelease"]:
+            continue
+        order = tuple(map(int, match.groups()))
+        if order[:3] > base:
+            pending[tag] = order
+    return [stable, *sorted(pending, key=pending.get, reverse=True)]
+
+
+def published_documents(repository: str, tag: str) -> dict:
+    """Recheck the actual published IPA against its own tag, including its build and checksum."""
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        config_path = directory / "Release.json"
+        config_path.write_bytes(subprocess.check_output(["git", "show", f"refs/tags/{tag}:Configuration/Release.json"]))
+        config = read_config(config_path, tag)
+        require(config["repository"] == repository, "Repository mismatch: " + tag)
+        ipa = directory / ipa_filename(config, tag)
+        subprocess.run(["gh", "release", "download", tag, "--repo", repository, "--dir", temp,
+                        "--pattern", "update.json", "--pattern", ipa.name], check=True)
+        manifest = json.loads((directory / "update.json").read_text())
+        actual = validate_ipa(ipa, config, tag=tag)
+        documents = make_documents(config, actual, timestamp(manifest["publishedAt"]), tag)
+        require(documents["update.json"] == manifest, f"{tag} manifest disagrees with IPA or release config")
+        return documents
+
+
+def subscriptions(repository: str, expected_tag: str, output: Path, *, check: bool = False) -> None:
+    """Refresh only the public QNQ list. In-app updates retain the stable manifest."""
+    stable = json.loads((output / "update.json").read_text())
+    latest = json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/releases/latest"]))
+    require(latest["tag_name"] == "v" + stable["version"], "Synchronize the latest stable update.json first")
+    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
+                                               f"repos/{repository}/releases?per_page=100"]))
+    tags = subscription_tags(latest["tag_name"], [entry for page in pages for entry in page])
+    require(expected_tag in tags, "Release is not public or already superseded: " + expected_tag)
+    docs = published_documents(repository, tags[0])
+    require(docs["update.json"] == stable, "Stable update.json does not match the published package")
+    for tag in tags[1:]:
+        beta = published_documents(repository, tag)
+        docs["source.json"]["apps"].extend(beta["source.json"]["apps"])
+    write_documents(output, {"source.json": docs["source.json"]}, check)
+    print("Verified subscription entries:", ", ".join(tags))
 
 
 def generate(config_path: Path, ipa: Path, output: Path, *, tag: str | None = None, published_at: str | None = None,
@@ -182,12 +238,17 @@ def generate(config_path: Path, ipa: Path, output: Path, *, tag: str | None = No
         require(not resolved.is_relative_to(stable_output.resolve()) and
                 not any(parent.exists() and parent.samefile(stable_output) for parent in (resolved, *resolved.parents)),
                 "Beta feeds require a separate --output staging directory outside distribution")
-    actual = validate_ipa(ipa, config, use_codesign=use_codesign)
+    actual = validate_ipa(ipa, config, tag=tag, use_codesign=use_codesign)
     icon = (ROOT / "distribution" if beta else output) / "icon.png"
     require(icon.is_file() and icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), "distribution/icon.png must be a PNG")
     if check and published_at is None:
         published_at = json.loads((output / "update.json").read_text(encoding="utf-8"))["publishedAt"]
     documents = make_documents(config, actual, timestamp(published_at), tag)
+    write_documents(output, documents, check)
+    return actual
+
+
+def write_documents(output: Path, documents: dict, check: bool) -> None:
     if check:
         for name, expected in documents.items():
             require(json.loads((output / name).read_text(encoding="utf-8")) == expected, "Generated metadata differs from validated IPA/config: " + name)
@@ -199,7 +260,6 @@ def generate(config_path: Path, ipa: Path, output: Path, *, tag: str | None = No
                 (Path(staging) / name).write_text(data, encoding="utf-8")
             for name in documents:
                 os.replace(Path(staging) / name, output / name)
-    return actual
 
 
 def main() -> None:
@@ -211,17 +271,22 @@ def main() -> None:
     parser.add_argument("--published-at")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--config-only", action="store_true")
+    parser.add_argument("--subscriptions", action="store_true", help="Rebuild the shared source.json from public releases")
     args = parser.parse_args()
     try:
+        if args.subscriptions:
+            require(args.tag is not None, "Expected the tag being synchronized")
+            subscriptions(read_config(args.config)["repository"], args.tag, args.output or ROOT / "distribution", check=args.check)
+            return
         config = read_config(args.config, args.tag)
         if args.config_only:
             print(json.dumps(config, ensure_ascii=False)); return
         if args.tag is not None and args.tag != "v" + config["version"]:
             require(args.output is not None, "Beta feeds require an explicit --output staging directory")
-        ipa = args.ipa or ROOT / f"dist/Hongguo-iOS-{config['version']}-unsigned.ipa"
+        ipa = args.ipa or ROOT / "dist" / ipa_filename(config, args.tag)
         actual = generate(args.config, ipa, args.output or ROOT / "distribution", tag=args.tag, published_at=args.published_at, check=args.check)
         print(json.dumps(actual, ensure_ascii=False, indent=2))
-    except (ValidationError, ValueError, OSError) as error:
+    except (ValidationError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Feed validation failed: {error}\n")
 
 

@@ -3,11 +3,17 @@
 import hashlib
 import json
 import os
+import re
+import sys
 import zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
 version = json.loads((root / 'Configuration/Release.json').read_text())['version']
+if len(sys.argv) > 1:
+    if not re.fullmatch(r'v' + re.escape(version) + r'(?:-beta\.[1-9][0-9]*)?', sys.argv[1]):
+        sys.exit('Source tag must match Configuration/Release.json')
+    version = sys.argv[1][1:]
 output = root / f'dist/Hongguo-iOS-{version}-source.zip'
 output.parent.mkdir(exist_ok=True)
 excluded = {'build', 'dist', '.git', 'xcuserdata', '__pycache__', '.DS_Store', 'project.xcworkspace'}

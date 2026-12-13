@@ -72,16 +72,18 @@ class FeedTests(unittest.TestCase):
         self.assertNotIn("channel", update)
         self.assertTrue(report["unsigned"])
         direct = "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.1/Hongguo-iOS-0.1.1-unsigned.ipa"
-        for filename, prefix in [("source.json", ""), ("source-cn.json", "https://gh-proxy.com/"), ("source-cn-backup.json", "https://ghfast.top/")]:
-            source = json.loads((self.output / filename).read_text())
-            app = source["apps"][0]
-            self.assertEqual(app["downloadURL"], prefix + direct)
-            self.assertEqual(source["sourceURL"], prefix + "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/" + filename)
-            self.assertEqual(app["iconURL"], prefix + "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.1/distribution/icon.png")
-            for key in ("version", "build", "minimumOSVersion", "sha256"):
-                self.assertEqual(app[key], update[key])
-            self.assertEqual(int(app["size"]), update["size"])
-            self.assertEqual(app["versionDate"], update["publishedAt"])
+        self.assertEqual({file.name for file in self.output.glob("*.json")}, {"source.json", "update.json"})
+        source = json.loads((self.output / "source.json").read_text())
+        self.assertEqual(source["name"], "红果独立版")
+        self.assertEqual(source["message"], "软件开源地址：https://github.com/OOIUa/hongguo-ios，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装")
+        app = source["apps"][0]
+        self.assertEqual(app["downloadURL"], direct)
+        self.assertEqual(source["sourceURL"], "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json")
+        self.assertEqual(app["iconURL"], "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.1/distribution/icon.png")
+        for key in ("version", "build", "minimumOSVersion", "sha256"):
+            self.assertEqual(app[key], update[key])
+        self.assertEqual(int(app["size"]), update["size"])
+        self.assertEqual(app["versionDate"], update["publishedAt"])
         self.generate(check=True)
 
     def test_beta_release_attachments_and_mirrors(self):
@@ -94,6 +96,9 @@ class FeedTests(unittest.TestCase):
         icon = f"https://raw.githubusercontent.com/OOIUa/hongguo-ios/{tag}/distribution/icon.png"
         with mock.patch.object(feeds, "ROOT", self.root):
             options = {"tag": tag, "use_codesign": False}
+            with self.assertRaisesRegex(feeds.ValidationError, "filename"):
+                feeds.generate(self.config_path, self.ipa, staging, **options)
+            self.ipa = self.ipa.rename(self.root / "Hongguo-iOS-0.1.1-beta.2-unsigned.ipa")
             feeds.generate(self.config_path, self.ipa, staging, **options)
             feeds.generate(self.config_path, self.ipa, staging, check=True, **options)
             self.assertEqual(set(feeds.GENERATED), {path.name for path in staging.iterdir()})
@@ -105,28 +110,76 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(update["size"], self.ipa.stat().st_size)
             self.assertEqual(update["downloadURL"], assets + self.ipa.name)
             self.assertEqual(update["mirrors"], {key: prefix + update["downloadURL"] for key, prefix in feeds.MIRRORS.items()})
-            for name, prefix in [("source.json", ""), ("source-cn.json", feeds.MIRRORS["gh-proxy"]),
-                                 ("source-cn-backup.json", feeds.MIRRORS["ghfast"])]:
-                source = json.loads((staging / name).read_text())
-                app, = source["apps"]
-                self.assertIn("测试版", source["name"])
-                self.assertIn(tag, source["message"])
-                self.assertIn("beta", source["identifier"])
-                self.assertNotEqual(source["identifier"], json.loads(stable_bytes[name])["identifier"])
-                self.assertIn("测试版", app["name"])
-                self.assertIn(tag, app["versionDescription"])
-                self.assertEqual(source["sourceURL"], prefix + assets + name)
-                self.assertEqual(app["downloadURL"], prefix + update["downloadURL"])
-                self.assertEqual(source["sourceicon"], prefix + icon)
-                self.assertEqual(app["iconURL"], prefix + icon)
-                self.assertEqual(app["bundleIdentifier"], feeds.BUNDLE_ID)
-                self.assertEqual(app["size"], str(update["size"]))
-                for key in ("version", "build", "minimumOSVersion", "sha256"):
-                    self.assertEqual(app[key], update[key])
-            (staging / "source-cn.json").write_bytes(stable_bytes["source-cn.json"])
+            source = json.loads((staging / "source.json").read_text())
+            app, = source["apps"]
+            self.assertEqual(source["name"], "红果独立版")
+            self.assertEqual(source["message"], feeds.announcement(self.config["repository"]))
+            self.assertNotEqual(source["identifier"], json.loads(stable_bytes["source.json"])["identifier"])
+            self.assertIn(tag, app["name"])
+            self.assertIn(tag, app["versionDescription"])
+            self.assertEqual(source["sourceURL"], assets + "source.json")
+            self.assertEqual(app["downloadURL"], update["downloadURL"])
+            self.assertEqual(source["sourceicon"], icon)
+            self.assertEqual(app["iconURL"], icon)
+            self.assertEqual(app["bundleIdentifier"], feeds.BUNDLE_ID)
+            self.assertEqual(app["size"], str(update["size"]))
+            self.assertEqual(app["version"], "0.1.1-beta.2")
+            for key in ("build", "minimumOSVersion", "sha256"):
+                self.assertEqual(app[key], update[key])
+            (staging / "source.json").write_bytes(stable_bytes["source.json"])
             with self.assertRaises(feeds.ValidationError):
                 feeds.generate(self.config_path, self.ipa, staging, check=True, **options)
             self.assertEqual(stable_bytes, {name: (self.output / name).read_bytes() for name in feeds.GENERATED})
+
+    def test_keep_all_public_betas_until_their_stable_version(self):
+        releases = [{"tag_name": tag, "draft": False, "prerelease": True}
+                    for tag in ("v0.1.1-beta.3", "v0.1.2-beta.2", "v0.1.2-beta.10",
+                                "v0.1.2-beta.2", "v0.1.3-beta.1", "v0.1.2-rc.1", "v0.1.2-beta.0")]
+        releases.extend([{"tag_name": "v0.1.4-beta.1", "draft": True, "prerelease": True},
+                         {"tag_name": "v0.1.4-beta.2", "draft": False, "prerelease": False}])
+        self.assertEqual(feeds.subscription_tags("v0.1.1", releases),
+                         ["v0.1.1", "v0.1.3-beta.1", "v0.1.2-beta.10", "v0.1.2-beta.2"])
+        self.assertEqual(feeds.subscription_tags("v0.1.2", releases), ["v0.1.2", "v0.1.3-beta.1"])
+        self.assertEqual(feeds.subscription_tags("v0.1.3", releases), ["v0.1.3"])
+
+    def test_public_subscription_preserves_stable_and_verifies_all_builds(self):
+        self.package()
+        self.generate()
+        repository = self.config["repository"]
+        stable_file = self.output / "update.json"
+        stable_bytes = stable_file.read_bytes()
+        source = self.output / "source.json"
+        stable = {name: json.loads((self.output / name).read_text()) for name in feeds.GENERATED}
+        tags = ["v0.1.2-beta.1", "v0.1.2-beta.2"]
+        docs = {"v0.1.1": stable}
+        for number, tag in enumerate(tags, start=1):
+            config = dict(self.config, version="0.1.2", build=2+number)
+            docs[tag] = feeds.make_documents(config, {"sha256": str(number)*64, "size": number*1024},
+                                              stable["update.json"]["publishedAt"], tag)
+        latest = json.dumps({"tag_name": "v0.1.1"})
+        pages = json.dumps([[{"tag_name": tag, "draft": False, "prerelease": True}] for tag in tags])
+
+        def sync(expected=tags[1], check=False):
+            with mock.patch.object(feeds.subprocess, "check_output", side_effect=[latest, pages]), \
+                 mock.patch.object(feeds, "published_documents", side_effect=lambda repo, tag: json.loads(json.dumps(docs[tag]))):
+                feeds.subscriptions(repository, expected, self.output, check=check)
+
+        sync()
+        sync(check=True)
+        apps = json.loads(source.read_text())["apps"]
+        self.assertEqual([app["build"] for app in apps], [2, 4, 3])
+        self.assertEqual([app["version"] for app in apps], ["0.1.1", "0.1.2-beta.2", "0.1.2-beta.1"])
+        for app, tag in zip(apps, ["v0.1.1", *reversed(tags)]):
+            for key in ("downloadURL", "sha256"):
+                self.assertEqual(app[key], docs[tag]["update.json"][key])
+        self.assertEqual(stable_file.read_bytes(), stable_bytes)
+        before = source.read_bytes()
+        with self.assertRaises(feeds.ValidationError):
+            sync("v0.1.2-beta.3")
+        docs["v0.1.1"]["update.json"]["build"] += 1
+        with self.assertRaises(feeds.ValidationError):
+            sync()
+        self.assertEqual(source.read_bytes(), before)
 
     def test_beta_requires_exact_tag_and_separate_staging(self):
         for tag in ("v0.1.1-beta.0", "v0.1.1-beta.01", "v0.1.1-beta", "v0.1.2-beta.1", "v0.1.1-beta.1\n", "v0.1.1-rc.1"):
@@ -175,7 +228,7 @@ class FeedTests(unittest.TestCase):
 
     def test_source_tampering_fails_check_without_changing_files(self):
         self.package(); self.generate()
-        path = self.output / "source-cn.json"
+        path = self.output / "source.json"
         tampered = json.loads(path.read_text())
         tampered["apps"][0]["sha256"] = "0" * 64
         path.write_text(json.dumps(tampered))

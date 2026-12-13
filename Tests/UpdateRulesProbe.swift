@@ -23,6 +23,7 @@ import CryptoKit
         }
         let manifest = try decode()
         try check(manifest.build == 2 && manifest.version == "0.2.0", "valid manifest")
+        try check(manifest.exportFilename == "Hongguo-iOS-0.2.0-2-unsigned.ipa", "stable export retains build")
         try check(UpdateRules.compareVersions("1.10.0", "1.9.9") == .orderedDescending, "numeric version components")
         try check(UpdateRules.compareVersions("1.2", "1.2.0.0") == .orderedSame, "zero-padded components")
         try check(UpdateRules.isNewer(version:"1.2.0",build:3,currentVersion:"1.2",currentBuild:2), "same version newer build")
@@ -56,8 +57,11 @@ import CryptoKit
         try check(manifest.assetURL(for:.ghfast).absoluteString == "https://ghfast.top/" + asset, "ghfast asset route")
         try check(manifest.assetURL(for:.ghMonlor).absoluteString == "https://gh.monlor.com/" + asset, "gh.monlor asset route")
         try check(UpdateRoute.automatic.candidates == [.github,.ghProxy,.ghfast,.ghMonlor] && UpdateRoute.ghfast.candidates == [.ghfast], "fallback order and manual route")
-        try check(UpdateRoute.ghProxy.sourceURL.absoluteString.hasSuffix("/distribution/source-cn.json"), "primary proxy source")
-        try check(UpdateRoute.ghfast.sourceURL.absoluteString.hasSuffix("/distribution/source-cn-backup.json"), "backup proxy source")
+        let distribution = "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/"
+        for route in UpdateRoute.allCases {
+            try check(route.sourceURL.absoluteString == route.prefix + distribution + "source.json", "shared source \(route)")
+            try check(route.manifestURL.absoluteString == route.prefix + distribution + "update.json", "stable manifest \(route)")
+        }
         try check(UpdateRules.validBetaTag("v0.2.1-beta.1") && !UpdateRules.validBetaTag("v0.2.1") && !UpdateRules.validBetaTag("v0.2.1-beta.0") && !UpdateRules.validBetaTag("v0.2.1-beta.1/../x"), "beta tag validation")
         try check(UpdateRules.betaReleaseListRoutes(for: .automatic).map(\.route) == [.github, .ghProxy], "beta API routes")
         try check(UpdateRules.betaReleaseListRoutes(for: .ghMonlor).map(\.route) == [.github, .ghProxy], "beta API fallback for asset-only proxy")
@@ -76,6 +80,18 @@ import CryptoKit
         ]) { _, r in r })
         let decodedBeta = try UpdateRules.decode(betaManifestData, expectedTag: "v0.2.1-beta.2")
         try check(decodedBeta.isBeta && decodedBeta.build == 5, "beta manifest with matching tag")
+        let betaFilename = "Hongguo-iOS-0.2.1-beta.2-unsigned.ipa"
+        try check(decodedBeta.exportFilename == betaFilename, "legacy beta name exports with beta number")
+        let namedAsset = decodedBeta.officialURL.deletingLastPathComponent().appendingPathComponent(betaFilename).absoluteString
+        let namedData = try JSONSerialization.data(withJSONObject: base.merging([
+            "version": "0.2.1", "build": 5, "downloadURL": namedAsset, "channel": "beta",
+            "mirrors": ["gh-proxy": "https://gh-proxy.com/" + namedAsset, "ghfast": "https://ghfast.top/" + namedAsset],
+        ]) { _, r in r })
+        let namedBeta = try UpdateRules.decode(namedData, expectedTag: "v0.2.1-beta.2")
+        try check(namedBeta.exportFilename == betaFilename, "numbered beta filename preserved")
+        for route in UpdateRoute.concreteRoutes {
+            try check(namedBeta.assetURL(for: route).absoluteString == route.prefix + namedAsset, "numbered beta route \(route)")
+        }
         do { _ = try UpdateRules.decode(betaManifestData, expectedTag: "v0.2.1-beta.1"); throw NSError(domain: "expected-tag-mismatch", code: 4) }
         catch UpdateError.invalidAddress { count += 1 }
         let betaURL = UpdateRules.betaManifestURL(tag: "v0.2.1-beta.2", route: .ghMonlor)!
