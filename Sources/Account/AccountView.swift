@@ -260,8 +260,8 @@ struct AccountPosterLists: View {
 }
 
 enum ReservationChange {
-    case reserve(RelatedWork, owner: UUID)
-    case cancel(Drama, owner: UUID)
+    case reserve(RelatedWork, owner: UUID, source: AccountRules.ReservationSource = .standard)
+    case cancel(Drama, owner: UUID, source: AccountRules.ReservationSource = .standard)
 
     var title: String {
         switch self {
@@ -272,10 +272,10 @@ enum ReservationChange {
 
     var confirmationMessage: String {
         switch self {
-        case .reserve(let work, _):
+        case .reserve(let work, _, _):
             let release = work.releaseText.isEmpty ? "" : "（\(work.releaseText)）"
             return "将在红果账号中预约《\(work.drama.title)》\(release)，可在我的预约查看。"
-        case .cancel(let drama, _):
+        case .cancel(let drama, _, _):
             return "将在红果账号中取消《\(drama.title)》的预约。"
         }
     }
@@ -287,11 +287,11 @@ extension View {
         alert(change.wrappedValue?.title ?? "预约", isPresented: Binding(get: { change.wrappedValue != nil },
               set: { if !$0 { change.wrappedValue = nil } }), presenting: change.wrappedValue) { action in
             switch action {
-            case .reserve(let work, let owner):
-                Button("预约") { Task { await account.reserve(work, expectedOwner: owner) } }
+            case .reserve(let work, let owner, let source):
+                Button("预约") { Task { await account.reserve(work, expectedOwner: owner, source: source) } }
                 Button("取消", role: .cancel) { }
-            case .cancel(let drama, let owner):
-                Button("取消预约", role: .destructive) { Task { await account.cancelReservation(drama.id, expectedOwner: owner) } }
+            case .cancel(let drama, let owner, let source):
+                Button("取消预约", role: .destructive) { Task { await account.cancelReservation(drama.id, expectedOwner: owner, source: source) } }
                 Button("保留预约", role: .cancel) { }
             }
         } message: { action in

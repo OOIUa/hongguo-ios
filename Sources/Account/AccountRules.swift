@@ -19,6 +19,7 @@ struct CloudReservation: Identifiable, Codable {
     var publishAt: Int64?
     /// The list item's write identifier can differ from the playable drama ID.
     var itemID: String? = nil
+    var itemType: Int? = nil
 
     func matches(_ id: String) -> Bool {
         let lookupID = Self.unprefixed(id)
@@ -29,14 +30,22 @@ struct CloudReservation: Identifiable, Codable {
         id.hasPrefix("reservation:") ? String(id.dropFirst("reservation:".count)) : id
     }
 
+    struct CancellationTarget {
+        let itemID: String
+        let online: Bool
+        let displayID: String
+        let isShortPlayCandidate: Bool
+    }
+
     /// Preserve a cached wire ID when the same reservation moves into the online category.
-    static func cancellationTarget(_ id: String, cached: [Self], fresh: [Self]) -> (itemID: String, online: Bool, displayID: String)? {
+    static func cancellationTarget(_ id: String, cached: [Self], fresh: [Self]) -> CancellationTarget? {
         let cachedIDs = Set(cached.filter { $0.matches(id) }.compactMap(\.itemID))
         let candidates = fresh.filter { $0.matches(id) || ($0.itemID.map(cachedIDs.contains) ?? false) }
         guard let first = candidates.first, let itemID = first.itemID,
               cachedIDs.isEmpty || cachedIDs == [itemID],
               candidates.allSatisfy({ $0.itemID == itemID }) else { return nil }
-        return (itemID, first.online, first.id)
+        let shortPlay = candidates.allSatisfy { !$0.online && ($0.itemType == nil || $0.itemType == 1) }
+        return CancellationTarget(itemID: itemID, online: first.online, displayID: first.id, isShortPlayCandidate: shortPlay)
     }
 }
 
@@ -157,6 +166,61 @@ enum AccountRules {
         return result.enumerated().sorted { $0.element.at != $1.element.at ? $0.element.at > $1.element.at : $0.offset < $1.offset }.map(\.element.id)
     }
 
+    struct WriteRequest {
+        let path: String
+        let body: Data
+        let gzip: Bool
+    }
+
+    static func favoriteWrite(id: String, add: Bool, modifiedAt: Int64) throws -> WriteRequest {
+        var entry: [String: Any] = [
+            "book_id": id, "book_type": 2, "modify_time": modifiedAt, "video_shelf_operate_type": add ? 0 : 1,
+        ]
+        if !add { entry["group_name"] = "" }
+        var body: [String: Any] = ["is_cancelled": false, "update_bookshelf_video_list": [entry]]
+        if add {
+            body["shark_extra"] = [
+                "enter_from": "RootView", "previous_page": "", "page_list": "RootView",
+                "is_active_behavior": "true", "inactive_type": "0",
+            ]
+        }
+        return try WriteRequest(path: "/reading/bookapi/bookshelf/video/update/v", body: ProtocolJSON.data(body), gzip: true)
+    }
+
+    enum ReservationSource {
+        case standard, shortPlayCalendar
+
+        static func calendar(tags: [String]) -> Self {
+            // The mixed upcoming board puts the format first. Genre tags alone do not identify a live-action drama.
+            guard tags.first == "真人剧" else { return .standard }
+            let otherTypes = ["漫剧", "漫画", "动漫", "动画", "AI", "合集"]
+            let excluded = tags.contains { tag in otherTypes.contains { tag.uppercased().contains($0) } }
+            return excluded ? .standard : .shortPlayCalendar
+        }
+    }
+
+    /// Select one write before submitting. Never follow a refused or uncertain write with a different endpoint.
+    static func reservationWrite(id: String, source: ReservationSource,
+                                 cancelling target: CloudReservation.CancellationTarget? = nil) throws -> WriteRequest {
+        let numeric = Int64(id).flatMap { $0 > 0 && (source == .standard || String($0) == id) ? $0 : nil }
+        if let target, source != .shortPlayCalendar || !target.isShortPlayCandidate || target.itemID != id || numeric == nil {
+            let body = try reservationDeleteBody(itemID: target.itemID, online: target.online)
+            return WriteRequest(path: reservationDeletePath, body: body, gzip: false)
+        }
+        guard let itemID = numeric else { throw HGError.message("无法识别这条预约") }
+        switch source {
+        case .shortPlayCalendar:
+            let body: [String: Any] = [
+                "item_id": itemID, "item_type": 1, "op_type": target == nil ? 1 : 2, "wish_list_all_del": 0,
+                "shark_param": ["enter_from": "NewDramaCalendarView", "previous_page": "", "page_list": "NewDramaCalendarView"],
+            ]
+            return try WriteRequest(path: "/reading/bookapi/search/uncover_subscribe/v", body: ProtocolJSON.data(body), gzip: true)
+        case .standard:
+            let body: [String: Any] = ["item_id": itemID, "item_type": 3, "op_type": 1, "subscribe_source": 0]
+            return try WriteRequest(path: "/reading/bookapi/search/uncover_subscribe/v1/", body: ProtocolJSON.data(body), gzip: true)
+        }
+    }
+
     /// A non-zero business code is a definite refusal of the write, not an unknown outcome (Android issue #7).
     static func reserveRefusal(code: Int) -> String {
         code == 101144 ? "红果风控拒绝了本次预约（错误码 101144），未写入账号；可稍后重试或在官方 App 预约"
@@ -167,6 +231,11 @@ enum AccountRules {
         if let value = raw as? String { return businessID(value) }
         if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
         return ProtocolJSON.identifier(raw)
+    }
+
+    static func reservationItemID(in row: [String: Any]) -> String? {
+        let exact = (row["item_id_str"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return businessID(exact) ?? reservationItemID(row["item_id"])
     }
 
     static let reservationDeletePath = "/reading/user/subscribe/delete/v0/"

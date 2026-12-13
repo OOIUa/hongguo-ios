@@ -15,8 +15,73 @@ struct AccountRulesSelfTest {
         try check((try? shelf(#"{"code":0,"data":{"video_shelf_info":[{"series_id":"bad"}]}}"#)) == nil, "light-shelf-bad-rows-rejected")
         try check(AccountRules.reserveRefusal(code: 101144).contains("风控") && AccountRules.reserveRefusal(code: 4).contains("错误码 4"), "reserve-refusal-text")
         let reservationID = "7702763145030290457"
+        let modifiedAt: Int64 = 1_798_000_000_123
+        for add in [true, false] {
+            let write = try AccountRules.favoriteWrite(id: reservationID, add: add, modifiedAt: modifiedAt)
+            let body = try ProtocolJSON.object(write.body)
+            let entries = body["update_bookshelf_video_list"] as? [[String: Any]]
+            let entry = entries?.first ?? [:]
+            try check(write.path == "/reading/bookapi/bookshelf/video/update/v" && write.gzip, "favorite-post-gzip")
+            try check(body["is_cancelled"] as? Bool == false && entries?.count == 1 &&
+                      entry["book_id"] as? String == reservationID && entry["book_type"] as? Int == 2 &&
+                      entry["modify_time"] as? Int64 == modifiedAt &&
+                      entry["video_shelf_operate_type"] as? Int == (add ? 0 : 1), "favorite-write-fields")
+            if add {
+                let context = body["shark_extra"] as? [String: String]
+                try check(entry["group_name"] == nil && context?["enter_from"] == "RootView" &&
+                          context?["is_active_behavior"] == "true", "favorite-add-context")
+            } else {
+                try check(entry["group_name"] as? String == "" && body["shark_extra"] == nil, "favorite-remove-no-context")
+            }
+        }
+        let calendar = AccountRules.ReservationSource.calendar(tags: ["真人剧", "都市", "甜宠"])
+        let cardDrama = Drama(id: reservationID, title: "待播", coverURL: "", summary: "", episodeCount: 0)
+        func cancellation(_ source: AccountRules.ReservationSource, itemID: String = reservationID,
+                          online: Bool = false, itemType: Int? = nil) throws -> AccountRules.WriteRequest {
+            let item = CloudReservation(drama: cardDrama, online: online, publishText: "", itemID: itemID, itemType: itemType)
+            guard let target = CloudReservation.cancellationTarget(cardDrama.id, cached: [], fresh: [item]) else {
+                throw HGError.message("FAIL reservation-target")
+            }
+            return try AccountRules.reservationWrite(id: cardDrama.id, source: source, cancelling: target)
+        }
+        let reserve = try AccountRules.reservationWrite(id: reservationID, source: calendar)
+        let cancel = try cancellation(calendar, itemType: 1)
+        for (write, operation) in [(reserve, 1), (cancel, 2)] {
+            // ProtocolJSON.object deliberately quotes long integers, so inspect the outbound JSON directly.
+            let body = try JSONSerialization.jsonObject(with: write.body) as? [String: Any] ?? [:]
+            let context = body["shark_param"] as? [String: String]
+            try check(write.path == "/reading/bookapi/search/uncover_subscribe/v" && write.gzip, "calendar-reservation-post-gzip")
+            try check(Set(body.keys) == ["item_id", "item_type", "op_type", "wish_list_all_del", "shark_param"] &&
+                      body["item_id"] as? Int64 == Int64(reservationID) && body["item_type"] as? Int == 1 &&
+                      body["op_type"] as? Int == operation && body["wish_list_all_del"] as? Int == 0 &&
+                      context?["enter_from"] == "NewDramaCalendarView", "calendar-reservation-numeric-id-and-operation")
+        }
+        let unconfirmedTags = [[], ["都市", "甜宠"], ["都市", "真人剧"], ["漫剧"], ["AI剧"], ["真人剧", "AI 剧"],
+                               ["真人剧", "动画"], ["真人剧", "合集"]]
+        for tags in unconfirmedTags {
+            try check(AccountRules.ReservationSource.calendar(tags: tags) == .standard, "other-calendar-types")
+        }
+        let related = try AccountRules.reservationWrite(id: reservationID, source: .standard)
+        let relatedBody = try ProtocolJSON.object(related.body)
+        try check(related.path == "/reading/bookapi/search/uncover_subscribe/v1/" && related.gzip &&
+                  relatedBody["item_type"] as? Int == 3 && relatedBody["subscribe_source"] as? Int == 0, "related-work-unchanged")
+        for write in try [cancellation(.standard), cancellation(calendar, online: true), cancellation(calendar, itemType: 14),
+                          cancellation(calendar, itemID: "opaque-item"), cancellation(calendar, itemID: "123")] {
+            try check(write.path == AccountRules.reservationDeletePath && !write.gzip, "reservation-list-delete-for-other-targets")
+        }
+        for invalid in ["0", "-1", "opaque-item", "00123", "9223372036854775808"] {
+            try check((try? AccountRules.reservationWrite(id: invalid, source: calendar)) == nil, "calendar-reservation-invalid-id")
+        }
         let rawReservation = try ProtocolJSON.object(Data(#"{"item_id":7702763145030290457}"#.utf8))
-        try check(AccountRules.reservationItemID(rawReservation["item_id"]) == reservationID, "reservation-preserves-large-list-id")
+        try check(AccountRules.reservationItemID(in: rawReservation) == reservationID, "reservation-preserves-large-list-id")
+        let preciseRow = try ProtocolJSON.object(Data(#"{"item_id":7702763145030290000,"item_id_str":"7702763145030290457"}"#.utf8))
+        try check(AccountRules.reservationItemID(in: preciseRow) == reservationID, "reservation-prefers-exact-string-id")
+        try check(AccountRules.reservationItemID(in: ["item_id_str": "  item-Aa01  "]) == "item-Aa01", "reservation-string-id-only")
+        for invalid in ["", "  ", "null", "0", "invalid id", 123, true, NSNull()] as [Any] {
+            try check(AccountRules.reservationItemID(in: ["item_id_str": invalid, "item_id": 701]) == "701",
+                      "reservation-invalid-string-id-falls-back")
+        }
+        try check(AccountRules.reservationItemID(in: ["item_id_str": "0", "item_id": true]) == nil, "reservation-no-valid-id")
         try check(AccountRules.reservationItemID("item-Aa01") == "item-Aa01", "reservation-preserves-opaque-list-id")
         try check(AccountRules.reservationItemID(NSNumber(value: true)) == nil, "reservation-rejects-bool-id")
         try check(AccountRules.reservationDeletePath == "/reading/user/subscribe/delete/v0/", "reservation-delete-endpoint")
@@ -115,6 +180,6 @@ struct AccountRulesSelfTest {
         let accountStats = AccountRules.stats(["data":["follow_user_num":1,"fans_num":2,"recv_digg_num":3]])
         try check(accountStats.follows == 1 && accountStats.fans == 2 && accountStats.likes == 3, "stats-parsed")
         try check(AccountRules.stats(["data":[:]]).follows == nil, "stats-missing")
-        print("PASS account rules, reservation deletion and pagination")
+        print("PASS account rules, favorite writes, reservation card and list writes, pagination")
     }
 }

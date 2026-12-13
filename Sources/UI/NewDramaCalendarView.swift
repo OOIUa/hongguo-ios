@@ -405,8 +405,9 @@ struct NewDramaCalendarView: View {
                         Spacer(minLength: 4)
                         if account.authenticated {
                             Button {
+                                let source = AccountRules.ReservationSource.calendar(tags: entry.tags)
                                 if reserved {
-                                    reservationChange = .cancel(entry.drama, owner: account.playbackToken)
+                                    reservationChange = .cancel(entry.drama, owner: account.playbackToken, source: source)
                                 } else {
                                     reservationChange = .reserve(RelatedWork(
                                         drama: entry.drama,
@@ -414,7 +415,7 @@ struct NewDramaCalendarView: View {
                                         upcoming: true,
                                         seasonNumber: 0,
                                         releaseText: entry.expectedPublishText
-                                    ), owner: account.playbackToken)
+                                    ), owner: account.playbackToken, source: source)
                                 }
                             } label: {
                                 Text(reserved ? "取消预约" : "预约")

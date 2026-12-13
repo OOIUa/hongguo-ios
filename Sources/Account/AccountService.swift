@@ -479,21 +479,21 @@ final class AccountService: ObservableObject {
     func isReserved(_ id: String) -> Bool { reservations.contains { $0.matches(id) } }
 
     /// Reserves an upcoming work. The write is followed by a separate read, because code 0 only acknowledges it; a failure is never retried.
-    func reserve(_ work: RelatedWork, expectedOwner: UUID) async {
+    func reserve(_ work: RelatedWork, expectedOwner: UUID, source: AccountRules.ReservationSource) async {
         guard expectedOwner == generation, authenticated, let candidate = credentials,
-              !busy, work.upcoming, let itemID = Int64(work.id), itemID > 0 else { return }
+              !busy, work.upcoming else { return }
         let ticket = generation; busy = true; message = nil
         defer { if ticket == generation { busy = false } }
         var submitted = false
         var acknowledged = false
         do {
+            let write = try AccountRules.reservationWrite(id: work.id, source: source)
             let before = try await allReservations(candidate)
             guard ticket == generation else { return }
             reservations = before
             if isReserved(work.id) { message = "已在云端预约"; return }
             submitted = true
-            _ = try await appJSON(candidate, path: "/reading/bookapi/search/uncover_subscribe/v1/",
-                                  body: ProtocolJSON.data(["item_id":itemID,"item_type":3,"op_type":1,"subscribe_source":0]), gzip: true)
+            _ = try await appJSON(candidate, write: write)
             guard ticket == generation else { return }
             acknowledged = true
             let after = try await allReservations(candidate)
@@ -510,7 +510,7 @@ final class AccountService: ObservableObject {
     }
 
     /// Resolves the fresh list item and category before sending one delete.
-    func cancelReservation(_ id: String, expectedOwner: UUID) async {
+    func cancelReservation(_ id: String, expectedOwner: UUID, source: AccountRules.ReservationSource) async {
         guard expectedOwner == generation, authenticated, let candidate = credentials, !busy else { return }
         let ticket = generation
         busy = true; message = nil
@@ -526,9 +526,9 @@ final class AccountService: ObservableObject {
             }
             reservations = before
             try? persist()
-            let body = try AccountRules.reservationDeleteBody(itemID: target.itemID, online: target.online)
+            let write = try AccountRules.reservationWrite(id: id, source: source, cancelling: target)
             submitted = true
-            let (reply, _) = try await appJSON(candidate, path: AccountRules.reservationDeletePath, body: body)
+            let (reply, _) = try await appJSON(candidate, write: write)
             guard ticket == generation else { return }
             acknowledged = true
             if try AccountRules.reservationDeleteRejected(reply) {
@@ -585,13 +585,10 @@ final class AccountService: ObservableObject {
                 message = add ? "已收藏" : "已取消收藏"
                 return
             }
-            var entry: [String: Any] = ["book_id": drama.id, "book_type": 2, "modify_time": Int64(Date().timeIntervalSince1970 * 1000), "video_shelf_operate_type": add ? 0 : 1]
-            if !add { entry["group_name"] = "" }
-            var body: [String: Any] = ["is_cancelled": false, "update_bookshelf_video_list": [entry]]
-            if add { body["shark_extra"] = ["enter_from": "MainFragmentActivity", "previous_page": "", "page_list": "MainFragmentActivity", "is_active_behavior": "true", "inactive_type": "0"] }
+            let write = try AccountRules.favoriteWrite(id: drama.id, add: add, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000))
             submitted = true
             pendingFavorites.insert(drama.id)
-            _ = try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/update/v1/", body: ProtocolJSON.data(body))
+            _ = try await appJSON(candidate, write: write)
             acknowledged = true
             var confirmed = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
             guard ticket == generation else { return }
@@ -664,6 +661,10 @@ final class AccountService: ObservableObject {
         guard ProtocolJSON.text(reply["message"]) == "success" else { throw AccountFailure(expired: [13,1003].contains(code), code: code) }
         guard AccountRules.websiteAuthenticated(reply) else { throw HGError.message("官网尚未确认登录，请先在官方页面完成验证") }
         return (AccountRules.avatarURL(data), AccountRules.displayName(data))
+    }
+
+    private func appJSON(_ candidate: AccountCredentials, write: AccountRules.WriteRequest) async throws -> ([String:Any], HTTPURLResponse) {
+        try await appJSON(candidate, path: write.path, body: write.body, gzip: write.gzip)
     }
 
     private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false) async throws -> ([String:Any], HTTPURLResponse) {
@@ -839,7 +840,7 @@ final class AccountService: ObservableObject {
             for value in rows {
                 let row = ProtocolJSON.dictionary(value)
                 let video = ProtocolJSON.dictionary(row["subscribe_data"] ?? row["video_data"] ?? row)
-                let itemID = AccountRules.reservationItemID(row["item_id"])
+                let itemID = AccountRules.reservationItemID(in: row)
                 if requireComplete && itemID == nil { throw HGError.message("预约条目标识发生变化") }
                 var item = drama(row: row, video: video)
                 if item == nil, let itemID {
@@ -862,7 +863,9 @@ final class AccountService: ObservableObject {
                     row["publish_time"], video["publish_time"],
                     row["online_time"], video["online_time"],
                 ].map { DramaAPI.publishMilliseconds($0) }.first { $0 > 0 } ?? 0
-                collected.append(CloudReservation(drama: item, online: online, publishText: publishText, publishAt: publishAt, itemID: itemID))
+                let itemType = row["item_type"].map { ProtocolJSON.integer($0) }
+                collected.append(CloudReservation(drama: item, online: online, publishText: publishText, publishAt: publishAt,
+                                                  itemID: itemID, itemType: itemType))
                 added += 1
             }
             do {
@@ -888,7 +891,8 @@ final class AccountService: ObservableObject {
             enriched += 1
             if let text = try? await DramaAPI.shared.upcomingRelease(id: rawID, title: collected[index].drama.title), !text.isEmpty {
                 collected[index] = CloudReservation(drama: collected[index].drama, online: false, publishText: text,
-                                                    publishAt: collected[index].publishAt, itemID: collected[index].itemID)
+                                                    publishAt: collected[index].publishAt, itemID: collected[index].itemID,
+                                                    itemType: collected[index].itemType)
             }
         }
         return collected
