@@ -24,6 +24,7 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var dramaID: String?
     @Published private(set) var episodeID: String?
     @Published private(set) var player: AVQueuePlayer?
+    @Published private(set) var videoSize = CGSize.zero
     @Published private(set) var rendered = false
     @Published private(set) var paused = false
     @Published private(set) var ended = false
@@ -340,6 +341,14 @@ final class FeedPreview: ObservableObject {
         player.automaticallyWaitsToMinimizeStalling = stream == nil
         player.actionAtItemEnd = .pause
         if recommendations != nil { frames.attach(to: item) }
+        videoSize = item.presentationSize
+        observations.append(item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.ticket == ticket, self.player?.currentItem === item,
+                      self.videoSize != item.presentationSize else { return }
+                self.videoSize = item.presentationSize
+            }
+        })
         observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in
                 guard let self, self.ticket == ticket else { return }
@@ -425,6 +434,7 @@ final class FeedPreview: ObservableObject {
 
     func markRendered(for player: AVPlayer) {
         guard self.player === player else { return }
+        if let item = player.currentItem, videoSize != item.presentationSize { videoSize = item.presentationSize }
         layerReady = true
         if pendingSeek == nil { rendered = true }
     }
@@ -496,7 +506,7 @@ final class FeedPreview: ObservableObject {
         player?.pause(); player?.removeAllItems(); player = nil
         stream?.close(); stream = nil
         if let url = pinnedURL { Task { await MediaPreparer.shared.unpin(url) } }; pinnedURL = nil
-        currentQuality = ""; pendingSeek = nil; layerReady = false
+        currentQuality = ""; pendingSeek = nil; layerReady = false; videoSize = .zero
         holding = false; dramaID = nil; episodeID = nil; detail = nil; rendered = false; paused = false; ended = false; failed = false; progress = 0
     }
 }

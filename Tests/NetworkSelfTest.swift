@@ -573,7 +573,20 @@ import JavaScriptCore
         print("PASS: related works parsing and next season.")
 
         // Playback speeds (up to 3x) and manual quality selection with nearest fallback.
-        precondition(PlaybackSpeed.options == [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3])
+        precondition(PlaybackSpeed.range == 0.5...3 && PlaybackSpeed.step == 0.01)
+        precondition(PlaybackSpeed.presets == [0.75, 1, 1.25, 1.5, 2])
+        for step in 50...300 {
+            let speed = Float(step) / 100
+            precondition(PlaybackSpeed.normalize(speed) == speed)
+            if step < 300 {
+                precondition(PlaybackSpeed.normalize(speed + PlaybackSpeed.step) == Float(step + 1) / 100)
+            }
+        }
+        precondition(PlaybackSpeed.normalize(1.376) == 1.38 && PlaybackSpeed.normalize(2.994) == 2.99)
+        precondition(PlaybackSpeed.label(1.37) == "1.37×" && PlaybackSpeed.label(3) == "3×")
+        for invalid: Float in [0, 0.49, 3.01, .nan, .infinity] {
+            precondition(PlaybackSpeed.normalize(invalid) == 1)
+        }
         precondition(PlaybackSpeed.normalize(2.5) == 2.5 && PlaybackSpeed.normalize(3) == 3 && PlaybackSpeed.normalize(9) == 1)
         precondition(PlaybackSpeed.holdRate(for: 1.5) == 2 && PlaybackSpeed.holdRate(for: 2.5) == 2.5 && PlaybackSpeed.holdRate(for: 3) == 3)
         precondition(PlaybackQuality.options == ["", "480p", "720p", "1080p"])

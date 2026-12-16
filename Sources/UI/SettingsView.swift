@@ -76,7 +76,7 @@ struct SettingsView: View {
                 } label: {
                     SettingsHubRow(
                         title: "外观设置",
-                        subtitle: "主题样式与外观模式",
+                        subtitle: "主题样式、外观模式与倍速弹窗",
                         status: model.theme.name,
                         symbol: "paintpalette.fill",
                         tint: model.appearance.accent
@@ -218,6 +218,38 @@ struct AppearanceSettingsView: View {
                 Text("外观模式")
             } footer: {
                 Text("三套主题都有浅色和深色。选择“跟随系统”后，会随系统自动切换。沉浸暗场的刷剧画面始终保持深色。")
+            }
+
+            Section("倍速弹窗") {
+                ForEach(SpeedPopupStyle.allCases, id: \.self) { style in
+                    let selected = model.speedPopupStyle == style
+                    Button {
+                        model.speedPopupStyle = style
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: style.symbol)
+                                .font(.system(size: 16, weight: .medium))
+                                .frame(width: 34, height: 34)
+                                .background(model.appearance.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(style.title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                                Text(style.hint).font(.caption).foregroundStyle(.secondary)
+                            }
+                            .foregroundStyle(model.appearance.ink)
+                            Spacer(minLength: 0)
+                            if selected { Image(systemName: "checkmark").font(.body.bold()) }
+                        }
+                        .foregroundStyle(model.appearance.accent)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(style.title)
+                    .accessibilityHint(style.hint)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("appearance.speed.\(style.rawValue)")
+                }
             }
         }
         .scrollContentBackground(.hidden)
@@ -440,12 +472,9 @@ struct PlaybackSettingsView: View {
                 }
                 .accessibilityIdentifier("settings.quality")
 
-                Picker("默认播放倍速", selection: $model.speed) {
-                    ForEach(PlaybackSpeed.options, id: \.self) { speed in
-                        Text(PlaybackSpeed.label(speed)).tag(speed)
-                    }
-                }
-                .accessibilityIdentifier("settings.speed")
+                PlaybackSpeedControls(speed: model.speed, accent: model.appearance.accent, identifier: "settings.speed",
+                                      title: "默认播放倍速", commit: { model.speed = $0 })
+                    .padding(.vertical, 5)
             } header: {
                 Text("画质与倍速")
             } footer: {

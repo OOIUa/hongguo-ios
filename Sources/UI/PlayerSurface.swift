@@ -216,17 +216,26 @@ final class PlayerLayerHost: UIView {
 /// A layer of its own per player, for the home feed's previews.
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    let aspectMode: PlayerAspectMode
     let onFirstFrame: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onFirstFrame) }
-    func makeUIView(context: Context) -> UIView {
+    private var gravity: AVLayerVideoGravity { aspectMode == .zoom ? .resizeAspectFill : .resizeAspect }
+    func makeUIView(context: Context) -> PlayerLayerHost {
         let view = PlayerLayerHost()
-        view.playerLayer.videoGravity = .resizeAspect
+        view.clipsToBounds = true
+        view.playerLayer.videoGravity = gravity
         view.playerLayer.player = player
         context.coordinator.observation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak coordinator = context.coordinator] layer, _ in if layer.isReadyForDisplay { DispatchQueue.main.async { coordinator?.ready() } } }
         return view
     }
-    func updateUIView(_ uiView: UIView, context: Context) { (uiView as? PlayerLayerHost)?.playerLayer.player = player }
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) { coordinator.observation = nil; (uiView as? PlayerLayerHost)?.playerLayer.player = nil }
+    func updateUIView(_ uiView: PlayerLayerHost, context: Context) {
+        if uiView.playerLayer.videoGravity != gravity { uiView.playerLayer.videoGravity = gravity }
+        if uiView.playerLayer.player !== player { uiView.playerLayer.player = player }
+    }
+    static func dismantleUIView(_ uiView: PlayerLayerHost, coordinator: Coordinator) {
+        coordinator.observation = nil
+        uiView.playerLayer.player = nil
+    }
     final class Coordinator { var observation: NSKeyValueObservation?; private var sent = false; let callback: () -> Void; init(_ callback: @escaping () -> Void) { self.callback = callback }; func ready() { guard !sent else { return }; sent = true; callback() } }
 }
 

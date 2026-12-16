@@ -7,9 +7,26 @@ import ImageIO
 import UIKit
 #endif
 
+/// Compare the original display ratio against the visible part of the feed, before rounding
+/// either dimension to pixels. Live video and return frames share the same 12% crop budget.
+enum FeedPicture {
+    static func aspectMode(video: CGSize, viewport: CGSize, commentsOpen: Bool) -> PlayerAspectMode {
+        guard !commentsOpen, video.width > 0, video.height > video.width, video.height.isFinite,
+              viewport.width > 0, viewport.height > viewport.width, viewport.height.isFinite else { return .fit }
+        let byHeight = video.width * viewport.height
+        let byWidth = viewport.width * video.height
+        return min(byHeight, byWidth) * 100 >= max(byHeight, byWidth) * 88 ? .zoom : .fit
+    }
+}
+
 /// A still of the last decoded picture for each visited card, scoped to this feed session.
 @MainActor
 final class RecentFeedFrames: ObservableObject {
+    struct Frame {
+        let image: CGImage
+        let presentationSize: CGSize
+    }
+
     /// Keep only the selection information. Retaining every catalogue would defeat the image budgets.
     private struct Target {
         let episodeID: String
@@ -21,6 +38,7 @@ final class RecentFeedFrames: ObservableObject {
 
     private struct Entry {
         let target: Target
+        let presentationSize: CGSize
         let thumbnail: CGImage
         let file: URL
         let fileBytes: Int
@@ -100,7 +118,11 @@ final class RecentFeedFrames: ObservableObject {
             let flip = CGAffineTransform(scaleX: 1, y: -1)
             source = source.transformed(by: flip.concatenating(transform).concatenating(flip))
         }
-        store(source, id: drama.id, target: target)
+        // An 80px thumbnail's rounded dimensions can cross the crop threshold on rotation.
+        let display = item.presentationSize
+        let size = display.width > 0 && display.height > 0 && display.width.isFinite && display.height.isFinite
+            ? display : source.extent.size
+        store(source, id: drama.id, target: target, presentationSize: size)
     }
 
     private func image(_ output: AVPlayerItemVideoOutput, at time: CMTime) -> CIImage? {
@@ -115,12 +137,12 @@ final class RecentFeedFrames: ObservableObject {
     }
 
     func find(_ drama: Drama, history: LibraryEntry?, playingEpisodeID: String?,
-              owner: String?, quality: String) -> CGImage? {
+              owner: String?, quality: String) -> Frame? {
         guard let entry = entries[drama.id], entry.target.owner == owner, entry.target.quality == quality,
               entry.target.firstID == drama.firstEpisodeVID, history == nil || history?.id == drama.id,
               FeedWatchPoint.unchanged(entry.target.history, history),
               playingEpisodeID == nil || playingEpisodeID == entry.target.episodeID else { return nil }
-        return hot[drama.id] ?? entry.thumbnail
+        return Frame(image: hot[drama.id] ?? entry.thumbnail, presentationSize: entry.presentationSize)
     }
 
     /// The thumbnail can be displayed immediately while nearby cards regain a sharper picture.
@@ -162,7 +184,7 @@ final class RecentFeedFrames: ObservableObject {
         directory = FrameStore.newSession(in: root)
     }
 
-    private func store(_ source: CIImage, id: String, target: Target) {
+    private func store(_ source: CIImage, id: String, target: Target, presentationSize: CGSize) {
         let file = directory.appendingPathComponent(UUID().uuidString + ".jpg")
         pending[id] = file
         inFlight += 1
@@ -175,7 +197,8 @@ final class RecentFeedFrames: ObservableObject {
                 guard let result else { return }
                 self.objectWillChange.send()
                 self.evict(id)
-                self.entries[id] = Entry(target: target, thumbnail: result.thumbnail, file: file, fileBytes: result.fileBytes)
+                self.entries[id] = Entry(target: target, presentationSize: presentationSize,
+                                         thumbnail: result.thumbnail, file: file, fileBytes: result.fileBytes)
                 self.order.append(id)
                 self.thumbnailBytes += result.thumbnail.bytesPerRow * result.thumbnail.height
                 self.fileBytes += result.fileBytes

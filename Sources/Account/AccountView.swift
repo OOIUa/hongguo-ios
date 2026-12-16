@@ -420,6 +420,7 @@ final class WebLoginModel: ObservableObject {
     }
     func sendSMS(_ phone: String) {
         guard !busy, Date() >= retryAt else { return }
+        guard (try? WebLoginRules.phone(phone)) != nil else { message = "请输入有效手机号"; return }
         busy = true; message = nil; needsWebsite = false
         task = Task { [weak self] in
             do {
@@ -447,6 +448,7 @@ final class WebLoginModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 self.busy = false; self.message = Self.describe(error)
                 self.needsWebsite = (error as? WebLoginFailure)?.needsWebsite == true
+                self.phoneStep = .idle
             }
         }
     }
@@ -507,20 +509,14 @@ private struct AccountLoginMethods: View {
     @State private var method = LoginMethod.phone
     @State private var showVerification = false
     // Phone number and one-time code stay in view memory only.
-    @State private var countryCode = "86"
+    @State private var draft = PhoneDraft()
+    @State private var phoneText = ""
     @State private var showRegionPicker = false
     @State private var customCountryCode = ""
-    @State private var phoneText = ""
     @State private var code = ""
     @State private var resending = false
     @State private var submitted = false
     @FocusState private var codeFocused: Bool
-
-    private static let phoneRegions: [(code: String, name: String)] = [
-        ("86", "中国大陆"), ("852", "中国香港"), ("853", "中国澳门"), ("886", "中国台湾"),
-        ("1", "美国 / 加拿大"), ("81", "日本"), ("82", "韩国"), ("65", "新加坡"),
-        ("60", "马来西亚"), ("44", "英国"), ("61", "澳大利亚"), ("49", "德国"),
-    ]
 
     var body: some View {
         Section {
@@ -544,9 +540,6 @@ private struct AccountLoginMethods: View {
 
     /// Stays on the code step while a resend or verification is in flight.
     private var codeStep: Bool { login.phoneStep == .codeSent || (login.busy && (resending || submitted)) }
-    private var phone: String { WebLoginRules.phoneDigits(phoneText, country: countryCode) }
-    private var phoneValid: Bool { WebLoginRules.validPhone(phone, country: countryCode) }
-    private var formattedPhoneForSend: String { countryCode == "86" ? phone : "+\(countryCode) \(phone)" }
 
     private func primary(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -574,35 +567,47 @@ private struct AccountLoginMethods: View {
                 Button("去验证") { method = .website; openWebsite() }
                 Button("稍后", role: .cancel) { }
             } message: {
-                Text("红果要求完成滑块验证。请在官方登录页面重新输入手机号，手动完成验证并登录。")
+                Text("红果要求额外验证。请在官方登录页面重新输入手机号，手动完成验证并登录。")
             }
         }
         fieldBackground {
             HStack(spacing: 10) {
                 Button { showRegionPicker = true } label: {
                     HStack(spacing: 3) {
-                        Text("+\(countryCode)").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.ink)
+                        Text("+\(draft.country)").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.ink)
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(model.appearance.muted)
                     }
                     .padding(.vertical, 6)
                 }
                 .disabled(login.busy)
                 .accessibilityLabel("选择国家或地区区号")
+                .accessibilityValue("+\(draft.country)")
                 .accessibilityIdentifier("account.phoneRegion")
                 TextField("手机号", text: $phoneText)
                     .keyboardType(.phonePad).textContentType(.telephoneNumber).disabled(login.busy)
-                    // Rewrites only input that is not plain digits, such as an autofilled +86: rewriting on every key drops fast keystrokes.
-                    .onChange(of: phoneText) { value in let digits = WebLoginRules.phoneDigits(value, country: countryCode); if digits != value { phoneText = digits } }
-                if !phone.isEmpty && !login.busy {
+                    .accessibilityIdentifier("account.phoneNumber")
+                    // Replacing "00" with "+" mid-keystroke can discard the remaining digits
+                    // from the keyboard. Parse immediately, then format only after typing settles.
+                    .task(id: phoneText) { [value = phoneText] in
+                        guard !Task.isCancelled, phoneText == value else { return }
+                        guard value != draft.number else { return }
+                        draft.update(value)
+                        guard value != draft.number else { return }
+                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                        guard !Task.isCancelled, phoneText == value else { return }
+                        phoneText = draft.number
+                    }
+                if !phoneText.isEmpty && !login.busy {
                     Button { phoneText = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted) }.accessibilityLabel("清空手机号")
                 }
             }
         }
         .sheet(isPresented: $showRegionPicker) { phoneRegionSheet }
-        if countryCode == "86" && phone.count == 11 && !phoneValid { Text("请输入有效的中国大陆手机号").font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
-        else if countryCode != "86" && !phone.isEmpty && phone.count < 5 { Text("请输入 5—15 位手机号").font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
+        if let hint = draft.hint {
+            Text(hint).font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading)
+        }
         primary(login.busy ? "正在发送…" : login.smsRemaining > 0 ? "\(login.smsRemaining) 秒后可重新获取" : "获取验证码",
-                enabled: !login.busy && phoneValid && login.smsRemaining == 0) { login.sendSMS(formattedPhoneForSend) }
+                enabled: !login.busy && draft.valid && draft.number == phoneText && login.smsRemaining == 0) { login.sendSMS(draft.forSending) }
     }
 
     private var phoneRegionSheet: some View {
@@ -618,30 +623,30 @@ private struct AccountLoginMethods: View {
                                 if digits != value { customCountryCode = digits }
                             }
                         Button("使用") {
-                            guard !customCountryCode.isEmpty else { return }
-                            countryCode = customCountryCode
-                            phoneText = WebLoginRules.phoneDigits(phoneText, country: countryCode)
+                            draft.select(customCountryCode)
+                            phoneText = draft.number
                             showRegionPicker = false
                         }
-                        .disabled(customCountryCode.isEmpty)
+                        .disabled(!PhoneDraft.validRegion(customCountryCode))
                     }
                 }
                 Section("常用国家 / 地区") {
-                    ForEach(Self.phoneRegions, id: \.code) { region in
+                    ForEach(PhoneDraft.regions, id: \.code) { region in
                         Button {
-                            countryCode = region.code
-                            phoneText = WebLoginRules.phoneDigits(phoneText, country: region.code)
+                            draft.select(region.code)
+                            phoneText = draft.number
                             showRegionPicker = false
                         } label: {
                             HStack {
                                 Text(region.name).foregroundStyle(model.appearance.ink)
                                 Spacer()
                                 Text("+\(region.code)").foregroundStyle(model.appearance.muted)
-                                if countryCode == region.code {
+                                if draft.country == region.code {
                                     Image(systemName: "checkmark").foregroundStyle(model.appearance.accent)
                                 }
                             }
                         }
+                        .accessibilityIdentifier("account.region.\(region.code)")
                     }
                 }
             }
@@ -653,7 +658,7 @@ private struct AccountLoginMethods: View {
 
     @ViewBuilder private var codeForm: some View {
         HStack {
-            Text("验证码已发送至 \(login.phoneMasked.isEmpty ? WebLoginRules.masked("+\(countryCode) " + phone) : login.phoneMasked)").font(.footnote).foregroundStyle(model.appearance.muted)
+            Text("验证码已发送至 \(login.phoneMasked.isEmpty ? WebLoginRules.masked(draft.forSending) : login.phoneMasked)").font(.footnote).foregroundStyle(model.appearance.muted)
             Spacer()
             Button("更换手机号") { login.cancel(); code = "" }.font(.footnote).foregroundStyle(model.appearance.accent)
         }
@@ -665,7 +670,7 @@ private struct AccountLoginMethods: View {
         primary(submitted ? "正在验证…" : "验证并登录", enabled: !login.busy && code.count >= 4) {
             submitted = true; login.verifySMS(code, onSuccess: completedPhone); code = ""
         }
-        Button { resending = true; code = ""; login.sendSMS(formattedPhoneForSend) } label: {
+        Button { resending = true; code = ""; login.sendSMS(draft.forSending) } label: {
             Text(resending ? "正在重新发送…" : login.smsRemaining > 0 ? "\(login.smsRemaining) 秒后可重新获取" : "没收到？重新获取")
                 .font(.footnote).foregroundStyle(login.smsRemaining > 0 || login.busy ? model.appearance.muted : model.appearance.accent)
                 .frame(minHeight: 36)

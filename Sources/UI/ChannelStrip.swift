@@ -8,6 +8,7 @@ struct ChannelStrip<Item: Hashable>: View {
     let prefix: String
     var badge: Item?
     var page: CGFloat?
+    var fixedTitleSlots = false
     let title: (Item) -> String
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -29,7 +30,37 @@ struct ChannelStrip<Item: Hashable>: View {
             }
         }
         .frame(height: 48)
-        .animation(reduceMotion || page != nil ? nil : .interactiveSpring(response: 0.32, dampingFraction: 0.86), value: index)
+        .animation(reduceMotion || page != nil ? nil : selectionAnimation, value: index)
+    }
+
+    private var selectionAnimation: Animation {
+        fixedTitleSlots ? .easeInOut(duration: 0.22) : .interactiveSpring(response: 0.32, dampingFraction: 0.86)
+    }
+
+    @ViewBuilder private func label(_ text: String, fraction: CGFloat) -> some View {
+        if fixedTitleSlots {
+            // Keep mixed-script glyphs measured at their final weights. A direct tap animates
+            // the two endpoint labels independently, without enlarging the intervening title.
+            let size = 16 + 8 * fraction
+            ZStack(alignment: .bottom) {
+                Text(text)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(model.appearance.muted)
+                    .scaleEffect(size / 16, anchor: .bottom)
+                    .opacity(1 - fraction)
+                Text(text)
+                    .font(.system(size: 24, weight: .black))
+                    .foregroundStyle(model.appearance.ink)
+                    .scaleEffect(size / 24, anchor: .bottom)
+                    .opacity(fraction)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
+        } else {
+            Text(text)
+                .font(.system(size: 16 + 8 * fraction, weight: fraction >= 0.5 ? .black : .medium))
+                .foregroundStyle(fraction >= 0.5 ? model.appearance.ink : model.appearance.muted)
+        }
     }
 
     private func labels(_ position: CGFloat, spacing: CGFloat) -> some View {
@@ -38,10 +69,8 @@ struct ChannelStrip<Item: Hashable>: View {
                 let selected = selection == item
                 let fraction = max(0, 1 - abs(position - CGFloat(index)))
                 Button { selection = item } label: {
-                    Text(title(item))
-                        .font(.system(size: 16 + 8 * fraction, weight: fraction >= 0.5 ? .black : .medium))
+                    label(title(item), fraction: fraction)
                         .lineLimit(1).fixedSize()
-                        .foregroundStyle(fraction >= 0.5 ? model.appearance.ink : model.appearance.muted)
                         .overlay(alignment: .topTrailing) {
                             if badge == item && !selected {
                                 Circle().fill(model.appearance.accent).frame(width: 6, height: 6).offset(x: 6, y: -1)

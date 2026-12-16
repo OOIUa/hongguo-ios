@@ -417,12 +417,14 @@ private struct ImmersiveFeed: View {
     @ObservedObject private var account = AccountService.shared
     @State private var visible = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let topBarControlHeight: CGFloat = 44
     private static let topBarTopPadding: CGFloat = 2
 
     var body: some View {
         GeometryReader { outer in
             let insets = outer.safeAreaInsets
+            let layout = EpisodeCommentsLayout(in: outer, visible: discussion != nil)
             ZStack(alignment: .top) {
                 Color.black
                 if loader.dramas.isEmpty {
@@ -430,48 +432,40 @@ private struct ImmersiveFeed: View {
                 } else {
                     let size = CGSize(width: outer.size.width + insets.leading + insets.trailing,
                                       height: outer.size.height + insets.top + insets.bottom)
-                    let drawerHeight = discussion == nil ? 0 : EpisodeCommentsPanel.height(in: outer.size.height)
-                    let videoAreaHeight = discussion == nil ? size.height : max(0, size.height - drawerHeight - insets.bottom)
-                    VStack(spacing: 0) {
-                        ZStack(alignment: .top) {
-                            // Keep the pager at full snap height and resize the picture inside the current card.
-                            pages(size: size, insets: insets, videoAreaHeight: videoAreaHeight)
-                                .frame(width: size.width, height: size.height)
-                                .frame(height: videoAreaHeight, alignment: .top)
-                                .clipped()
-                                .allowsHitTesting(discussion == nil)
-                                .accessibilityHidden(discussion != nil)
-                                .accessibilityIdentifier("immersive_feed")
-                            if discussion != nil {
-                                // Tapping the shrunk preview closes the comments drawer without toggling playback (#86).
-                                Button(action: closeComments) {
-                                    Color.clear.contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .frame(height: max(0, videoAreaHeight - insets.top))
-                                .padding(.top, insets.top)
-                                .accessibilityLabel("关闭评论")
-                                .accessibilityIdentifier("immersive.commentVideo")
-                            }
-                        }
-                        if let discussion {
-                            VStack(spacing: 0) {
-                                commentsDrawer(discussion)
-                                    .frame(height: drawerHeight)
-                                    .padding(.leading, insets.leading)
-                                    .padding(.trailing, insets.trailing)
-                                EpisodeCommentsPanel.footerBackground.frame(height: insets.bottom)
-                            }
-                            .transition(.move(edge: .bottom))
-                            .task(id: discussion.id) { await loadCommentsEpisode(discussion) }
-                        }
+                    // Keep the pager's snap distance unchanged. Only the picture gives way to comments.
+                    // A fixed-height child in a centered safe-area frame can expose the
+                    // following card by half the home indicator inset after rotation.
+                    Color.black.overlay(alignment: .topLeading) {
+                        pages(size: size, insets: insets, stage: layout.stage)
+                            .frame(width: size.width, height: size.height)
+                            .allowsHitTesting(discussion == nil)
+                            .accessibilityHidden(discussion != nil)
+                            .accessibilityIdentifier("immersive_feed")
                     }
-                    .frame(width: size.width, height: size.height, alignment: .top)
+                    .clipped()
                     if discussion == nil, isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
                 }
             }
             .ignoresSafeArea(.container)
             .frame(width: outer.size.width, height: outer.size.height)
+            .overlay(alignment: .topLeading) {
+                if discussion != nil {
+                    // Tapping the preview closes comments without toggling playback (#86).
+                    Button(action: closeComments) { Color.clear.contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                        .frame(width: layout.stage.width, height: layout.stage.height)
+                        .accessibilityLabel("关闭评论")
+                        .accessibilityIdentifier("immersive.commentVideo")
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let discussion {
+                    commentsDrawer(discussion, side: layout.side)
+                        .frame(width: layout.drawer.width, height: layout.drawer.height)
+                        .transition(layout.transition)
+                        .task(id: discussion.id) { await loadCommentsEpisode(discussion) }
+                }
+            }
             .overlay(alignment: .top) {
                 // Keep interactive controls in the safe area above the full-screen pager.
                 if discussion == nil {
@@ -541,12 +535,12 @@ private struct ImmersiveFeed: View {
         }
     }
 
-    @ViewBuilder private func pages(size: CGSize, insets: EdgeInsets, videoAreaHeight: CGFloat) -> some View {
+    @ViewBuilder private func pages(size: CGSize, insets: EdgeInsets, stage: CGSize) -> some View {
         if #available(iOS 17, *) {
             let pager = ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
-                        page(drama, index: index, size: size, insets: insets, videoAreaHeight: videoAreaHeight).id(drama.id)
+                        page(drama, index: index, size: size, insets: insets, stage: stage).id(drama.id)
                     }
                 }.scrollTargetLayout()
             }
@@ -562,7 +556,7 @@ private struct ImmersiveFeed: View {
             }
         } else {
             LegacyImmersivePager(dramas: loader.dramas, current: $current, isPaging: $isPaging, pagingLocked: discussion != nil) { index, drama in
-                page(drama, index: index, size: size, insets: insets, videoAreaHeight: videoAreaHeight,
+                page(drama, index: index, size: size, insets: insets, stage: stage,
                      openDetail: { legacyDetail = drama })
                     .environmentObject(model)
                     .environmentObject(library)
@@ -572,20 +566,19 @@ private struct ImmersiveFeed: View {
         }
     }
 
-    private func page(_ drama: Drama, index: Int, size: CGSize, insets: EdgeInsets, videoAreaHeight: CGFloat,
+    private func page(_ drama: Drama, index: Int, size: CGSize, insets: EdgeInsets, stage: CGSize,
                       openDetail: (() -> Void)? = nil) -> some View {
         let commentsOpen = discussion?.drama.id == drama.id
-        let top = commentsOpen ? insets.top : 0
-        let pictureHeight = commentsOpen ? max(0, videoAreaHeight - top) : size.height
+        // Keep the preview above the tab bar and centered inside the visible area on a split display.
+        let picture = commentsOpen ? stage : CGSize(width: max(0, size.width - insets.leading - insets.trailing),
+                                                   height: max(0, size.height - insets.bottom))
         let gestureTopInset = insets.top + Self.topBarControlHeight + Self.topBarTopPadding
         return ImmersivePage(drama: drama, index: index, insets: insets, roomy: size.height >= 640, wide: size.width >= 600,
                              preview: preview, frames: preview.frames, recommendation: feed == .recommendation,
-                             gestureTopInset: gestureTopInset, openDetail: openDetail, commentsOpen: commentsOpen,
+                             gestureTopInset: gestureTopInset, openDetail: openDetail, commentsOpen: commentsOpen, pictureSize: picture,
                              isCurrent: { isCurrentPage(drama) }, openComments: { showComments(drama) })
-            .frame(width: size.width, height: pictureHeight)
+            .frame(width: size.width, height: size.height)
             .clipped()
-            .padding(.top, top)
-            .frame(width: size.width, height: size.height, alignment: .top)
     }
 
     private func showComments(_ drama: Drama) {
@@ -593,14 +586,14 @@ private struct ImmersiveFeed: View {
         preview.endHold()
         let episodeID = preview.dramaID == drama.id ? preview.episodeID : nil
         let episode = preview.detail?.episodes.first { $0.id == episodeID }
-        withAnimation(.easeInOut(duration: 0.25)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
             discussion = PreviewDiscussion(drama: drama, episodeID: episodeID, episode: episode)
         }
     }
 
     private func closeComments() {
         guard discussion != nil else { return }
-        withAnimation(.easeInOut(duration: 0.25)) { discussion = nil }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { discussion = nil }
     }
 
     private func isCurrentPage(_ drama: Drama) -> Bool {
@@ -629,12 +622,12 @@ private struct ImmersiveFeed: View {
         }
     }
 
-    @ViewBuilder private func commentsDrawer(_ request: PreviewDiscussion) -> some View {
+    @ViewBuilder private func commentsDrawer(_ request: PreviewDiscussion, side: Bool) -> some View {
         if let episode = request.episode {
             EpisodeCommentsPanel(seriesID: request.drama.id, episodeID: episode.id, episodeNumber: episode.index,
-                                 onClose: closeComments)
+                                 side: side, onClose: closeComments)
         } else {
-            EpisodeCommentsDrawer(canRefresh: request.error != nil, onRefresh: retryCommentsEpisode, onClose: closeComments) {
+            EpisodeCommentsDrawer(side: side, canRefresh: request.error != nil, onRefresh: retryCommentsEpisode, onClose: closeComments) {
                 Group {
                     if let error = request.error {
                         EpisodeCommentsLoadFailure(message: error, onRetry: retryCommentsEpisode)
@@ -940,6 +933,7 @@ private struct ImmersivePage: View {
     let gestureTopInset: CGFloat
     let openDetail: (() -> Void)?
     let commentsOpen: Bool
+    let pictureSize: CGSize
     let isCurrent: () -> Bool
     let openComments: () -> Void
     @EnvironmentObject private var model: AppModel
@@ -948,28 +942,54 @@ private struct ImmersivePage: View {
     @State private var summaryExpanded = false
     @State private var initialFavorite: Bool?
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            // The cover only paints the page; a fill-scaled image must not widen the layout of the overlays.
-            Color.black.overlay {
-                if !active || !preview.rendered {
-                    if recommendation, let image = frames.find(drama, history: watchedEntry,
-                                                               playingEpisodeID: active ? preview.episodeID : nil,
-                                                               owner: account.historyOwner, quality: model.playbackQuality) {
-                        Image(decorative: image, scale: 1).resizable().scaledToFit()
-                    } else {
-                        AsyncImage(url: URL(string: drama.coverURL)) { phase in
-                            if let image = phase.image { image.resizable().scaledToFill() }
-                            else { LinearGradient(colors: [Color(hex: 0x3A2A26), Color(hex: 0x141416)], startPoint: .top, endPoint: .bottom) }
-                        }
+    private var picture: some View {
+        Color.black.overlay {
+            if !active || !preview.rendered {
+                if recommendation, let still = frames.find(drama, history: watchedEntry,
+                                                             playingEpisodeID: active ? preview.episodeID : nil,
+                                                             owner: account.historyOwner, quality: model.playbackQuality) {
+                    let size = still.presentationSize
+                    let mode = FeedPicture.aspectMode(video: size, viewport: pictureSize, commentsOpen: commentsOpen)
+                    Image(decorative: still.image, scale: 1).resizable()
+                        .aspectRatio(size.width / size.height, contentMode: mode == .zoom ? .fill : .fit)
+                } else {
+                    AsyncImage(url: URL(string: drama.coverURL)) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
+                        else { LinearGradient(colors: [Color(hex: 0x3A2A26), Color(hex: 0x141416)], startPoint: .top, endPoint: .bottom) }
                     }
                 }
-            }.clipped()
+            }
+        }
+        .overlay {
             if active, let player = preview.player {
-                PlayerLayerView(player: player) { preview.markRendered(for: player) }
+                let mode = FeedPicture.aspectMode(video: preview.videoSize, viewport: pictureSize, commentsOpen: commentsOpen)
+                PlayerLayerView(player: player, aspectMode: mode) { preview.markRendered(for: player) }
                     .id(ObjectIdentifier(player))
                     .opacity(preview.rendered ? 1 : 0)
-                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if !commentsOpen && active && preview.paused && !preview.ended {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .offset(x: 2)
+                    .frame(width: 68, height: 68)
+                    .background(.black.opacity(0.42), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.24), lineWidth: 0.75))
+            }
+        }
+        .frame(width: pictureSize.width, height: pictureSize.height)
+        .clipped()
+        .allowsHitTesting(false)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.overlay(alignment: .topLeading) {
+                picture
+                    .padding(.leading, insets.leading)
+                    .padding(.top, commentsOpen ? insets.top : 0)
             }
             if !commentsOpen && active {
                 // Leave the channel bar above the preview's UIKit tap and hold recognizers.
@@ -982,17 +1002,6 @@ private struct ImmersivePage: View {
                     FeedGestureView(tap: preview.toggle, holdBegan: preview.beginHold, holdEnded: preview.endHold)
                         .padding(.top, gestureTopInset)
                 }
-            }
-            if !commentsOpen && active && preview.paused && !preview.ended {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 32, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.94))
-                    .offset(x: 2)
-                    .frame(width: 68, height: 68)
-                    .background(.black.opacity(0.42), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.24), lineWidth: 0.75))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
             }
             if !commentsOpen && active && preview.holding {
                 HoldSpeedBadge()
@@ -1286,7 +1295,8 @@ struct DiscoverView: View {
     var body: some View {
         CatalogColumns(spacing: 16) {
             HStack(spacing: 10) {
-                ChannelStrip(items: genres, selection: $genre, prefix: "discover", page: swipePage, title: genreTitle)
+                ChannelStrip(items: genres, selection: $genre, prefix: "discover", page: swipePage,
+                             fixedTitleSlots: true, title: genreTitle)
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("discoverViewport")) } action: { channelFrame = $0 }
                 Spacer(minLength: 4)
                 NavigationLink { SearchView() } label: {

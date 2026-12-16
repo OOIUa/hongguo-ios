@@ -55,11 +55,19 @@ actor ProtocolSigner {
     }
 
     func signedRequest(baseURL: String, query: [[String]], body: Data?, device: [String: String]) throws -> SignedProtocolRequest {
+        let arguments: [Any] = [baseURL, try jsonString(query), body?.base64EncodedString() as Any? ?? NSNull(), try jsonString(device)]
+        return try signedRequest(entry: "hgSignedRequest", arguments: arguments)
+    }
+
+    func signedInternationalSMS(baseURL: String, query: String, body: Data) throws -> SignedProtocolRequest {
+        try signedRequest(entry: "hgSignedInternationalSMS", arguments: [baseURL, query, body.base64EncodedString()])
+    }
+
+    private func signedRequest(entry: String, arguments: [Any]) throws -> SignedProtocolRequest {
         try Task.checkCancellation()
         let runtime = try runtime()
         runtime.exception = nil
-        let arguments: [Any] = [baseURL, try jsonString(query), body?.base64EncodedString() as Any? ?? NSNull(), try jsonString(device)]
-        guard let text = runtime.objectForKeyedSubscript("hgSignedRequest")?.call(withArguments: arguments)?.toString(),
+        guard let text = runtime.objectForKeyedSubscript(entry)?.call(withArguments: arguments)?.toString(),
               runtime.exception == nil,
               let data = text.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let address = object["url"] as? String, let url = URL(string: address),

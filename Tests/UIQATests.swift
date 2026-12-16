@@ -13,8 +13,10 @@ final class HongguoQATests: XCTestCase {
     }
 
     private func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(element.waitForExistence(timeout: 10), file: file, line: line)
-        XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 5), file: file, line: line)
+        if !element.exists { XCTAssertTrue(element.waitForExistence(timeout: 10), file: file, line: line) }
+        if !element.isHittable {
+            XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 5), file: file, line: line)
+        }
         element.tap()
     }
 
@@ -113,6 +115,147 @@ final class HongguoQATests: XCTestCase {
         check("comic_series")
         drag(0.54, 0.86)
         check("short_play")
+    }
+
+    func testDiscoverTitlePositions() {
+        let app = darkApp()
+        tap(app.buttons["发现"].firstMatch)
+        let labels = ["short_play", "comic_series", "ai_series"].map { app.buttons["discover.\($0)"] }
+        XCTAssertTrue(labels[0].waitForExistence(timeout: 8))
+        let initial = labels.map(\.frame)
+        for i in [2, 0, 1, 2] {
+            selectChannel(labels[i])
+            for (label, bounds) in zip(labels, initial) {
+                XCTAssertEqual(label.frame.midX, bounds.midX, accuracy: 1)
+                XCTAssertEqual(label.frame.maxY, bounds.maxY, accuracy: 1)
+            }
+        }
+        capture("discover-ai-title")
+    }
+
+    // Exercise the input form without requesting a code or using the host clipboard.
+    func testInternationalPhoneInput() {
+        let app = darkApp()
+        tap(app.buttons["我的"].firstMatch)
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "登录红果账号")).firstMatch)
+        let region = app.buttons["account.phoneRegion"]
+        let field = app.textFields["account.phoneNumber"]
+        let send = app.buttons["获取验证码"]
+        func enter(_ number: String, country: String, local: String) {
+            tap(field)
+            field.typeText(number)
+            let formatted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", local), object: field)
+            XCTAssertEqual(XCTWaiter.wait(for: [formatted], timeout: 4), .completed)
+            XCTAssertEqual(region.value as? String, country)
+            XCTAssertTrue(send.isEnabled)
+        }
+        enter("00447700900123", country: "+44", local: "7700900123")
+        tap(app.buttons["清空手机号"])
+        enter("0085212345678", country: "+852", local: "12345678")
+        tap(region)
+        tap(app.buttons["account.region.86"])
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertEqual(region.value as? String, "+86")
+        XCTAssertFalse(send.isEnabled)
+        tap(app.buttons["清空手机号"])
+        enter("13800138000", country: "+86", local: "13800138000")
+    }
+
+    func testSpeedAppearancePersistence() {
+        let app = darkApp()
+        func openStyles() {
+            tap(app.buttons["我的"].firstMatch)
+            tap(app.buttons["my.settings"])
+            tap(app.buttons["settings.appearance"])
+        }
+        func option(_ style: String) -> XCUIElement {
+            let button = app.buttons["appearance.speed.\(style)"]
+            if !button.isHittable { app.swipeUp() }
+            return button
+        }
+        openStyles()
+        for style in ["glass", "ruler", "side"] {
+            selectChannel(option(style))
+        }
+        capture("appearance-speed-styles")
+        app.terminate()
+        app.launch()
+        openStyles()
+        XCTAssertTrue(option("side").isSelected)
+        selectChannel(option("glass"))
+    }
+
+    func testPlaybackSpeedSettings() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = darkApp(live: true)
+        tap(app.buttons["我的"].firstMatch)
+        tap(app.buttons["my.settings"])
+        tap(app.buttons["settings.playback"])
+        let preset = app.buttons["settings.speed.1.25×"]
+        XCTAssertTrue(app.switches["settings.autoNext"].waitForExistence(timeout: 5))
+        if !preset.exists || !preset.isHittable {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.24, dy: 0.65))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.24, dy: 0.3)))
+        }
+        tap(preset)
+        tap(app.buttons["settings.speed.plus"])
+        XCTAssertEqual(app.staticTexts["settings.speed.value"].label, "1.26×")
+        capture("settings-speed")
+        app.terminate()
+        app.launch()
+        let play = app.buttons["immersive_play_0"]
+        XCTAssertTrue(play.waitForExistence(timeout: 45))
+        tap(play)
+        let speed = app.buttons["player.speed"]
+        XCTAssertTrue(speed.waitForExistence(timeout: 15))
+        XCTAssertEqual(speed.value as? String, "1.26×")
+        tap(app.buttons["player.more"])
+        let normal = app.buttons["player.more.speed.1×"]
+        if !normal.isHittable { app.swipeUp() }
+        XCTAssertEqual(app.staticTexts["player.more.speed.value"].label, "1.26×")
+        tap(normal)
+        tap(app.buttons["关闭更多设置"])
+        XCTAssertTrue(speed.waitForExistence(timeout: 5))
+        XCTAssertEqual(speed.value as? String, "1×")
+    }
+
+    func testPlayerSpeedStyles() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        for style in ["glass", "ruler", "side"] {
+            app.launchArguments = ["--live", "-theme", "immersive", "-hasChosenTheme", "YES",
+                                   "-updates.checkOnLaunch", "NO", "-autoNext", "NO", "-speedPopupStyle", style]
+            app.launch()
+            let play = app.buttons["immersive_play_0"]
+            XCTAssertTrue(play.waitForExistence(timeout: 45))
+            tap(play)
+            let speed = app.buttons["player.speed"]
+            if style == "side" { XCUIDevice.shared.orientation = .landscapeLeft }
+            tap(speed)
+            let step = app.buttons["player.speed.plus"]
+            let preset = app.buttons["player.speed.1.5×"]
+            XCTAssertTrue(step.waitForExistence(timeout: 5))
+            capture("player-\(style)")
+            let readout = app.staticTexts["player.speed.value"]
+            let before = readout.label
+            tap(step)
+            XCTAssertNotEqual(readout.label, before)
+            tap(app.buttons["player.speed.minus"])
+            XCTAssertEqual(readout.label, before)
+            let bar = app.descendants(matching: .any)["player.speed.slider"]
+            XCTAssertTrue(bar.waitForExistence(timeout: 5))
+            let start = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = bar.coordinate(withNormalizedOffset: style == "side"
+                ? CGVector(dx: 0.5, dy: 0.15) : CGVector(dx: 0.8, dy: 0.5))
+            start.press(forDuration: 0.1, thenDragTo: end)
+            XCTAssertNotEqual(readout.label, before)
+            tap(preset)
+            XCTAssertTrue(preset.waitForNonExistence(timeout: 4))
+            XCTAssertEqual(speed.value as? String, "1.5×")
+            app.terminate()
+        }
     }
 
     /// Use persistent header controls as landmarks even when the catalogue is unavailable.
@@ -444,9 +587,9 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         capture("10-player-live")
         app.buttons["player.speed"].tap()
-        XCTAssertTrue(app.navigationBars["播放倍速"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["player.speed.1.5×"].waitForExistence(timeout: 5))
         capture("11-speed-picker")
-        app.buttons["1.5×"].tap()
+        app.buttons["player.speed.1.5×"].tap()
         XCTAssertTrue(app.buttons["player.speed"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons["player.speed"].value as? String, "1.5×")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.45)).press(forDuration: 0.7)
@@ -535,5 +678,65 @@ final class HongguoQATests: XCTestCase {
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
         let tree = XCTAttachment(string: XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios").debugDescription)
         tree.name = name + "-accessibility"; tree.lifetime = .keepAlways; add(tree)
+    }
+}
+
+extension HongguoQATests {
+    /// The same episode stays open on rotation. Only the space given to the video changes.
+    func testEpisodeCommentsRotation() {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = darkApp(live: true)
+        let drawer = app.descendants(matching: .any)["episodeComments.drawer"]
+        let done = app.buttons["episodeComments.done"]
+        func checkLayout(_ video: XCUIElement, side: Bool, line: UInt = #line) {
+            XCTAssertTrue(done.waitForExistence(timeout: 8), line: line)
+            XCTAssertTrue(video.waitForExistence(timeout: 5), line: line)
+            XCTAssertTrue(drawer.waitForExistence(timeout: 5), line: line)
+            let picture = video.frame
+            let panel = drawer.frame
+            if side {
+                XCTAssertEqual(picture.maxX, panel.minX, accuracy: 2, line: line)
+                XCTAssertEqual(picture.midY, panel.midY, accuracy: 2, line: line)
+                XCTAssertGreaterThan(picture.width, panel.width, line: line)
+                XCTAssertLessThanOrEqual(panel.width, 401, line: line)
+            } else {
+                XCTAssertEqual(picture.maxY, panel.minY, accuracy: 2, line: line)
+                XCTAssertEqual(picture.width, panel.width, accuracy: 2, line: line)
+            }
+        }
+        let preview = app.buttons["immersive.commentVideo"]
+        let comments = app.buttons["immersive_comments_0"]
+        XCTAssertTrue(comments.waitForExistence(timeout: 45))
+        tap(comments)
+        checkLayout(preview, side: false)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        checkLayout(preview, side: true)
+        capture("feed-comments-landscape")
+        tap(preview)
+        XCTAssertTrue(done.waitForNonExistence(timeout: 4))
+        tap(comments)
+        checkLayout(preview, side: true)
+        tap(done)
+        XCUIDevice.shared.orientation = .portrait
+
+        tap(app.buttons["immersive_play_0"])
+        let player = app.buttons["player.commentVideo"]
+        let open = app.buttons["player.episodeComments"]
+        XCTAssertTrue(open.waitForExistence(timeout: 45))
+        tap(open)
+        checkLayout(player, side: false)
+        XCUIDevice.shared.orientation = .landscapeRight
+        checkLayout(player, side: true)
+        capture("player-comments-landscape")
+        tap(player)
+        XCTAssertTrue(done.waitForNonExistence(timeout: 4))
+        tap(open)
+        checkLayout(player, side: true)
+        XCUIDevice.shared.orientation = .portrait
+        checkLayout(player, side: false)
+        // Hit the center of the visible close button in the newly rotated window.
+        done.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 4))
     }
 }

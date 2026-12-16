@@ -145,7 +145,10 @@ final class PlayerSession: ObservableObject {
         return app.library.historyStore(for: historyOwner)
     }
     var episode: Episode { detail.episodes[index] }
-    var holdSpeed: Float { PlaybackSpeed.holdRate(for: app.speed) }
+    // Dragging changes the decoder only. A single commit at release updates the saved preference.
+    private var speedPreview: Float?
+    private var playbackRate: Float { speedPreview ?? app.speed }
+    var holdSpeed: Float { PlaybackSpeed.holdRate(for: playbackRate) }
 
     init(request: PlaybackRequest, app: AppModel) {
         detail = request.detail; index = request.index; initialPosition = request.position
@@ -384,6 +387,7 @@ final class PlayerSession: ObservableObject {
 
     func setSceneActive(_ active: Bool) {
         sceneActive = active
+        if !active { cancelSpeedPreview() }
         refreshWatchTime()
     }
 
@@ -433,12 +437,12 @@ final class PlayerSession: ObservableObject {
                         return
                     }
                     NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
-                    if self.desiredAutoPlay { self.queuePlayer?.playImmediately(atRate: self.app.speed) }
+                    if self.desiredAutoPlay { self.queuePlayer?.playImmediately(atRate: self.playbackRate) }
                     else { self.queuePlayer?.pause(); self.buffering = false; if self.surfaceDisplayed, self.activeItem?.status == .readyToPlay { self.firstFrame(ticket: ticket) } }
                 }
             }
         } else if autoPlay {
-            qp.playImmediately(atRate: app.speed)
+            qp.playImmediately(atRate: playbackRate)
         } else {
             qp.pause()
             buffering = false
@@ -511,7 +515,7 @@ final class PlayerSession: ObservableObject {
     func toggle() {
         if finished { load(index: index, startAt: 0, autoPlay: true, seamless: true) }
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
-        else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: app.speed) }
+        else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: playbackRate) }
     }
     func pause() {
         endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false
@@ -542,11 +546,33 @@ final class PlayerSession: ObservableObject {
         if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) }
         else { scrubbing = false; refreshWatchTime() }
     }
+    func previewSpeed(_ speed: Float) {
+        guard !stopped else { return }
+        let normalized = PlaybackSpeed.normalize(speed)
+        guard speedPreview != normalized else { return }
+        speedPreview = normalized
+        applyPlaybackRate()
+    }
+
+    func cancelSpeedPreview() {
+        guard speedPreview != nil else { return }
+        speedPreview = nil
+        applyPlaybackRate()
+    }
+
     func setSpeed(_ speed: Float) {
         let normalized = PlaybackSpeed.normalize(speed)
-        app.speed = normalized; holding = false
-        if isPlaying { player?.rate = normalized }
+        speedPreview = nil
+        if app.speed != normalized { app.speed = normalized }
+        applyPlaybackRate()
         updateNowPlayingInfo()
+    }
+
+    private func applyPlaybackRate() {
+        if holding { holding = false }
+        // A stale timeControlStatus after pausing must never resume playback.
+        guard desiredAutoPlay, let player, player.rate > 0, player.rate != playbackRate else { return }
+        player.rate = playbackRate
     }
     func setQuality(_ quality: String) {
         let normalized = PlaybackQuality.normalize(quality)
@@ -567,7 +593,7 @@ final class PlayerSession: ObservableObject {
         load(index: index, startAt: currentPos, autoPlay: shouldAutoPlay, seamless: true, checkQualityFallback: normalized)
     }
     func beginHold() { guard isPlaying, rendered, !scrubbing, !holding else { return }; holding = true; player?.rate = holdSpeed; Haptics.holdSpeedBegan() }
-    func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = app.speed } }
+    func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = playbackRate } }
     func setSeeking(_ editing: Bool) {
         defer { refreshWatchTime() }
         endHold()
@@ -615,7 +641,7 @@ final class PlayerSession: ObservableObject {
     func releaseGesture() {
         let resume = resumeAfterGesture; resumeAfterGesture = false
         guard resume, !stopped, !finished, error == nil, let player else { return }
-        endMessage = nil; player.playImmediately(atRate: app.speed)
+        endMessage = nil; player.playImmediately(atRate: playbackRate)
         refreshWatchTime()
     }
     func retry() { load(index: index, startAt: finished ? 0 : position, autoPlay: true, seamless: false) }
@@ -703,7 +729,7 @@ final class PlayerSession: ObservableObject {
         qp.automaticallyWaitsToMinimizeStalling = stream == nil
         attachObservers(to: nextItem, ticket: ticket)
         // A nonzero rate can still be waiting indefinitely at the episode boundary.
-        if desiredAutoPlay { qp.playImmediately(atRate: app.speed) }
+        if desiredAutoPlay { qp.playImmediately(atRate: playbackRate) }
         else { qp.pause() }
         refreshPlaybackState()
         if nextURL != nil { watchQueuedStart(ticket: ticket) }
@@ -812,7 +838,7 @@ final class PlayerSession: ObservableObject {
         guard !stopped, rendered, isPlaying, !prefetchStarted, index + 1 < detail.episodes.count else { return }
         // PiP and background playback need a queued next item near the end so audio continues seamlessly.
         let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
-        let nearEnd = duration > 0 && duration - position <= 15 * Double(app.speed)
+        let nearEnd = duration > 0 && duration - position <= 15 * Double(playbackRate)
         let streamNext = (pictureInPicture || app.backgroundPlayback) && allowAutoNext && nearEnd
         guard streamNext || (app.preloadNext && allowAutoNext && (currentStream == nil || progress >= 0.999)) else { return }
         prefetchStarted = true
@@ -1074,7 +1100,7 @@ final class PlayerSession: ObservableObject {
             MPMediaItemPropertyTitle: detail.drama.title,
             MPMediaItemPropertyArtist: "第 \(episode.index) 集 / 共 \(detail.episodes.count) 集",
             MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, position),
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(holding ? holdSpeed : app.speed) : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(holding ? holdSpeed : playbackRate) : 0.0,
         ]
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration

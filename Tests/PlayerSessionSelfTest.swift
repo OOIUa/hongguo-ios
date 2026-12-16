@@ -182,6 +182,35 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let second = player.items()[1]
         let nextTap = audioTap(second)
         precondition(audioTap(first) !== nextTap, "Episodes must not share gain history")
+        try await until("player ready for custom rates") { session.rendered && session.isPlaying }
+        let original = app.speed
+        session.previewSpeed(1.374)
+        precondition(player.rate == 1.37 && app.speed == original)
+        session.cancelSpeedPreview()
+        precondition(player.rate == original)
+        session.pause()
+        session.previewSpeed(2.41)
+        precondition(player.rate == 0 && app.speed == original)
+        session.setSpeed(2.41)
+        session.cancelSpeedPreview()
+        precondition(player.rate == 0 && app.speed == 2.41)
+        session.toggle()
+        try await until("resume at saved rate") { session.isPlaying && player.rate == 2.41 }
+        session.beginHold()
+        precondition(session.holding && player.rate == 2.41)
+        session.endHold()
+        session.previewSpeed(1.37)
+        session.setSpeed(1.37)
+        session.cancelSpeedPreview()
+        session.beginHold()
+        precondition(session.holding && player.rate == 2)
+        session.endHold()
+        precondition(player.rate == 1.37 && app.speed == 1.37)
+        session.previewSpeed(0.5)
+        session.setSceneActive(false)
+        precondition(player.rate == 1.37 && app.speed == 1.37 && player.currentItem === first)
+        session.setSceneActive(true)
+        print("PASS fine speed previews, cancel, paused commit, temporary hold and interruptions")
 
         // AVFoundation can deliver the end notification before it updates currentItem.
         // Keep the queued item intact until that update and ignore a duplicate late notification.

@@ -28,10 +28,10 @@ enum WebLoginRules {
         return try format(country: "86", number: number)
     }
     static func format(country: String, number: String) throws -> String {
-        let code = country.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "+", with: "")
+        let prefix = country.trimmingCharacters(in: .whitespaces)
+        let code = prefix.hasPrefix("+") ? String(prefix.dropFirst()) : prefix
         let digits = number.filter { !$0.isWhitespace && $0 != "-" }
-        guard code.range(of: "^[0-9]{1,4}$", options: .regularExpression) != nil,
-              digits.range(of: "^[0-9]{5,15}$", options: .regularExpression) != nil else { throw HGError.message("请输入有效手机号") }
+        guard validPhone(digits, country: code) else { throw HGError.message("请输入有效手机号") }
         return "+\(code) \(digits)"
     }
     /// Digits of a typed or autofilled number; a pasted +86 prefix is dropped rather than truncating the number.
@@ -39,26 +39,18 @@ enum WebLoginRules {
         let digits = raw.filter { $0.isASCII && $0.isNumber }
         return String((digits.count > 11 && digits.hasPrefix("86") ? String(digits.dropFirst(2)) : digits).prefix(11))
     }
-    static func phoneDigits(_ raw: String, country: String) -> String {
-        if country == "86" { return phoneDigits(raw) }
-        let digits = raw.filter { $0.isASCII && $0.isNumber }
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("+"), digits.count > country.count, digits.hasPrefix(country) {
-            return String(digits.dropFirst(country.count).prefix(15))
-        }
-        return String(digits.prefix(15))
-    }
     static func validMainlandPhone(_ digits: String) -> Bool { digits.range(of: "^1[3-9][0-9]{9}$", options: .regularExpression) != nil }
     static func validPhone(_ digits: String, country: String) -> Bool {
         if country == "86" { return validMainlandPhone(digits) }
-        return digits.range(of: "^[0-9]{5,15}$", options: .regularExpression) != nil
+        return PhoneDraft.validRegion(country) && PhoneDraft.lengths(country).contains(digits.count)
+            && digits.utf8.allSatisfy { (48...57).contains($0) }
     }
     static func masked(_ mobile: String) -> String {
         let parts = mobile.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1).map(String.init)
         let country = parts.count == 2 && parts[0].hasPrefix("+") ? parts[0] : "+86"
         let digits = parts.last ?? ""
         let body: String
-        if digits.count >= 7 {
+        if digits.count >= 8 {
             body = String(digits.prefix(3)) + "****" + String(digits.suffix(4))
         } else if digits.count >= 5 {
             body = String(digits.prefix(2)) + "****" + String(digits.suffix(2))
@@ -297,19 +289,24 @@ final class AppPhoneLogin {
     nonisolated static let passport = URL(string: "https://security.snssdk.com/")!
     private static let codeType = "24", verifyField = "verify_center_decision_conf"
     private static let sessionCookieNames = Set(["sessionid", "sessionid_ss"])
-    private let base: URL
+    private let base: URL?
     private let identity: AccountDeviceIdentity
     private let sign: Signer
+    private let internationalSigner: ProtocolSigner
     private let session: URLSession
     private var submittedCodes = Set<String>()
     private var mobile = ""
+    private var international: Bool { mobile.hasPrefix("+") }
+    private var inFlight = false
     private var ticket = ""
     private var codeSent = false
     private var cancelled = false
     private var nextSMSAt = Date.distantPast
 
-    init(base: URL = AppPhoneLogin.passport, identity: AccountDeviceIdentity, configuration: URLSessionConfiguration = .ephemeral, sign: @escaping Signer) {
+    init(base: URL? = nil, identity: AccountDeviceIdentity, configuration: URLSessionConfiguration = .ephemeral,
+         internationalSigner: ProtocolSigner = .shared, sign: @escaping Signer) {
         self.base = base; self.identity = identity; self.sign = sign
+        self.internationalSigner = internationalSigner
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
@@ -321,14 +318,16 @@ final class AppPhoneLogin {
     func cancel() { cancelled = true; codeSent = false; session.invalidateAndCancel() }
 
     func send(_ number: String) async throws -> (masked: String, retry: Int) {
-        guard Date() >= nextSMSAt else { throw HGError.message("请等待短信冷却后再试") }
+        guard !inFlight, Date() >= nextSMSAt else { throw HGError.message("请等待短信冷却后再试") }
         let formatted = try WebLoginRules.phone(number)
         mobile = formatted.hasPrefix("+86 ") ? String(formatted.dropFirst(4)) : formatted
+        inFlight = true
+        defer { inFlight = false }
         codeSent = false; ticket = ""; submittedCodes = []
-        let (reply, _) = try await call("passport/mobile/send_code/v1/", params: ["mobile": mobile, "type": Self.codeType], form: false)
+        let (reply, _) = try await call(code: nil)
         let data = ProtocolJSON.dictionary(reply["data"])
-        guard Self.accepted(reply, data: data) else { throw Self.failure(data) }
-        ticket = ProtocolJSON.text(data["mobile_ticket"])
+        if let failure = failure(reply, data: data, sending: true) { throw failure }
+        if !international { ticket = ProtocolJSON.text(data["mobile_ticket"]) }
         let raw = ProtocolJSON.integer(data["retry_time"]), retry = min(max(raw == 0 ? 60 : raw, 1), 3600)
         nextSMSAt = Date().addingTimeInterval(TimeInterval(retry))
         codeSent = true
@@ -336,17 +335,17 @@ final class AppPhoneLogin {
     }
 
     func verify(_ code: String) async throws -> AccountCredentials {
-        guard codeSent else { throw HGError.message("请先重新获取验证码") }
+        guard !inFlight, codeSent else { throw HGError.message("请先重新获取验证码") }
         guard code.range(of: "^[0-9]{4,8}$", options: .regularExpression) != nil else { throw HGError.message("请输入 4—8 位验证码") }
         guard submittedCodes.insert(code).inserted else { throw WebLoginFailure(message: "这个验证码已提交过，请输入新的验证码", canRetryCode: true) }
+        inFlight = true
+        defer { inFlight = false }
         codeSent = false
-        let (reply, cookies) = try await call("passport/mobile/sms_login/",
-            params: ["mobile": mobile, "code": code, "type": Self.codeType, "mobile_ticket": ticket], form: true)
+        let (reply, cookies) = try await call(code: code)
         let data = ProtocolJSON.dictionary(reply["data"])
-        guard Self.accepted(reply, data: data) else {
-            let failure = Self.failure(data)
+        if let failure = failure(reply, data: data, sending: false) {
             codeSent = failure.canRetryCode
-            if codeSent, let fresh = data["mobile_ticket"] as? String, !fresh.isEmpty { ticket = fresh }
+            if !international, codeSent, let fresh = data["mobile_ticket"] as? String, !fresh.isEmpty { ticket = fresh }
             throw failure
         }
         guard !cookies.isEmpty else {
@@ -356,15 +355,15 @@ final class AppPhoneLogin {
         return identity.credentials(cookie: header)
     }
 
-    private static func accepted(_ reply: [String: Any], data: [String: Any]) -> Bool {
-        ProtocolJSON.text(reply["message"]) == "success" && ProtocolJSON.integer(data["error_code"]) == 0 &&
-        data[verifyField] == nil && ProtocolJSON.text(data["captcha"]).isEmpty
-    }
-
     /// Raw provider text is never shown.
-    private static func failure(_ data: [String: Any]) -> WebLoginFailure {
-        let code = data["error_code"] == nil ? -1 : ProtocolJSON.integer(data["error_code"])
-        let verification = data[verifyField] != nil, captcha = !ProtocolJSON.text(data["captcha"]).isEmpty
+    private func failure(_ reply: [String: Any], data: [String: Any], sending: Bool) -> WebLoginFailure? {
+        let status = international ? InternationalSMS.status(reply, data: data) : ProtocolJSON.integer(data["error_code"])
+        let verification = data[Self.verifyField] != nil || (international && reply[Self.verifyField] != nil)
+        let captcha = !ProtocolJSON.text(data["captcha"]).isEmpty ||
+            (international && (InternationalSMS.needsVerification(data) || InternationalSMS.needsVerification(reply)))
+        if ProtocolJSON.text(reply["message"]) == "success", status == 0, !verification, !captcha,
+           !international || reply["data"] is [String: Any] { return nil }
+        let code = international ? (status == 0 ? nil : status) : (data["error_code"] == nil ? -1 : status)
         let needsWebsite = verification || captcha || code == 1105
         let message: String
         if verification { message = "红果要求完成滑块验证，请到官网登录页面完成" }
@@ -377,15 +376,17 @@ final class AppPhoneLogin {
             case 1105: message = "红果要求额外验证，请到官网登录页面完成"
             case 1106, 1107: message = "请求过于频繁，请稍后再试"
             case 1203: message = "错误次数过多或验证码已过期，请重新获取验证码"
-            default: message = "手机号登录失败，请稍后重试"
+            default: message = international && sending ? "获取验证码失败" : "手机号登录失败，请稍后重试"
             }
         }
-        return WebLoginFailure(message: "\(message)（错误码 \(code)）", canRetryCode: !needsWebsite && (code == 1102 || code == 1202), needsWebsite: needsWebsite)
+        let detail = code.map { "\(message)（错误码 \($0)）" } ?? message
+        return WebLoginFailure(message: detail, canRetryCode: !sending && !needsWebsite && (code == 1102 || code == 1202), needsWebsite: needsWebsite)
     }
 
-    private func call(_ path: String, params: [String: String], form: Bool) async throws -> ([String: Any], [String: String]) {
-        try Task.checkCancellation()
-        guard !cancelled else { throw CancellationError() }
+    private func mainlandRequest(address: String, code: String?) async throws -> URLRequest {
+        let form = code != nil
+        var params = ["mobile": mobile, "type": Self.codeType]
+        if let code { params["code"] = code; params["mobile_ticket"] = ticket }
         var device = identity.profile
         device["device_id"] = identity.deviceID; device["iid"] = identity.installID
         for key in ["version_code", "manifest_version_code", "update_version_code", "pv_player"] { device[key] = "73932" }
@@ -396,10 +397,7 @@ final class AppPhoneLogin {
         // The official App identifies the device outside the query; sending these two here is judged an abnormal device.
         var query = device.filter { $0.key != "device_id" && $0.key != "iid" }
         if !form { query.merge(passport) { _, new in new } }
-        let address = base.appendingPathComponent(path).absoluteString
-        let signed = try await sign(path.hasSuffix("/") && !address.hasSuffix("/") ? address + "/" : address, query.sorted { $0.key < $1.key }.map { [$0.key, $0.value] }, body, device)
-        try Task.checkCancellation()
-        guard !cancelled else { throw CancellationError() }
+        let signed = try await sign(address, query.sorted { $0.key < $1.key }.map { [$0.key, $0.value] }, body, device)
         var request = URLRequest(url: signed.url)
         request.httpShouldHandleCookies = false
         request.httpMethod = form ? "POST" : "GET"
@@ -414,7 +412,28 @@ final class AppPhoneLogin {
             request.setValue("3.7.2.cn", forHTTPHeaderField: "x-vc-bdturing-sdk-version")
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         }
-        // The mobile ticket continues the same SMS attempt without forwarding send_code cookies.
+        return request
+    }
+
+    private func call(code: String?) async throws -> ([String: Any], [String: String]) {
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+        let path = code == nil ? "passport/mobile/send_code/v1/" : "passport/mobile/sms_login/"
+        let host = base ?? (international ? InternationalSMS.passport : Self.passport)
+        let address = host.appendingPathComponent(path, isDirectory: true).absoluteString
+        let request: URLRequest
+        if international {
+            request = try await InternationalSMS.request(address: address, identity: identity, mobile: mobile,
+                                                         code: code, signer: internationalSigner)
+        } else {
+            request = try await mainlandRequest(address: address, code: code)
+        }
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+        guard let url = request.url, url.scheme == host.scheme, url.host == host.host, url.port == host.port else {
+            throw HGError.message("不支持的登录地址")
+        }
+        // The send-stage cookies are never forwarded to verification, even when the provider returns a session.
         let (bytes, response) = try await session.data(for: request)
         try Task.checkCancellation()
         guard !cancelled else { throw CancellationError() }
@@ -425,7 +444,7 @@ final class AppPhoneLogin {
             if let key = item.key as? String, let value = item.value as? String { result[key] = value }
         }
         var cookies: [String: String] = [:]
-        for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: signed.url)
+        for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
         where Self.sessionCookieNames.contains(cookie.name) && !cookie.value.isEmpty {
             cookies[cookie.name] = cookie.value
         }

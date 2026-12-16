@@ -302,37 +302,13 @@ struct PlayerMoreSheet: View {
             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
 
-            // Speed Grouped Card
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Text("播放倍速")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                    Spacer()
-                    Text("长按画面临时 \(PlaybackSpeed.label(session.holdSpeed))")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.48))
-                }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
-                    ForEach(PlaybackSpeed.options, id: \.self) { speed in
-                        let selected = model.speed == speed
-                        Button {
-                            session.setSpeed(speed)
-                        } label: {
-                            Text(PlaybackSpeed.label(speed))
-                                .font(.caption.weight(selected ? .semibold : .regular).monospacedDigit())
-                                .foregroundStyle(selected ? .white : .white.opacity(0.72))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 32)
-                                .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("player.more.speed.\(PlaybackSpeed.label(speed))")
-                    }
-                }
-                .padding(4)
-                .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.06), lineWidth: 1))
+            VStack(alignment: .leading, spacing: 8) {
+                PlaybackSpeedControls(speed: model.speed, accent: accent, identifier: "player.more.speed",
+                                      preview: session.previewSpeed, cancelPreview: session.cancelSpeedPreview,
+                                      commit: session.setSpeed)
+                Text("长按画面临时 \(PlaybackSpeed.label(session.holdSpeed))")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.55))
             }
             .padding(12)
             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))

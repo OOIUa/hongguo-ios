@@ -125,10 +125,10 @@ function rc4Gorgon(data, key) {
     let i = 0; j = 0;
     return Buffer.from(data.map((value) => { i += 1; const x = s[i]; j += x; const y = s[j & 255]; s[i] = y; return value ^ s[(y + y) & 255]; }));
 }
-function xGorgon(query, body, timestamp, random) {
+function xGorgon(query, body, timestamp, random, stream = rc4Gorgon) {
     const sdk = Buffer.alloc(4); sdk.writeUInt32LE(67503104);
     const input = Buffer.concat([crypto.createHash('md5').update(query).digest().subarray(0, 4), body ? crypto.createHash('md5').update(body).digest().subarray(0, 4) : Buffer.alloc(4), Buffer.alloc(4), sdk, be32(timestamp)]);
-    const key = [0x4a, 0x40, 0x16, (random >> 8) & 255, 0x47, 0x6c, 0x01, random & 255]; const out = rc4Gorgon([...input], key);
+    const key = [0x4a, 0x40, 0x16, (random >> 8) & 255, 0x47, 0x6c, 0x01, random & 255]; const out = stream([...input], key);
     for (let i = 0; i < out.length; i += 1) { let value = out[i]; value = ((value >> 4) | (value << 4)) & 255; const next = i + 1 < out.length ? out[i + 1] : out[0]; out[i] = (~(reverseBits((next ^ value) & 255) ^ 20)) & 255; }
     return Buffer.concat([Buffer.from('8404', 'hex'), Buffer.from([random & 255, (random >> 8) & 255, 0x40, 0x01]), out]).toString('hex');
 }
@@ -196,3 +196,40 @@ function hgSignExact(url, bodyBase64, deviceJSON) {
   return JSON.stringify(headers);
 }
 function hgBranch(url, bodyBase64) { return branchOf(url,bodyBase64===null?null:Buffer.from(bodyBase64,'base64'),Math.floor(Date.now()/1000)); }
+
+// International SMS only (hongguo-android 1e617a8, InternationalSms.kt). Keep the
+// full swaps isolated from the existing mainland and catalogue signer.
+function internationalSMSStream(data, key) {
+    const s = Array.from({length: 256}, (_, i) => i);
+    let j = 0;
+    function swap(i, offset) {
+        j = (j + s[i] + offset) & 255;
+        [s[i], s[j]] = [s[j], s[i]];
+    }
+    for (let i = 0; i < 256; i++) swap(i, key[i % key.length]);
+    j = 0;
+    return Buffer.from(data.map((value, n) => {
+        swap(n + 1, 0);
+        return value ^ s[(s[n + 1] + s[j]) & 255];
+    }));
+}
+
+function hgSignedInternationalSMS(base, encodedQuery, payloadBase64) {
+    const body = Buffer.from(payloadBase64, 'base64');
+    const now = Date.now(), ts = Math.floor(now / 1000);
+    for (let ticket = now; ticket < now + 256; ticket++) {
+        const query = '_rticket=' + ticket + '&' + encodedQuery;
+        const url = base + '?' + query;
+        if (branchOf(url, body, ts) !== 2) continue;
+        const trace = be32(now).toString('hex') + '10' + crypto.randomBytes(8).toString('hex');
+        const nonce = crypto.randomBytes(2);
+        return JSON.stringify({url, headers: {
+            'x-khronos': String(ts), 'x-ss-req-ticket': String(ticket),
+            'x-argus': le32(ts).toString('base64'), 'x-ladon': be32(ts).toString('base64'),
+            'x-helios': helios(ts), 'x-ss-stub': md5(body),
+            'x-gorgon': xGorgon(query, body, ts, nonce[0] + 256 * nonce[1], internationalSMSStream),
+            'x-tt-trace-id': '00-' + trace + '-' + trace.slice(0, 16) + '-01'
+        }});
+    }
+    throw new Error('signature unavailable');
+}

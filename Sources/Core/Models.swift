@@ -200,10 +200,13 @@ extension VideoTrack {
 }
 
 enum PlaybackSpeed {
-    static let options: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]
+    static let range: ClosedRange<Float> = 0.5...3
+    static let step: Float = 0.01
+    static let presets: [Float] = [0.75, 1, 1.25, 1.5, 2]
 
     static func normalize(_ raw: Float) -> Float {
-        options.contains(raw) ? raw : 1
+        guard range.contains(raw) else { return 1 }
+        return (raw * 100).rounded() / 100
     }
 
     static func holdRate(for currentSpeed: Float) -> Float {
@@ -211,7 +214,7 @@ enum PlaybackSpeed {
     }
 
     static func label(_ speed: Float) -> String {
-        String(format: "%g×", speed)
+        String(format: "%g×", normalize(speed))
     }
 }
 

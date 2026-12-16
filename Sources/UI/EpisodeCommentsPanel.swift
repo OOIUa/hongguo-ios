@@ -12,10 +12,33 @@ private enum EpisodeCommentsColors {
     static let rule = Color.white.opacity(0.09)
 }
 
-struct EpisodeCommentsPanel: View {
-    static let footerBackground = EpisodeCommentsColors.footerBackground
+/// Use the whole window for orientation and the safe area for interactive content.
+/// The player and the feed keep their video layers mounted when the drawer changes sides.
+struct EpisodeCommentsLayout {
+    let side: Bool
+    let stage: CGSize
+    let drawer: CGSize
+    var transition: AnyTransition { .move(edge: side ? .trailing : .bottom).combined(with: .opacity) }
 
+    init(in geometry: GeometryProxy, visible: Bool) {
+        let safe = geometry.size
+        let insets = geometry.safeAreaInsets
+        side = safe.width + insets.leading + insets.trailing > safe.height + insets.top + insets.bottom
+        if side {
+            let width = min(safe.width * 0.45, 400)
+            drawer = CGSize(width: width, height: safe.height)
+            stage = CGSize(width: visible ? safe.width - width : safe.width, height: safe.height)
+        } else {
+            let height = min(max(safe.height * 0.62, 220), max(0, safe.height - 40))
+            drawer = CGSize(width: safe.width, height: height)
+            stage = CGSize(width: safe.width, height: visible ? safe.height - height : safe.height)
+        }
+    }
+}
+
+struct EpisodeCommentsPanel: View {
     let episodeNumber: Int
+    let side: Bool
     let onClose: () -> Void
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var account = AccountService.shared
@@ -23,19 +46,16 @@ struct EpisodeCommentsPanel: View {
     @State private var emojiPackReady = false
     @State private var showsLogin = false
 
-    init(seriesID: String, episodeID: String, episodeNumber: Int, onClose: @escaping () -> Void) {
+    init(seriesID: String, episodeID: String, episodeNumber: Int, side: Bool, onClose: @escaping () -> Void) {
         self.episodeNumber = episodeNumber
+        self.side = side
         self.onClose = onClose
         _comments = StateObject(wrappedValue: EpisodeCommentsModel(seriesID: seriesID, episodeID: episodeID))
     }
 
-    static func height(in availableHeight: CGFloat) -> CGFloat {
-        min(max(availableHeight * 0.62, 220), max(0, availableHeight - 40))
-    }
-
     var body: some View {
         GeometryReader { geometry in
-            EpisodeCommentsDrawer(episodeNumber: episodeNumber, canRefresh: !comments.loading,
+            EpisodeCommentsDrawer(episodeNumber: episodeNumber, side: side, canRefresh: !comments.loading,
                                   canClose: !comments.sending, onRefresh: comments.refresh, onClose: onClose) {
                 commentList
                 composer(compact: geometry.size.height < 220)
@@ -165,7 +185,7 @@ struct EpisodeCommentsPanel: View {
                             else { Text("发送").font(.subheadline.weight(.semibold)) }
                         }
                         .frame(minWidth: 58, minHeight: 44)
-                        .foregroundStyle(comments.canSend ? Self.footerBackground : EpisodeCommentsColors.muted)
+                        .foregroundStyle(comments.canSend ? EpisodeCommentsColors.footerBackground : EpisodeCommentsColors.muted)
                         .background(comments.canSend ? EpisodeCommentsColors.accent : EpisodeCommentsColors.controlFill, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -192,7 +212,8 @@ struct EpisodeCommentsPanel: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background { Self.footerBackground.ignoresSafeArea(.container, edges: .bottom) }
+        // Only the outer drawer paints into the home indicator area.
+        .background { EpisodeCommentsColors.footerBackground }
         .overlay(alignment: .top) {
             Rectangle().fill(EpisodeCommentsColors.rule).frame(height: 1).allowsHitTesting(false)
         }
@@ -214,6 +235,7 @@ private struct LastVisibleEpisodeCommentKey: PreferenceKey {
 
 struct EpisodeCommentsDrawer<Content: View>: View {
     let episodeNumber: Int?
+    let side: Bool
     let canRefresh: Bool
     let canClose: Bool
     let onRefresh: () -> Void
@@ -223,9 +245,10 @@ struct EpisodeCommentsDrawer<Content: View>: View {
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.18)))
     private var dragOffset: CGFloat = 0
 
-    init(episodeNumber: Int? = nil, canRefresh: Bool, canClose: Bool = true, onRefresh: @escaping () -> Void,
+    init(episodeNumber: Int? = nil, side: Bool, canRefresh: Bool, canClose: Bool = true, onRefresh: @escaping () -> Void,
          onClose: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.episodeNumber = episodeNumber
+        self.side = side
         self.canRefresh = canRefresh
         self.canClose = canClose
         self.onRefresh = onRefresh
@@ -239,25 +262,30 @@ struct EpisodeCommentsDrawer<Content: View>: View {
             content
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("episodeComments.drawer")
         .background {
-            EpisodeCommentsDrawerShape().fill(
+            EpisodeCommentsDrawerShape(side: side).fill(
                 LinearGradient(colors: [EpisodeCommentsColors.headerBackground, EpisodeCommentsColors.footerBackground],
                                startPoint: .top, endPoint: .bottom)
             )
+            .ignoresSafeArea(.container, edges: side ? [.trailing, .bottom] : .bottom)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("episodeComments.drawer")
-        .offset(y: max(dragOffset, closingOffset))
+        .offset(x: side ? max(dragOffset, closingOffset) : 0, y: side ? 0 : max(dragOffset, closingOffset))
         .tint(EpisodeCommentsColors.accent)
         .environment(\.colorScheme, .dark)
     }
 
     private var header: some View {
         VStack(spacing: 0) {
-            Capsule().fill(EpisodeCommentsColors.ink.opacity(0.28))
-                .frame(width: 34, height: 4)
-                .padding(.top, 8)
-                .accessibilityHidden(true)
+            if !side {
+                Capsule().fill(EpisodeCommentsColors.ink.opacity(0.28))
+                    .frame(width: 34, height: 4)
+                    .padding(.top, 8)
+                    .accessibilityHidden(true)
+            }
             HStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Text("本集评论").font(.headline.weight(.semibold)).accessibilityAddTraits(.isHeader)
@@ -269,6 +297,7 @@ struct EpisodeCommentsDrawer<Content: View>: View {
                         .background(EpisodeCommentsColors.accent.opacity(0.11), in: Capsule())
                 }
                 .lineLimit(1)
+                .minimumScaleFactor(0.78)
                 .accessibilityElement(children: .combine)
 
                 Spacer(minLength: 4)
@@ -287,6 +316,7 @@ struct EpisodeCommentsDrawer<Content: View>: View {
                 .accessibilityIdentifier("episodeComments.done")
             }
             .buttonStyle(.borderless)
+            .padding(.top, side ? 6 : 0)
             .padding(.leading, 16)
             .padding(.trailing, 10)
         }
@@ -310,16 +340,21 @@ struct EpisodeCommentsDrawer<Content: View>: View {
     private var dismissDrag: some Gesture {
         DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .updating($dragOffset) { value, offset, _ in
-                let travel = value.translation
-                offset = canClose && travel.height > abs(travel.width) ? travel.height : 0
+                offset = canClose ? dismissalDistance(value.translation) : 0
             }
             .onEnded { value in
-                let travel = value.translation
-                guard canClose, travel.height > abs(travel.width), travel.height >= 20,
-                      travel.height >= 64 || value.predictedEndTranslation.height >= 120 else { return }
-                closingOffset = travel.height
+                let travel = dismissalDistance(value.translation)
+                guard canClose, travel >= 20,
+                      travel >= 64 || dismissalDistance(value.predictedEndTranslation) >= 120 else { return }
+                closingOffset = travel
                 onClose()
             }
+    }
+
+    private func dismissalDistance(_ travel: CGSize) -> CGFloat {
+        let along = side ? travel.width : travel.height
+        let across = side ? travel.height : travel.width
+        return along > abs(across) ? along : 0
     }
 }
 
@@ -338,8 +373,9 @@ struct EpisodeCommentsLoadFailure: View {
 }
 
 private struct EpisodeCommentsDrawerShape: Shape {
+    let side: Bool
     func path(in rect: CGRect) -> Path {
-        Path(UIBezierPath(roundedRect: rect, byRoundingCorners: [.topLeft, .topRight],
+        Path(UIBezierPath(roundedRect: rect, byRoundingCorners: side ? [.topLeft, .bottomLeft] : [.topLeft, .topRight],
                           cornerRadii: CGSize(width: 20, height: 20)).cgPath)
     }
 }

@@ -61,7 +61,43 @@ struct WebLoginSelfTest {
         try await fails("short-phone-rejected", containing: "有效手机号") { _ = try WebLoginRules.phone("12345") }; pass()
         try check(WebLoginRules.masked("+86 13800138000") == "138****8000", "masked-phone"); pass()
         try check(WebLoginRules.masked("+852 91234567") == "+852 912****4567", "masked-international-phone"); pass()
-        try check(WebLoginRules.phoneDigits("+852 9123-4567", country: "852") == "91234567", "international-phone-digits"); pass()
+        var draft = PhoneDraft()
+        draft.update("+852 9123-4567")
+        try check(draft.country == "852" && draft.number == "91234567" && draft.valid, "international-phone-digits"); pass()
+        draft.update("+44 7700 900123")
+        try check(draft.country == "44" && draft.forSending == "+44 7700900123" && draft.valid, "paste-not-truncated"); pass()
+        draft.update("")
+        for digit in "008860912345678" { draft.update(draft.number + String(digit)) }
+        try check(draft.country == "886" && draft.number == "0912345678" && draft.valid, "type-00-prefix"); pass()
+        draft.update("886912345678")
+        try check(draft.number == "912345678", "strip-repeated-prefix-when-too-long"); pass()
+        draft.update("886123456")
+        try check(draft.number == "886123456", "preserve-local-prefix"); pass()
+        draft.update("+62 8123456789012")
+        try check(draft.country == "62" && draft.valid, "added-region"); pass()
+        draft.select("86")
+        try check(draft.number == "8123456789012" && !draft.valid, "changing-region-does-not-truncate"); pass()
+        draft.update("+354 7654321")
+        try check(draft.number == "+3547654321" && !draft.valid, "unknown-prefix-not-sent"); pass()
+        draft.select("354")
+        try check(draft.country == "354" && draft.number == "7654321" && draft.valid, "custom-region-resolves-draft"); pass()
+        draft.update("+86 138-0013-8000")
+        try check(draft.country == "86" && draft.forSending == "13800138000" && draft.valid, "back-to-mainland"); pass()
+        try check(PhoneDraft.regions.count == 18 && Set(PhoneDraft.regions.map(\.code)).count == 18, "region-catalog"); pass()
+        try check(WebLoginRules.masked("+63 9123467") == "+63 91****67", "mask-short-local-number"); pass()
+        for invalid in ["+852 1234567", "+886 91234567", "+886 886912345678", "+852 123456789", "+00 12345678",
+                        "+886 9123x5678", "+354 1234567890123", "+86 12345678901"] {
+            try await fails("invalid-international-number") { _ = try WebLoginRules.phone(invalid) }; pass()
+        }
+        for (number, grouped) in [
+            ("+886 912345678", "+886912 3456 78"), ("+886 0912345678", "+886091 2345 678"),
+            ("+852 61234567", "+8526123 4567"), ("+81 09012345678", "+81090 1234 5678"),
+            ("+82 10123456", "+82101 2345 6"), ("+62 8123456789012", "+62812 345 678 901 2"),
+            ("+971 501234567", "+971501 234 567")
+        ] {
+            let actual = try InternationalSMS.wirePhone(WebLoginRules.phone(number))
+            try check(actual == grouped, "international-number-grouping"); pass()
+        }
         try check(WebLoginRules.validPhone("91234567", country: "852") && !WebLoginRules.validPhone("1234", country: "852"), "valid-international-phone"); pass()
         try check(WebLoginRules.mix("+86 1") == "2e3d332534", "mix-hex"); pass()
         try check(WebLoginRules.mix("\u{5}") == "0", "mix-unpadded-like-kotlin"); pass()
@@ -125,13 +161,14 @@ struct WebLoginSelfTest {
 
         // App passport SMS channel.
         let deviceIdentity = AccountDeviceIdentity(deviceID: "7012345678901234", installID: "8012345678901234", profile: [
-            "device_type": "OfflinePhone", "cdid": "account-cdid", "openudid": "account-openudid",
+            "device_type": "Offline Phone", "resolution": "1280*2772", "cdid": "account-cdid", "openudid": "account-openudid",
             "clientudid": "account-clientudid", "apk_first_install_time": "1800000000000"
         ], appDeviceCookie: "install_id=8012345678901234; ttreq=registered-ttreq; sessionid=should-not-override")
+        let smsSigner = ProtocolSigner(resourceDirectory: URL(fileURLWithPath: "Sources/Networking", isDirectory: true))
         func appLogin() -> AppPhoneLogin {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [ScriptedProtocol.self]
-            return AppPhoneLogin(base: URL(string: "https://passport.test/")!, identity: deviceIdentity, configuration: configuration) { base, query, body, device in
+            return AppPhoneLogin(base: URL(string: "https://passport.test/")!, identity: deviceIdentity, configuration: configuration, internationalSigner: smsSigner) { base, query, body, device in
                 precondition(device["device_id"] == deviceIdentity.deviceID && device["iid"] == deviceIdentity.installID && device["version_code"] == "73932")
                 for (name, value) in deviceIdentity.profile { precondition(device[name] == value) }
                 var components = URLComponents(string: base)!
@@ -159,7 +196,7 @@ struct WebLoginSelfTest {
                   phoneCredentials.device == deviceIdentity.profile && phoneCredentials.appDeviceCookie == deviceIdentity.appDeviceCookie, "passport-credentials"); pass()
         let appDevice = phoneCredentials.appDevice(base: ["device_type": "PlaybackPhone"])
         try check(appDevice["device_id"] == deviceIdentity.deviceID && appDevice["iid"] == deviceIdentity.installID &&
-                  appDevice["device_type"] == "OfflinePhone" && appDevice["cdid"] == "account-cdid", "passport-cloud-device-binding"); pass()
+                  appDevice["device_type"] == "Offline Phone" && appDevice["cdid"] == "account-cdid", "passport-cloud-device-binding"); pass()
         try check(AccountCredentials.cookiePairs(phoneCredentials.appRequestCookie) == ["sessionid": "abc", "sessionid_ss": "abc-secure",
                   "install_id": deviceIdentity.installID, "ttreq": "registered-ttreq"], "passport-cloud-cookie-binding"); pass()
         try check(ScriptedProtocol.requests.count == 2 && ScriptedProtocol.requests[1].httpMethod == "POST" && ScriptedProtocol.requests[1].url!.path == "/passport/mobile/sms_login", "passport-first-endpoint"); pass()
@@ -211,6 +248,76 @@ struct WebLoginSelfTest {
         phone = appLogin(); _ = try await phone.send("13800138000")
         try await fails("passport-redirect", containing: "HTTP 302") { _ = try await phone.verify("123456") }; pass()
         try check(!ScriptedProtocol.requests.contains { $0.url?.host == "elsewhere.test" }, "passport-no-redirect-request"); pass()
+
+        // Non-mainland requests use the real local signer with an offline URLProtocol and a reserved test host.
+        ScriptedProtocol.reset([codeSent, loginResponse])
+        phone = appLogin()
+        let foreign = try await phone.send("+886 0912345678")
+        try check(foreign.masked == "+886 091****5678" && foreign.retry == 45, "outside-mainland-sent"); pass()
+        try await fails("shared-cooldown", containing: "冷却") { _ = try await phone.send("13800138000") }; pass()
+        let foreignLogin = try await phone.verify("012345")
+        try check(foreignLogin.cookie == phoneCredentials.cookie && foreignLogin.deviceID == deviceIdentity.deviceID &&
+                  foreignLogin.installID == deviceIdentity.installID, "outside-mainland-session-device"); pass()
+        try check(ScriptedProtocol.requests.count == 2, "outside-mainland-one-send-one-verify"); pass()
+        for (index, request) in ScriptedProtocol.requests.enumerated() {
+            let address = request.url!.absoluteString
+            let path = index == 0 ? "send_code/v1" : "sms_login"
+            try check(request.httpMethod == "POST" && address.hasPrefix("https://passport.test/passport/mobile/\(path)/?_rticket="), "outside-mainland-post"); pass()
+            try check(address.contains("device_type=Offline+Phone") && address.contains("resolution=1280%2A2772") &&
+                      address.contains("version_code=73532") && address.contains("device_id=\(deviceIdentity.deviceID)") &&
+                      address.contains("iid=\(deviceIdentity.installID)") && !address.contains("clientudid") &&
+                      !address.contains("mobile=") && !address.contains("mobile_ticket"), "outside-mainland-query"); pass()
+            let form = ScriptedProtocol.bodies[index]
+            let expected = index == 0 ? "auto_read=0&" : "code=353437363130&"
+            let suffix = index == 0 ? "&type=3731&unbind_exist=34" : ""
+            try check(form == "account_sdk_source=app&" + expected +
+                      "mix_mode=1&mobile=\(WebLoginRules.mix("+886091 2345 678"))&passport_support_flow=captcha%2Cverify" + suffix,
+                      "outside-mainland-mixed-form"); pass()
+            try check(request.value(forHTTPHeaderField: "Cookie") == "install_id=8012345678901234; ttreq=registered-ttreq" &&
+                      request.value(forHTTPHeaderField: "User-Agent")?.contains("Offline Phone") == true, "outside-mainland-registration-only"); pass()
+            let hash = HGCrypto.md5(Data(form.utf8)).hexString.uppercased()
+            let args = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!
+            try check(request.value(forHTTPHeaderField: "X-SS-STUB") == hash &&
+                      request.value(forHTTPHeaderField: "X-SS-Req-Ticket") == item(args, "_rticket") &&
+                      request.value(forHTTPHeaderField: "X-Gorgon")?.count == 52 &&
+                      request.value(forHTTPHeaderField: "X-Medusa") == nil, "outside-mainland-signed-body"); pass()
+        }
+        ScriptedProtocol.reset([codeSent, error(1202), loginResponse])
+        phone = appLogin(); _ = try await phone.send("+852 61234567")
+        try await fails("foreign-wrong-code", containing: "验证码有误") { _ = try await phone.verify("123456") }; pass()
+        try await fails("foreign-repeat", containing: "已提交过") { _ = try await phone.verify("123456") }; pass()
+        _ = try await phone.verify("654321")
+        try check(ScriptedProtocol.requests.count == 3, "foreign-retry-only-manual-new-code"); pass()
+        for malformed in [
+            #"{"message":"success","data":{},"error_code":7}"#,
+            #"{"message":"success","data":{"error_code":"unknown"}}"#,
+            #"{"message":"success","error_code":false,"data":{}}"#,
+            #"{"message":"success"}"#
+        ] {
+            ScriptedProtocol.reset([json(malformed)])
+            phone = appLogin()
+            try await fails("foreign-reject-malformed", containing: "获取验证码失败") { _ = try await phone.send("+886 912345678") }; pass()
+            try await fails("foreign-not-sent", containing: "重新获取") { _ = try await phone.verify("654321") }; pass()
+        }
+        for challenge in [
+            #"{"message":"success","data":{"verify_ways":[{"type":"sms"}]}}"#,
+            #"{"message":"success","data":{"sms_code_key":"private","encrypt_uid":"private"}}"#,
+            #"{"message":"success","verify_center_decision_conf":{},"data":{"error_code":1202}}"#,
+            #"{"message":"success","captcha":"private","data":{}}"#
+        ] {
+            ScriptedProtocol.reset([codeSent, json(challenge, ["Set-Cookie": "sessionid=unverified; Path=/"])])
+            phone = appLogin(); _ = try await phone.send("+852 61234567")
+            do { _ = try await phone.verify("123456"); throw HGError.message("foreign-challenge-not-reported") }
+            catch let failure as WebLoginFailure {
+                try check(failure.needsWebsite && !failure.canRetryCode && !failure.message.contains("private"), "foreign-challenge"); pass()
+            }
+            try await fails("foreign-challenge-stops", containing: "重新获取") { _ = try await phone.verify("654321") }; pass()
+            try check(ScriptedProtocol.requests.count == 2, "foreign-no-fallback"); pass()
+        }
+        ScriptedProtocol.reset([ScriptedProtocol.Reply(status: 503, headers: ["Retry-After": "0"]), codeSent])
+        phone = appLogin()
+        try await fails("foreign-failed-send", containing: "HTTP 503") { _ = try await phone.send("+852 61234567") }; pass()
+        try check(ScriptedProtocol.requests.count == 1, "foreign-no-replay"); pass()
 
         let legacyJSON = #"{"cookie":"sessionid=legacy","source":"APP","deviceID":"1905892595378490","installID":"1905892595382586","device":{},"appDeviceCookie":""}"#
         let legacy = try JSONDecoder().decode(AccountCredentials.self, from: Data(legacyJSON.utf8))

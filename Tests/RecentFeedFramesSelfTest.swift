@@ -15,6 +15,20 @@ enum RecentFeedFramesSelfTest {
     }
 
     static func main() async throws {
+        let portraitVideo = CGSize(width: 720, height: 1280)
+        func mode(_ width: CGFloat, _ height: CGFloat, source: CGSize = portraitVideo,
+                  comments: Bool = false) -> PlayerAspectMode {
+            FeedPicture.aspectMode(video: source, viewport: CGSize(width: width, height: height), commentsOpen: comments)
+        }
+        precondition(mode(990, 2000) == .zoom && mode(989, 2000) == .fit)
+        precondition(mode(900, 1408) == .zoom && mode(900, 1407) == .fit)
+        precondition(mode(390, 844) == .fit && mode(390, 762) == .zoom)
+        precondition(mode(390, 762, comments: true) == .fit && mode(762, 390) == .fit)
+        precondition(mode(390, 762, source: .zero) == .fit && mode(0, 0) == .fit)
+        precondition(mode(390, 400, source: CGSize(width: 720, height: 720)) == .fit)
+        precondition(mode(762, 390, source: CGSize(width: 1280, height: 720)) == .fit)
+        print("PASS visible feed viewport, both 12% crop boundaries, comments and landscape fit")
+
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let root = base.appendingPathComponent("feed-return-frames")
         let orphan = root.appendingPathComponent("previous-session/1.jpg")
@@ -35,7 +49,7 @@ enum RecentFeedFramesSelfTest {
         }
         func lookup(_ card: Drama, cache: RecentFeedFrames = frames, owner: String? = nil,
                     quality: String = "", history: LibraryEntry? = nil, episode: String? = nil) -> CGImage? {
-            cache.find(card, history: history, playingEpisodeID: episode, owner: owner, quality: quality)
+            cache.find(card, history: history, playingEpisodeID: episode, owner: owner, quality: quality)?.image
         }
         func capture(_ i: Int, cache: RecentFeedFrames = frames, history: LibraryEntry? = nil) {
             let drama = card(i)
@@ -55,8 +69,11 @@ enum RecentFeedFramesSelfTest {
         precondition(changes >= 24 && !FileManager.default.fileExists(atPath: orphan.path))
         for i in 1...24 { precondition(lookup(card(i)) != nil) }
         precondition(lookup(card(1))?.width == 80 && lookup(card(24))?.width == 320)
+        let thumbnailSize = frames.find(card(1), history: nil, playingEpisodeID: nil, owner: nil, quality: "")?.presentationSize
+        precondition(thumbnailSize == CGSize(width: 320, height: 180))
         await frames.warm([card(1).id])
         precondition(lookup(card(1))?.width == 320 && lookup(card(1))?.height == 180)
+        precondition(frames.find(card(1), history: nil, playingEpisodeID: nil, owner: nil, quality: "")?.presentationSize == thumbnailSize)
         print("PASS actual decoded frames, 24 retained thumbnails and recovery of the sharp frame")
 
         let history = LibraryEntry(drama: card(1), episodeID: "second", episodeIndex: 2, position: 2, updatedAt: Date())
@@ -122,6 +139,8 @@ enum RecentFeedFramesSelfTest {
         next.pause()
         let still = lookup(drama, history: history)!
         precondition(still.width == 180 && still.height == 320 && lookup(card(2)) == nil)
+        let size = frames.find(drama, history: history, playingEpisodeID: nil, owner: nil, quality: "")!.presentationSize
+        precondition(size == CGSize(width: 180, height: 320) && mode(390, 762, source: size) == .zoom)
         var changed = history
         changed.position += 10
         precondition(lookup(drama, history: changed) == nil)

@@ -17,3 +17,18 @@ for (const fixture of fixtures) {
   if (actual !== fixture.sha256) throw new Error('Pinned signing oracle mismatch');
 }
 console.log(`PASS: ${fixtures.length} independently executed Node Buffer/crypto signing vectors.`);
+
+// International passport fixtures from hongguo-android InternationalSmsTest.
+const passport = { Buffer, Uint32Array, crypto: nodeCrypto };
+vm.createContext(passport);
+vm.runInContext(source, passport);
+for (const [query, form, time, nonce, expected] of [
+  ['aid=8662&_rticket=1700000000123', 'mobile=2e3d3037333437362531303332&mix_mode=1', 1700000000, 17767,
+   '84046745400107befaaa090287763014e58993aa0d31128cabba'],
+  ['aid=8662&iid=7000000000000000002', 'code=343736313033&mobile=2e3d333334373625313033323d', 1791994999, 65535,
+   '8404ffff4001c2bd97403d84840808fb85d22a58a82f5df7c697']
+]) {
+  const actual = passport.xGorgon(query, Buffer.from(form), time, nonce, passport.internationalSMSStream);
+  if (actual !== expected) throw new Error('International SMS signing vector mismatch');
+}
+console.log('PASS: 2 international SMS signing vectors.');

@@ -88,36 +88,45 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let drawerHeight = commentsVisible ? EpisodeCommentsPanel.height(in: geometry.size.height) : 0
-            let stageHeight = max(1, geometry.size.height - drawerHeight)
-            VStack(spacing: 0) {
-                playbackStage(in: geometry)
-                    .frame(height: stageHeight)
-                if commentsVisible {
-                    commentsPanel
-                        .frame(height: drawerHeight)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .zIndex(1)
+            let layout = EpisodeCommentsLayout(in: geometry, visible: commentsVisible)
+            playbackStage(in: geometry)
+                .frame(width: layout.stage.width, height: layout.stage.height)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .overlay(alignment: .bottomTrailing) {
+                    if commentsVisible {
+                        commentsPanel(side: layout.side)
+                            .frame(width: layout.drawer.width, height: layout.drawer.height)
+                            .transition(layout.transition)
+                    }
                 }
-            }
-            .background {
-                // Keep the same player layer and expand it to the full screen whenever the drawer is closed.
-                GeometryReader { full in
-                    let videoHeight = commentsVisible ? min(full.size.height, stageHeight + geometry.safeAreaInsets.top) : full.size.height
-                    pages(height: videoHeight)
-                        .frame(maxHeight: .infinity, alignment: .top)
-                        .onAppear { updatePlaybackBounds(full.size) }
-                        .onChange(of: full.size, perform: updatePlaybackBounds)
-                }.background(.black).ignoresSafeArea().allowsHitTesting(false)
-            }
-            .onAppear { playerInsets = geometry.safeAreaInsets }
-            .onChange(of: geometry.safeAreaInsets) { insets in playerInsets = insets }
+                .background {
+                    // Keep the same layer centered in the area left by the drawer and keyboard.
+                    GeometryReader { full in
+                        let beside = commentsVisible && layout.side
+                        let videoHeight = commentsVisible
+                            ? min(full.size.height, layout.stage.height + geometry.safeAreaInsets.top) : full.size.height
+                        pages(height: videoHeight)
+                            .frame(width: beside ? layout.stage.width : full.size.width)
+                            .padding(.leading, beside ? geometry.safeAreaInsets.leading : 0)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .onAppear { updatePlaybackBounds(full.size) }
+                            .onChange(of: full.size, perform: updatePlaybackBounds)
+                    }.background(.black).ignoresSafeArea().allowsHitTesting(false)
+                }
+                .onAppear { playerInsets = geometry.safeAreaInsets }
+                .onChange(of: geometry.safeAreaInsets) { insets in playerInsets = insets }
+        }
+        .allowsHitTesting(!speedsVisible)
+        .accessibilityHidden(speedsVisible)
+        .overlay {
+            PlaybackSpeedPopup(isPresented: $speedsVisible, style: model.speedPopupStyle, speed: model.speed,
+                               preview: session.previewSpeed, cancelPreview: session.cancelSpeedPreview,
+                               commit: session.setSpeed)
         }
         .preferredColorScheme(.dark)
             .statusBarHidden(landscape || portraitImmersive)
             .persistentSystemOverlays(landscape && chromeHidden ? .hidden : .automatic)
             .sheet(isPresented: $episodesVisible) { episodeSheet }
-            .sheet(isPresented: $speedsVisible) { speedSheet }
             .sheet(isPresented: $danmakuVisible) { danmakuSheet }
             .sheet(isPresented: $moreVisible) { moreSheet }
             .sheet(isPresented: $detailVisible, onDismiss: detailClosed) { detailSheet }
@@ -140,6 +149,7 @@ struct PlayerScreen: View {
                 InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false)
             }
             .onChange(of: scenePhase) { phase in
+                if phase != .active { speedsVisible = false }
                 session.setSceneActive(phase == .active)
                 if phase == .active {
                     surface.setVideoLayerAttached(true)
@@ -163,6 +173,7 @@ struct PlayerScreen: View {
                 }
             }
             .onChange(of: landscape) { _ in
+                speedsVisible = false
                 dragCancelled()
                 cleanScreen = false
                 clearLandscapeGestureHud()
@@ -194,7 +205,10 @@ struct PlayerScreen: View {
                 if !Task.isCancelled { cleanScreen = true }
             }
             .onChange(of: episodesVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: speedsVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: speedsVisible) { shown in
+                if shown { session.endHold(); clearLandscapeGestureHud() }
+                else { session.cancelSpeedPreview() }
+            }
             .onChange(of: danmakuVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
             .onChange(of: moreVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
             .onChange(of: detailVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
@@ -978,13 +992,7 @@ struct PlayerScreen: View {
                 .accessibilityLabel(model.danmaku.enabled ? "关闭弹幕" : "开启弹幕")
                 .accessibilityIdentifier("player.danmaku")
 
-                Menu {
-                    Picker("播放倍速", selection: Binding(get: { model.speed }, set: { session.setSpeed($0) })) {
-                        ForEach(PlaybackSpeed.options, id: \.self) { speed in
-                            Text(PlaybackSpeed.label(speed)).tag(speed)
-                        }
-                    }
-                } label: {
+                Button { speedsVisible = true } label: {
                     Text(PlaybackSpeed.label(model.speed))
                         .font(.footnote.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.white)
@@ -1039,10 +1047,10 @@ struct PlayerScreen: View {
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 
-    private var commentsPanel: some View {
+    private func commentsPanel(side: Bool) -> some View {
         let episode = session.episode
         return EpisodeCommentsPanel(seriesID: session.detail.drama.id, episodeID: episode.id,
-                                    episodeNumber: episode.index, onClose: closeComments)
+                                    episodeNumber: episode.index, side: side, onClose: closeComments)
             .id(episode.id)
             .environmentObject(model)
             .environmentObject(library)
@@ -1055,10 +1063,6 @@ struct PlayerScreen: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { detailVisible = false } } }
         }.environment(\.colorScheme, session.app.isDark ? .dark : .light).preferredColorScheme(session.app.isDark ? .dark : .light)
         .presentationDragIndicator(.visible)
-    }
-
-    private var speedSheet: some View {
-        NavigationStack { List { ForEach(PlaybackSpeed.options, id: \.self) { speed in Button { session.setSpeed(speed); speedsVisible = false } label: { HStack { Text(PlaybackSpeed.label(speed)); Spacer(); if model.speed == speed { Image(systemName: "checkmark").foregroundStyle(Color(hex: 0xF08058)) } }.foregroundStyle(.white).frame(minHeight: 28) } } }.navigationTitle("播放倍速").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { speedsVisible = false } } } }.presentationDetents([.height(580), .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 
     private var moreSheet: some View {
