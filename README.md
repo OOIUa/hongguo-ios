@@ -22,7 +22,7 @@
 
 推荐方式：在全能签的「软件源」中添加下面任一地址，之后有新版本会在源里直接显示。三条线路共用一份 `source.json`，加速线路仅为订阅请求添加代理前缀。已使用旧加速地址的用户请重新添加下方地址。
 
-软件源同时列出最新正式版和等待转正的所有 Beta 版。正式版发布后，对应的 Beta 版会从列表移除，仍可在 [GitHub Releases](https://github.com/OOIUa/hongguo-ios/releases) 下载。
+软件源将最新正式版和等待转正的所有 Beta 版放在一起，按构建号（build）从大到小排列，首项可能是 Beta 版。应用内默认只检查正式版。正式版发布后，对应的 Beta 版会从列表移除，仍可在 [GitHub Releases](https://github.com/OOIUa/hongguo-ios/releases) 下载。
 
 | 线路 | 软件源地址 |
 | --- | --- |

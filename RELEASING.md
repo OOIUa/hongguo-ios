@@ -4,7 +4,7 @@
 
 ## 常规发布
 
-1. 在 `Configuration/Release.json` 中递增 `version` 和 `build`，填写 `releaseNotes`，再运行 `python3 scripts/generate_project.py`。
+1. 在 `Configuration/Release.json` 中递增 `version` 和 `build`，填写应用内更新摘要 `releaseNotes` 和 GitHub 发布说明 `releaseNotesSections`，再运行 `python3 scripts/generate_project.py`。Release 标题只写版本标签。正文按「新增」「优化」「修复」顺序使用三级标题，每条更新独占一个列表项，省略空分类。
 2. 提交源码并推送到 `main`。
 3. 为该提交创建与配置一致的标签并推送：
 
@@ -14,7 +14,7 @@
    ```
 
 4. GitHub Actions（`.github/workflows/release.yml`，`xcode-27` runner）依次运行离线测试、构建无签名设备包、校验 IPA 的版本、部署目标、SDK 与签名状态，从实际 IPA 生成大小、SHA-256 和两份清单，上传 Release，最后把清单同步回 `main` 的 `distribution/`。
-5. 核对 Release 附件、三条线路共用的 `source.json` 及应用内 `update.json` 的版本、字节数和 SHA-256。
+5. 核对 Release 附件、三条线路共用的 `source.json` 及应用内 `update.json` 的版本、字节数和 SHA-256。订阅内所有版本统一按 `build` 数值降序排列。核对正式版时按版本号查找对应条目，首项可能是 Beta。
 
 普通源码提交不会触发发布。仓库需允许 Actions 写入内容。请勿手工填写包哈希或覆盖已发布的 IPA。
 

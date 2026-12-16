@@ -150,10 +150,11 @@ class FeedTests(unittest.TestCase):
         stable_bytes = stable_file.read_bytes()
         source = self.output / "source.json"
         stable = {name: json.loads((self.output / name).read_text()) for name in feeds.GENERATED}
-        tags = ["v0.1.2-beta.1", "v0.1.2-beta.2"]
+        tags = ["v0.1.2-beta.1", "v0.1.2-beta.2", "v0.1.3-beta.1"]
         docs = {"v0.1.1": stable}
-        for number, tag in enumerate(tags, start=1):
-            config = dict(self.config, version="0.1.2", build=2+number)
+        # The stable build falls between betas. Lexicographic and tag ordering both give the wrong result.
+        for number, (tag, build) in enumerate(zip(tags, (10, 9, 1)), start=1):
+            config = dict(self.config, version=tag[1:].split("-")[0], build=build)
             docs[tag] = feeds.make_documents(config, {"sha256": str(number)*64, "size": number*1024},
                                               stable["update.json"]["publishedAt"], tag)
         latest = json.dumps({"tag_name": "v0.1.1"})
@@ -167,12 +168,20 @@ class FeedTests(unittest.TestCase):
         sync()
         sync(check=True)
         apps = json.loads(source.read_text())["apps"]
-        self.assertEqual([app["build"] for app in apps], [2, 4, 3])
-        self.assertEqual([app["version"] for app in apps], ["0.1.1", "0.1.2-beta.2", "0.1.2-beta.1"])
-        for app, tag in zip(apps, ["v0.1.1", *reversed(tags)]):
+        self.assertEqual([app["build"] for app in apps], [10, 9, 2, 1])
+        self.assertEqual([app["version"] for app in apps], ["0.1.2-beta.1", "0.1.2-beta.2", "0.1.1", "0.1.3-beta.1"])
+        self.assertEqual(json.loads(source.read_text())["sourceURL"], stable["source.json"]["sourceURL"])
+        for app, tag in zip(apps, [tags[0], tags[1], "v0.1.1", tags[2]]):
             for key in ("downloadURL", "sha256"):
                 self.assertEqual(app[key], docs[tag]["update.json"][key])
         self.assertEqual(stable_file.read_bytes(), stable_bytes)
+        out_of_order = json.loads(source.read_text())
+        out_of_order["apps"].reverse()
+        source.write_text(json.dumps(out_of_order))
+        with self.assertRaisesRegex(feeds.ValidationError, "source.json"):
+            sync(check=True)
+        self.assertEqual(json.loads(source.read_text()), out_of_order)
+        sync()
         before = source.read_bytes()
         with self.assertRaises(feeds.ValidationError):
             sync("v0.1.2-beta.3")
@@ -180,6 +189,24 @@ class FeedTests(unittest.TestCase):
         with self.assertRaises(feeds.ValidationError):
             sync()
         self.assertEqual(source.read_bytes(), before)
+
+    def test_stable_promotion_excludes_its_betas_and_keeps_a_newer_beta(self):
+        self.package()
+        self.generate()
+        stable = {name: json.loads((self.output / name).read_text()) for name in feeds.GENERATED}
+        pending_tag = "v0.1.2-beta.1"
+        pending = feeds.make_documents(dict(self.config, version="0.1.2", build=3),
+                                       {"sha256": "a" * 64, "size": 123}, "2026-10-29T12:00:00Z", pending_tag)
+        releases = [{"tag_name": tag, "draft": False, "prerelease": True}
+                    for tag in ("v0.1.1-beta.1", "v0.1.1-beta.2", pending_tag)]
+        with mock.patch.object(feeds.subprocess, "check_output",
+                               side_effect=[json.dumps({"tag_name": "v0.1.1"}), json.dumps([releases])]), \
+             mock.patch.object(feeds, "published_documents",
+                               side_effect=lambda repo, tag: {"v0.1.1": stable, pending_tag: pending}[tag]):
+            feeds.subscriptions(self.config["repository"], "v0.1.1", self.output)
+        apps = json.loads((self.output / "source.json").read_text())["apps"]
+        self.assertEqual([app["version"] for app in apps], ["0.1.2-beta.1", "0.1.1"])
+        self.assertEqual(json.loads((self.output / "update.json").read_text()), stable["update.json"])
 
     def test_beta_requires_exact_tag_and_separate_staging(self):
         for tag in ("v0.1.1-beta.0", "v0.1.1-beta.01", "v0.1.1-beta", "v0.1.2-beta.1", "v0.1.1-beta.1\n", "v0.1.1-rc.1"):

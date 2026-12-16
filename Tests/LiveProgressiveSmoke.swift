@@ -5,6 +5,93 @@ import AVFoundation
 import CoreVideo
 
 @main struct LiveProgressiveSmoke {
+    // Only the batch video_tab route is eligible. A failure must never turn into a successful fallback.
+    private static func checkBatchTab(_ episodes: [String], api: DramaAPI, cache: ProgressiveCache) async throws {
+        guard !episodes.isEmpty, Set(episodes).count == episodes.count,
+              episodes.allSatisfy({ ProtocolJSON.identifier($0) != nil }) else { throw MediaError.unavailable }
+        let identity = try await DramaAPI.withPlaybackBudget(DramaAPI.playbackBudget) {
+            try await api.freshPlaybackIdentity()
+        }
+        var empty = false
+        for (index, episode) in episodes.enumerated() {
+            let track: VideoTrack
+            do {
+                track = try await DramaAPI.withPlaybackBudget(DramaAPI.playbackBudget) {
+                    try await api.playbackTrack(routes: [], identity: { identity },
+                        tabV5: { try await api.readBatchTabV5(episodeID: episode, identity: $0) },
+                        read: { _, _ in fatalError("Unexpected compatibility reader") },
+                        use: { try await api.modelTrack($0) })
+                }
+            } catch {
+                let trace = await api.lastPlaybackTrace
+                print("FAIL batch video_tab sample=\(index + 1) trace=\(trace)")
+                guard trace == "T=0B" else { throw error }
+                empty = true
+                continue
+            }
+            guard await api.lastPlaybackTrace == "T=ok" else { throw MediaError.invalidMedia }
+            let source = try await ProgressiveSource.open(track: track, episodeID: episode, cache: cache)
+            let playback = await ProgressivePlayback.make(source: source)
+            defer { playback.close() }
+            let result = try await verifySeek(playback.asset, source: source)
+            await source.close()
+            print("PASS batch video_tab sample=\(index + 1) trace=T=ok \(result)")
+        }
+        if empty { throw MediaError.unavailable }
+    }
+
+    @MainActor private static func verifySeek(_ asset: AVAsset, source: ProgressiveSource) async throws -> String {
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 1
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        item.add(output)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        defer { player.pause(); player.replaceCurrentItem(with: nil) }
+        func frame(after target: Double) async throws -> (size: String, time: Double) {
+            let deadline = ContinuousClock.now + .seconds(25)
+            while ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+                guard item.status != .failed else { throw MediaError.unavailable }
+                var displayed = CMTime.invalid
+                if let frame = output.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: &displayed),
+                   displayed.seconds >= target - 0.15 {
+                    return ("\(CVPixelBufferGetWidth(frame))x\(CVPixelBufferGetHeight(frame))", displayed.seconds)
+                }
+            }
+            throw MediaError.unavailable
+        }
+        player.playImmediately(atRate: 1)
+        let first = try await frame(after: 0)
+        let metrics = await source.metrics()
+        let duration = try await asset.load(.duration).seconds
+        let target = duration * 0.7
+        guard metrics.networkBytes < metrics.length, duration.isFinite, target > first.time + 1 else {
+            throw MediaError.invalidMedia
+        }
+        guard await player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                                toleranceBefore: .zero, toleranceAfter: .zero) else { throw MediaError.unavailable }
+        player.playImmediately(atRate: 1)
+        let sought = try await frame(after: target)
+        guard first.size == sought.size else { throw MediaError.invalidMedia }
+        return "frame=\(first.size) first_bytes=\(metrics.networkBytes)/\(metrics.length) "
+            + String(format: "seek=%.2fs rendered=%.2fs duration=%.2fs", target, sought.time, duration)
+    }
+
+    // Isolate the new reader so a successful single or web fallback cannot hide a preload failure.
+    private static func preloadOnly(_ episodeID: String, api: DramaAPI) async throws -> VideoTrack {
+        guard ProtocolJSON.identifier(episodeID) != nil else { throw MediaError.unavailable }
+        return try await DramaAPI.withPlaybackBudget(DramaAPI.playbackBudget) {
+            try await api.playbackTrack(routes: [],
+                identity: { try await api.freshPlaybackIdentity() },
+                preload: { try await api.readMobilePlayback(episodeID: episodeID, identity: $0, route: .preload) },
+                read: { _, _ in fatalError("Unexpected compatibility reader in preload-only test") },
+                use: { try await api.modelTrack($0) })
+        }
+    }
+
     static func main() async {
         var stage = "initializing"
         var playback: ProgressivePlayback?
@@ -14,16 +101,38 @@ import CoreVideo
             guard CommandLine.arguments.contains("--live"), CommandLine.arguments.count >= 3 else { return }
             let resources = URL(fileURLWithPath: CommandLine.arguments.last!, isDirectory: true)
             let api = DramaAPI(resourceDirectory: resources)
+            if CommandLine.arguments.contains("--tab-v5-only") {
+                stage = "batch-video-tab"
+                let episodes = CommandLine.arguments.filter { $0.hasPrefix("--episode=") }
+                    .map { String($0.dropFirst("--episode=".count)) }
+                guard !episodes.isEmpty, !CommandLine.arguments.contains("--preload-only") else {
+                    print("Use --tab-v5-only with --episode=<id> and without --preload-only")
+                    exit(2)
+                }
+                try await checkBatchTab(episodes, api: api, cache: ProgressiveCache(root: cacheRoot))
+                return
+            }
             stage = "track"
-            let page = try await api.home(feed: "hot", offset: 0)
-            guard let drama = page.dramas.first else { throw MediaError.unavailable }
-            let detail = try await api.detail(drama: drama)
-            guard let episode = detail.episodes.first else { throw MediaError.unavailable }
-            let requested = CommandLine.arguments.first(where: { $0.hasPrefix("--episode=") })?.dropFirst("--episode=".count).description ?? episode.id
-            let seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
+            let explicit = CommandLine.arguments.first(where: { $0.hasPrefix("--episode=") })?.dropFirst("--episode=".count).description
+            let requested: String
             let track: VideoTrack
+            let preload = CommandLine.arguments.contains("--preload-only")
+            let seriesID: String?
+            if preload {
+                guard let explicit else { print("--preload-only requires --episode=<id>"); exit(2) }
+                requested = explicit
+                seriesID = nil
+                stage = "preload"
+            } else {
+                let page = try await api.home(feed: "hot", offset: 0)
+                guard let drama = page.dramas.first else { throw MediaError.unavailable }
+                let detail = try await api.detail(drama: drama)
+                guard let episode = detail.episodes.first else { throw MediaError.unavailable }
+                requested = explicit ?? episode.id
+                seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
+            }
             do {
-                track = try await api.track(episodeID: requested, seriesID: seriesID)
+                track = try await preload ? preloadOnly(requested, api: api) : api.track(episodeID: requested, seriesID: seriesID)
             } catch {
                 print("playback_trace=\(await api.lastPlaybackTrace)")
                 throw error

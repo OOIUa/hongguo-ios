@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from N3urda/hongguoTV 6672b55, including the issue 61 capability repair.
+// Preload request based on jackotom/hongguo-drama v9.9.2, src/native/app-source.js (preloadRequest).
 import Foundation
 
 /// Shared registration/query/UA profile, aligned with lvguo-core 1.1.9 (98e13a6).
@@ -43,8 +44,9 @@ enum PlaybackRequestProfile {
 
 extension DramaAPI {
     enum MultiModelRoute {
-        case player, legacy
+        case preload, player, legacy
         var url: String {
+            if self == .preload { return "https://reading.snssdk.com/novel/player/multi_video_model/preload/v1" }
             let base = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/"
             return base + (self == .player ? "player/v1/" : "v1/")
         }
@@ -92,11 +94,14 @@ extension DramaAPI {
 
     static func multiModelPayload(episodeID: String, route: MultiModelRoute) throws -> [String: Any] {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
-        var options: [String: Any] = ["detail_page_version":0, "device_level":1, "disable_digg_stat":false,
+        var options: [String: Any] = ["detail_page_version":0, "device_level":route == .preload ? 2 : 1, "disable_digg_stat":false,
             "disable_video_relate_book":false, "need_all_video_definition":true, "need_mp4_align":false,
             "use_os_player":false, "use_server_dns":false, "video_platform":1024]
-        var payload: [String: Any] = ["mixed_video_id_map":["1":[episodeID]]]
+        let contentType = route == .preload ? "1004" : "1"
+        var payload: [String: Any] = ["mixed_video_id_map":[contentType:[episodeID]]]
         switch route {
+        case .preload:
+            payload["dr_scene"] = "preload"
         case .player:
             options["caller_scene"] = "player"
             payload["dr_scene"] = "player"
@@ -110,6 +115,20 @@ extension DramaAPI {
 
     static func mobileBody(episodeID: String, route: MultiModelRoute = .player) throws -> Data {
         try HGCrypto.gzip(ProtocolJSON.data(multiModelPayload(episodeID: episodeID, route: route)))
+    }
+
+    static func multiModelRequest(episodeID: String, route: MultiModelRoute, identity: RegisteredIdentity,
+                                  signer: ProtocolSigner, now: Int64) async throws -> (request: SignedProtocolRequest, body: Data) {
+        let body = try mobileBody(episodeID: episodeID, route: route)
+        let device = deviceQuery(identity)
+        let signed = try await signer.signedPlaybackV5(baseURL: route.url,
+            query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device, now: now)
+        var headers = signed.headers
+        headers["User-Agent"] = mobileUserAgent
+        headers["Accept"] = "application/json"
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        headers["Content-Encoding"] = "gzip"
+        return (SignedProtocolRequest(url: signed.url, headers: headers), body)
     }
 
     /// 与 Android v0.8.5 共用单集请求格式。复用本地组件，不附带账号 Cookie。
@@ -180,17 +199,28 @@ extension DramaAPI {
         return model
     }
 
-    static func mobileVideoModel(_ data: Data, episodeID: String) throws -> [String: Any]? {
+    static func mobileVideoModel(_ data: Data, episodeID: String, route: MultiModelRoute = .player) throws -> [String: Any]? {
+        try indexedVideoModel(data, episodeID: episodeID, preferContentType: route == .preload)
+    }
+
+    static func indexedVideoModel(_ data: Data, episodeID: String, preferContentType: Bool = true) throws -> [String: Any]? {
         guard let payload = try episodePayload(data, episodeID: episodeID) else { return nil }
-        for entries in [ProtocolJSON.dictionary(payload["1"]), ProtocolJSON.dictionary(payload["1004"]), payload] {
-            guard let raw = entries[episodeID] else { continue }
-            let entry = ProtocolJSON.dictionary(raw)
-            guard try playbackRowMatches(entries, episodeID: episodeID),
-                  try playbackRowMatches(entry, episodeID: episodeID) else { return nil }
-            let model = ProtocolJSON.dictionary(entry["video_model"])
-            guard !model.isEmpty, try playbackRowMatches(model, episodeID: episodeID) else { return nil }
-            return model
+        let entries: [String: Any]
+        if preferContentType {
+            // hongguo-drama v9.9.2 app-race-source.js chooses one index before looking up the episode.
+            // A missing episode in the selected index must not be replaced from a different partition.
+            let index = ["1004", "video_model_data"].first { payload[$0] != nil && !(payload[$0] is NSNull) }
+            entries = index.map { ProtocolJSON.dictionary(payload[$0]) } ?? payload
+        } else {
+            let maps = [ProtocolJSON.dictionary(payload["1"]), ProtocolJSON.dictionary(payload["1004"]), payload]
+            guard let matching = maps.first(where: { $0[episodeID] != nil }) else { return nil }
+            entries = matching
         }
-        return nil
+        guard try playbackRowMatches(entries, episodeID: episodeID), let raw = entries[episodeID] else { return nil }
+        let entry = ProtocolJSON.dictionary(raw)
+        guard try playbackRowMatches(entry, episodeID: episodeID) else { return nil }
+        let model = ProtocolJSON.dictionary(entry["video_model"])
+        guard !model.isEmpty, try playbackRowMatches(model, episodeID: episodeID) else { return nil }
+        return model
     }
 }

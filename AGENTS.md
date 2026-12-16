@@ -16,7 +16,7 @@
 - 使用 `scripts/build-unsigned.sh` 生成设备包，通过 `scripts/verify-ipa.py` 校验无签名、设备架构、版本与资源。
 - **每次推送新版本都必须同步更新全能签源和应用内更新清单**，不能仅上传 IPA 或只修改版本号。
 - 实际 IPA 的大小、SHA-256、版本、build 校验通过后，才能运行 `scripts/generate-feeds.py` 生成 `distribution/update.json` 和 `distribution/source.json`。
-- 全能签源标题为「红果独立版」。同一份 `source.json` 展示最新正式版和所有尚未转正的公开 Beta，发布对应正式版时移除对应 Beta 条目，保留原 Release 资源。应用内默认更新清单只指向正式版，Beta 更新清单随对应 Release 提供。
+- 全能签源标题为「红果独立版」。同一份 `source.json` 展示最新正式版和所有尚未转正的公开 Beta，统一按 `build` 数值从大到小排列，最大号排最前。发布对应正式版时移除对应 Beta 条目，保留原 Release 资源。应用内默认更新清单只指向正式版，Beta 更新清单随对应 Release 提供。
 - 全能签源统一托管于 GitHub。官方源使用 GitHub Raw + GitHub Releases；加速源分别通过 `https://gh-proxy.com/`、`https://ghfast.top/` 为订阅请求添加前缀，不再为每条线路生成文件。代理可失效，保留官方直连与切换线路。
 - 稳定官方源：`https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json`。
 - 加速源一：`https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json`。

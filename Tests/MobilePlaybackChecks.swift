@@ -4,6 +4,7 @@ import JavaScriptCore
 
 func checkMobilePlayback(context: JSContext, root: URL) async throws {
     try await checkPlaybackHTTPResponses()
+    try await checkBatchVideoTab(resources: root.appendingPathComponent("Sources/Networking"))
     context.evaluateScript(try String(contentsOf: root.appendingPathComponent("Sources/Networking/PlayerSignV5.js"), encoding: .utf8))
     precondition(context.exception == nil, "v5 runtime initialization")
     for kind in ["carrier", "f13"] {
@@ -55,11 +56,18 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
                  ["use_os_player", "false"], ["video_id", "1234"]] {
         precondition(tab.contains(pair))
     }
-    for route in [DramaAPI.MultiModelRoute.player, .legacy] {
+    for route in [DramaAPI.MultiModelRoute.preload, .player, .legacy] {
         let payload = try DramaAPI.multiModelPayload(episodeID: "1234", route: route)
         let options = ProtocolJSON.dictionary(payload["biz_param"])
-        precondition(payload["mixed_video_id_map"] as? [String: [String]] == ["1":["1234"]])
+        let contentType = route == .preload ? "1004" : "1"
+        precondition(payload["mixed_video_id_map"] as? [String: [String]] == [contentType:["1234"]])
+        precondition(options["device_level"] as? Int == (route == .preload ? 2 : 1))
+        precondition(options["video_platform"] as? Int == 1024)
         switch route {
+        case .preload:
+            precondition(route.url == "https://reading.snssdk.com/novel/player/multi_video_model/preload/v1")
+            precondition(payload["dr_scene"] as? String == "preload" && payload.count == 3)
+            precondition(options["caller_scene"] == nil && options["need_all_video_definition"] as? Bool == true)
         case .player:
             precondition(route.url.hasSuffix("/player/v1/") && payload["dr_scene"] as? String == "player")
             precondition(options["caller_scene"] as? String == "player" && payload["content_type"] == nil && payload["video_id"] == nil)
@@ -69,6 +77,23 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
         }
     }
     let signer = ProtocolSigner(resourceDirectory: root.appendingPathComponent("Sources/Networking"))
+    let (preload, preloadBody) = try await DramaAPI.multiModelRequest(episodeID: "1234", route: .preload,
+        identity: identity, signer: signer, now: 1_800_000_000_000)
+    precondition(preload.url.absoluteString.hasPrefix(DramaAPI.MultiModelRoute.preload.url + "?"))
+    let preloadQuery = URLComponents(url: preload.url, resolvingAgainstBaseURL: false)!.queryItems!
+    for (key, value) in device { precondition(preloadQuery.first { $0.name == key }?.value == value) }
+    let expected = try HGCrypto.gzip(ProtocolJSON.data(DramaAPI.multiModelPayload(episodeID: "1234", route: .preload)))
+    precondition(preloadBody == expected && preload.headers["Content-Encoding"] == "gzip")
+    precondition(preload.headers["x-ss-stub"] == HGCrypto.md5(preloadBody).hexString.uppercased())
+    precondition(preload.headers["User-Agent"] == DramaAPI.mobileUserAgent)
+    precondition(preload.headers.keys.allSatisfy { $0.lowercased() != "cookie" })
+    for name in ["x-khronos", "x-helios", "x-medusa"] { precondition(preload.headers[name]?.isEmpty == false) }
+    for invalid in ["", "0", "1234,5678", " 1234"] {
+        do {
+            _ = try DramaAPI.mobileBody(episodeID: invalid, route: .preload)
+            preconditionFailure("Invalid preload episode accepted")
+        } catch is HGError {}
+    }
     let (single, compressed) = try await DramaAPI.singleV5Request(episodeID: "1234", identity: identity,
         signer: signer, now: 1_800_000_000_000)
     precondition(single.url.absoluteString.hasPrefix(DramaAPI.singleV5URL + "?"))
@@ -139,6 +164,7 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
         precondition(exact != nil && unrelated == nil)
     }
     let modelText = String(decoding: try ProtocolJSON.data(model), as: UTF8.self)
+    try checkPreloadModels(model: model, modelText: modelText)
     for payload: [String: Any] in [
         ["video_model_data":["1234":["video_model":modelText]], "video_model":["video_id":"5678"]],
         ["video_id":"1234", "video_model":modelText],
@@ -176,6 +202,122 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     do { _ = try DramaAPI.mobileVideoModel(Data(repeating: 0, count: 2 * 1024 * 1024 + 1), episodeID: "1234"); preconditionFailure("Oversized model accepted") }
     catch is HGError { }
     print("PASS mobile v5: 32 independent digest vectors, 4 carriers, exact gzip/identity binding, both model maps, refusal and size limits; bodyless video_tab GET carries only khronos/helios/medusa with the 7.4.3.32 tab query, the full official device context and klink_egdi when registered")
+}
+
+private final class BatchTabFixture: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, url.absoluteString.hasPrefix(DramaAPI.videoTabV5URL + "?"),
+              request.httpMethod == "GET", request.httpBody == nil, request.httpBodyStream == nil,
+              request.value(forHTTPHeaderField: "Cookie") == nil,
+              request.value(forHTTPHeaderField: "Authorization") == nil,
+              request.value(forHTTPHeaderField: "Content-Type") == nil,
+              request.value(forHTTPHeaderField: "Content-Encoding") == nil,
+              let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "video_id" })?.value else { fatalError("Unexpected batch request") }
+        let body: String
+        switch id {
+        case "1234":
+            body = #"{"code":0,"data":{"video_model_data":{"1234":{"video_model":{"video_list":[{}]}}}}}"#
+        case "1235":
+            body = #"{"code":0,"data":{"video_model_data":{"1235":{"can_play":false,"video_model":{"video_list":[{}]}}}}}"#
+        case "1236":
+            body = #"{"code":0,"data":{"video_model_data":{"1236":{"vid":"1237","video_model":{"video_list":[{}]}}}}}"#
+        default: fatalError("Unexpected batch episode")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private func checkBatchVideoTab(resources: URL) async throws {
+    let identity = RegisteredIdentity(deviceID: "1111111111111111111", installID: "2222222222222222222",
+        cdid: UUID().uuidString.lowercased(), appDeviceCookie: "never-forward", egdi: "unused")
+    let builder = UpstreamVideoTab(resourceDirectory: resources)
+    let request = try await builder.request(episodeID: "1234", identity: identity)
+    let address = request.url.absoluteString
+    let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)!.queryItems!
+    precondition(query.first { $0.name == "need_all_video_definition" }?.value == "1")
+    precondition(!address.contains("never-forward") && !address.contains("unused"))
+    func reject(_ url: String, extraHeaders: [String: String] = [:]) {
+        do {
+            _ = try UpstreamVideoTab.validate(url, headers: request.headers.merging(extraHeaders) { $1 },
+                                              episodeID: "1234", identity: identity)
+            fatalError("Unsafe batch request accepted")
+        } catch {}
+    }
+    reject(address.replacingOccurrences(of: DramaAPI.videoTabV5URL, with: DramaAPI.singleTabURL))
+    reject(address.replacingOccurrences(of: "https://", with: "http://"))
+    reject(address.replacingOccurrences(of: ".fqnovel.com/", with: ".fqnovel.com.example/"))
+    reject(address.replacingOccurrences(of: "video_id=1234", with: "video_id=1235"))
+    reject(address.replacingOccurrences(of: identity.installID, with: "3333333333333333333"))
+    reject(address + "&video_id=1234")
+    reject(address + "#extra")
+    reject(address, extraHeaders: ["Cookie": "forbidden"])
+    reject(address, extraHeaders: ["User-Agent": "a\r\nb"])
+
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [BatchTabFixture.self]
+    let api = DramaAPI(resourceDirectory: resources, configuration: config)
+    guard case .model = try await api.readBatchTabV5(episodeID: "1234", identity: identity) else {
+        fatalError("Batch model missing")
+    }
+    do {
+        _ = try await api.readBatchTabV5(episodeID: "1235", identity: identity)
+        fatalError("Batch reader ignored nested refusal")
+    } catch is DramaAPI.PlaybackRefusal {}
+    guard case .invalid = try await api.readBatchTabV5(episodeID: "1236", identity: identity) else {
+        fatalError("Batch reader accepted an unrelated episode")
+    }
+    var count = 0
+    do {
+        _ = try await DramaAPI.responseData(for: URLRequest(url: request.url), playback: true, retryTransientGET: false) { _ in
+            count += 1
+            throw URLError(.networkConnectionLost)
+        }
+        fatalError("Unexpected successful batch response")
+    } catch let error as URLError { precondition(error.code == .networkConnectionLost && count == 1) }
+    print("PASS batch video_tab: local JS request, destination, session binding, nested refusal and one GET")
+}
+
+private func checkPreloadModels(model: [String: Any], modelText: String) throws {
+    func read(_ payload: [String: Any]) throws -> [String: Any]? {
+        let bytes = try ProtocolJSON.data(["code":0, "data":payload])
+        return try DramaAPI.mobileVideoModel(bytes, episodeID: "1234", route: .preload)
+    }
+    let row = ["video_model":modelText]
+    for payload: [String: Any] in [
+        ["1004":["1234":row], "1":["1234":["episode_id":"5678"]]],
+        ["video_model_data":["1234":["video_model":model]]],
+        ["1234":row]
+    ] {
+        let result = try read(payload)
+        precondition(result?["video_list"] != nil)
+    }
+    for payload: [String: Any] in [
+        ["1004":["5678":row], "video_model_data":["1234":row], "1234":row],
+        ["video_model_data":["5678":row], "1234":row],
+        ["1":["1234":row]],
+        ["1004":["1234":["episode_id":"5678", "video_model":model]]],
+        ["video_model_data":["1234":["video_model":["video_id":5678, "video_list":[[:]]]]]]
+    ] {
+        let result = try read(payload)
+        precondition(result == nil, "Preload accepted a mismatched episode")
+    }
+    for payload: [String: Any] in [
+        ["1004":["1234":["can_play":false, "video_model":model]], "1234":row],
+        ["video_model_data":["has_permission":false], "1234":row],
+        ["video_model_data":["1234":["video_model":["code":101144]]]]
+    ] {
+        do {
+            _ = try read(payload)
+            preconditionFailure("Nested preload refusal accepted")
+        } catch is DramaAPI.PlaybackRefusal {}
+    }
 }
 
 private func checkPlaybackHTTPResponses() async throws {

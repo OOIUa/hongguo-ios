@@ -37,6 +37,24 @@ func playbackRecoveryChecks(resources: URL) async throws {
     precondition(v5Trace == "V=0B V=ok" && v5.registered == 1 && v5.identities.count == 2)
     precondition(v5.identities[0] == v5.identities[1])
 
+    let preloadAPI = DramaAPI(resourceDirectory: resources), preload = Calls()
+    _ = try await preloadAPI.playbackTrack(identity: { preload.identity() },
+        singleTab: { session in preload.identities.append(session); return .empty },
+        singleV5: { session in preload.identities.append(session); return .empty },
+        preload: { session in preload.identities.append(session); return .model(model) },
+        mobile: { _ in fatalError("Preload already supplied a model") }, publicEpisode: unexpectedPublicRead,
+        read: { _,_ in fatalError() }, use: { _ in track })
+    let preloadTrace = await preloadAPI.lastPlaybackTrace
+    precondition(preloadTrace == "A=0B V=0B R=ok" && preload.registered == 1)
+    precondition(preload.identities.count == 3 && preload.identities.allSatisfy { $0 == preload.identities[0] })
+    do {
+        _ = try await preloadAPI.playbackTrack(identity: { fatalError("Reuse the proven session") },
+            singleTab: { _ in .empty }, singleV5: { _ in .empty }, preload: { _ in throw URLError(.cancelled) },
+            mobile: { _ in fatalError("Cancellation must stop fallback") }, publicEpisode: unexpectedPublicRead,
+            read: { _,_ in fatalError() }, use: { _ in fatalError() })
+        fatalError("Preload cancellation was ignored")
+    } catch is CancellationError {}
+
     do {
         _ = try await singleV5API.playbackTrack(identity: { fatalError("Reuse the proven session") },
             singleV5: { _ in throw DramaAPI.PlaybackRefusal(http: 429) },
@@ -57,6 +75,7 @@ func playbackRecoveryChecks(resources: URL) async throws {
     _ = try await singleV5API.playbackTrack(budget: 3, now: { v5.time },
         pause: { fatalError("No time to retry") }, identity: { fatalError("Reuse the proven session") },
         singleV5: { _ in v5.time = 2.1; return .empty },
+        preload: { _ in fatalError("Preload consumed the website budget") },
         tabV5: { _ in fatalError("Tab reader consumed the website budget") },
         publicEpisode: { track }, read: { _,_ in fatalError() }, use: { _ in fatalError() })
     let cutoffTrace = await singleV5API.lastPlaybackTrace
@@ -117,7 +136,7 @@ func playbackRecoveryChecks(resources: URL) async throws {
 
     let guest = Calls()
     let guestTrack = try await exhausted.playbackTrack(pause: {}, identity: { guest.identity() },
-        singleTab: { _ in .empty }, singleV5: { _ in .empty }, tabV5: { _ in .empty },
+        singleTab: { _ in .empty }, singleV5: { _ in .empty }, preload: { _ in .empty }, tabV5: { _ in .empty },
         mobile: { _ in .empty }, legacyMulti: { _ in .empty }, single: { _ in .empty },
         publicEpisode: {
             precondition(guest.legacy == DramaAPI.playbackRoutes.count)
@@ -125,7 +144,7 @@ func playbackRecoveryChecks(resources: URL) async throws {
             return track
         }, read: { _,_ in guest.legacy += 1; return .empty }, use: { _ in fatalError("No app model") })
     let guestTrace = await exhausted.lastPlaybackTrace
-    precondition(guestTrace.hasPrefix("A=0B V=0B M=0B L=0B T=0B S=0B G:b=") && guest.registered == 1, guestTrace)
+    precondition(guestTrace.hasPrefix("A=0B V=0B R=0B M=0B L=0B T=0B S=0B G:b=") && guest.registered == 1, guestTrace)
     precondition(guestTrack.url == track.url && guest.publicReads == 1 && guestTrace.hasSuffix(" W=ok"))
 
     let mixed = try await exhausted.playbackTrack(routes: [], pause: {}, identity: { guest.identity() },
@@ -201,6 +220,12 @@ func playbackRecoveryChecks(resources: URL) async throws {
                 mobile: { _ in fatalError("A refusal must stop app requests") }, publicEpisode: unexpectedPublicRead,
                 read: { _,_ in fatalError() }, use: { _ in fatalError() })
             fatalError("The first app reader's refusal was ignored")
+        } catch let error as DramaAPI.PlaybackRefusal { precondition(error.localizedDescription == refusal.localizedDescription) }
+        do {
+            _ = try await exhausted.playbackTrack(identity: { guest.identity() }, singleTab: { _ in .empty },
+                singleV5: { _ in .empty }, preload: { _ in throw refusal }, mobile: { _ in fatalError("Refused preload") },
+                publicEpisode: unexpectedPublicRead, read: { _,_ in fatalError() }, use: { _ in fatalError() })
+            fatalError("Preload refusal did not stop all readers")
         } catch let error as DramaAPI.PlaybackRefusal { precondition(error.localizedDescription == refusal.localizedDescription) }
         do {
             _ = try await exhausted.playbackTrack(identity: { guest.identity() }, singleTab: { _ in .empty },

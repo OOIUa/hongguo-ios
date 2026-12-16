@@ -16,7 +16,7 @@ if len(sys.argv) > 1:
     version = sys.argv[1][1:]
 output = root / f'dist/Hongguo-iOS-{version}-source.zip'
 output.parent.mkdir(exist_ok=True)
-excluded = {'build', 'dist', '.git', 'xcuserdata', '__pycache__', '.DS_Store', 'project.xcworkspace'}
+excluded = {'build', 'dist', 'node_modules', '.git', 'xcuserdata', '__pycache__', '.DS_Store', 'project.xcworkspace'}
 count = 0
 with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
     for directory, children, files in os.walk(root):

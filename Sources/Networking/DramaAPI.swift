@@ -13,12 +13,13 @@ final class ProtocolSessionDelegate: NSObject, URLSessionTaskDelegate {
 actor DramaAPI {
     static let shared = DramaAPI(playbackIdentityFile: PlaybackIdentityStore.applicationFile)
     static let detailBatchSize = 20
-    private static let playbackBudget: TimeInterval = 20
+    static let playbackBudget: TimeInterval = 20
     // A lookup and its child requests share a deadline even while this actor serves other episodes.
     @TaskLocal static var playbackDeadline: TimeInterval?
     private let session: URLSession
     private let delegate = ProtocolSessionDelegate()
     private let signer: ProtocolSigner
+    private let upstreamVideoTab: UpstreamVideoTab
     private let deviceID: String
     private var nextRequestAt = Date.distantPast
     private var detailCache: [String: DramaDetail] = [:]
@@ -50,6 +51,7 @@ actor DramaAPI {
         config.httpMaximumConnectionsPerHost = 3
         session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         signer = resourceDirectory.map { ProtocolSigner(resourceDirectory: $0) } ?? .shared
+        upstreamVideoTab = UpstreamVideoTab(resourceDirectory: resourceDirectory)
         playbackIdentityStore = playbackIdentityFile.map(PlaybackIdentityStore.init(file:))
         let bytes = HGCrypto.random(7)
         let value = bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
@@ -368,9 +370,10 @@ actor DramaAPI {
         return try await Self.withPlaybackBudget(Self.playbackBudget) {
             try await self.playbackTrack(
                 identity: { try await self.freshPlaybackIdentity() },
-                singleTab: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity, single: true) },
+                singleTab: { identity in try await self.readSingleTabV5(episodeID: episodeID, identity: identity) },
                 singleV5: { identity in try await self.readSingleV5(episodeID: episodeID, identity: identity) },
-                tabV5: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity, single: false) },
+                preload: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .preload) },
+                tabV5: { identity in try await self.readBatchTabV5(episodeID: episodeID, identity: identity) },
                 mobile: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .player) },
                 legacyMulti: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .legacy) },
                 single: { identity in try await self.readSinglePlayback(episodeID: episodeID, identity: identity) },
@@ -634,7 +637,7 @@ actor DramaAPI {
     }
 
     /// Register only when no proven playback identity is available. Account devices stay separate.
-    private func freshPlaybackIdentity() async throws -> RegisteredIdentity {
+    func freshPlaybackIdentity() async throws -> RegisteredIdentity {
         try registrationCooldown.check()
         do { return try await PlaybackRegistration.register(session: session) }
         catch {
@@ -655,6 +658,7 @@ actor DramaAPI {
                        identity newIdentity: @escaping @Sendable () async throws -> RegisteredIdentity,
                        singleTab: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        singleV5: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
+                       preload: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        tabV5: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        mobile: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        legacyMulti: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
@@ -695,10 +699,9 @@ actor DramaAPI {
             return try await Self.withPlaybackBudget(remaining, timeoutError: CompatibilityWindowEnded(), operation: operation)
         }
         defer { lastPlaybackTrace = trace.joined(separator: " ") }
-        // Core 1.1.9 tries video tab, single, dynamic and legacy, in that order.
-        // Visit each endpoint once before the older iOS readers.
+        // Keep the single-episode readers first, then try preload once with the same identity.
         let readers = [("A", singleTab, 1), ("V", singleV5, singleTab == nil ? 2 : 1),
-                       ("M", mobile, singleTab == nil ? 2 : 1), ("L", legacyMulti, 1),
+                       ("R", preload, 1), ("M", mobile, singleTab == nil ? 2 : 1), ("L", legacyMulti, 1),
                        ("T", tabV5, 1), ("S", single, mobile == nil ? 2 : 1)]
         for (label, reader, attempts) in readers {
             guard let reader else { continue }
@@ -879,36 +882,36 @@ actor DramaAPI {
         return try Self.singlePlaybackRead(data, episodeID: episodeID)
     }
 
-    private func readTabPlaybackV5(episodeID: String, identity: RegisteredIdentity, single: Bool) async throws -> PlaybackRead {
+    private func readSingleTabV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
         let device = Self.mobileDevice(identity)
-        let signed = try await signer.signedPlaybackGetV5(baseURL: single ? Self.singleTabURL : Self.videoTabV5URL,
-            query: try Self.videoTabV5Query(identity, episodeID: episodeID, single: single), device: device,
+        let signed = try await signer.signedPlaybackGetV5(baseURL: Self.singleTabURL,
+            query: try Self.videoTabV5Query(identity, episodeID: episodeID, single: true), device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
         var headers = signed.headers
         headers["User-Agent"] = Self.videoTabV5UserAgent
         headers["Accept"] = "application/json"
         let data = try await fetch(url: signed.url, body: nil, headers: headers, timeout: 8, playback: true)
         guard !data.isEmpty else { return .empty }
-        if single {
-            return try Self.singleTabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
-        }
-        try Self.checkPlaybackBusinessRejection(data)
-        return try Self.tabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
+        return try Self.singleTabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
     }
 
-    private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
-        let body = try Self.mobileBody(episodeID: episodeID, route: route)
-        let device = Self.deviceQuery(identity)
-        let signed = try await signer.signedPlaybackV5(baseURL: route.url,
-            query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device,
-            now: Int64(Date().timeIntervalSince1970 * 1000))
-        var headers = signed.headers
-        headers["User-Agent"] = Self.mobileUserAgent
-        headers["Accept"] = "application/json"; headers["Content-Type"] = "application/json; charset=utf-8"
-        headers["Content-Encoding"] = "gzip"
-        let data = try await fetch(url: signed.url, body: body, headers: headers, timeout: 8, playback: true)
+    func readBatchTabV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
+        let request = try await upstreamVideoTab.request(episodeID: episodeID, identity: identity)
+        let data = try await fetch(url: request.url, headers: request.headers, timeout: 8,
+                                   playback: true, retryTransientGET: false)
         guard !data.isEmpty else { return .empty }
-        return try Self.mobileVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
+        guard let model = try Self.indexedVideoModel(data, episodeID: episodeID) else { return .invalid }
+        let list = model["video_list"]
+        guard (list as? [Any])?.isEmpty == false || (list as? [String: Any])?.isEmpty == false else { return .invalid }
+        return .model(model)
+    }
+
+    func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
+        let (request, body) = try await Self.multiModelRequest(episodeID: episodeID, route: route, identity: identity,
+            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000))
+        let data = try await fetch(url: request.url, body: body, headers: request.headers, timeout: 8, playback: true)
+        guard !data.isEmpty else { return .empty }
+        return try Self.mobileVideoModel(data, episodeID: episodeID, route: route).map { .model($0) } ?? .invalid
     }
 
     // MARK: Single-episode endpoint (2026-11-11)
@@ -1073,7 +1076,7 @@ actor DramaAPI {
         do { return try ProtocolJSON.object(data) } catch { throw HGError.message("服务数据格式发生变化，请稍后重试") }
     }
     private func fetch(url: URL, body: Data? = nil, headers: [String: String], timeout: TimeInterval = 18,
-                       playback: Bool = false) async throws -> Data {
+                       playback: Bool = false, retryTransientGET: Bool = true) async throws -> Data {
         try Task.checkCancellation()
         let scheduled = max(Date(), nextRequestAt)
         let wait = scheduled.timeIntervalSinceNow
@@ -1086,7 +1089,9 @@ actor DramaAPI {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = body == nil ? "GET" : "POST"; request.httpBody = body; request.httpShouldHandleCookies = false
         for (name,value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        return try await Self.responseData(for: request, playback: playback) { try await session.data(for: $0) }
+        return try await Self.responseData(for: request, playback: playback, retryTransientGET: retryTransientGET) {
+            try await session.data(for: $0)
+        }
     }
 
     static func boundedRequest(_ request: URLRequest, until deadline: TimeInterval?) throws -> URLRequest {
@@ -1112,7 +1117,7 @@ actor DramaAPI {
         }
     }
 
-    static func responseData(for request: URLRequest, playback: Bool,
+    static func responseData(for request: URLRequest, playback: Bool, retryTransientGET: Bool = true,
                              send: (URLRequest) async throws -> (Data, URLResponse)) async throws -> Data {
         try Task.checkCancellation()
         let episodeDeadline = playbackDeadline
@@ -1129,7 +1134,7 @@ actor DramaAPI {
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await attempt(until: episodeDeadline)
-        } catch let error as URLError where playback && request.httpMethod == "GET" &&
+        } catch let error as URLError where playback && retryTransientGET && request.httpMethod == "GET" &&
             (error.code == .cannotConnectToHost || error.code == .networkConnectionLost) {
             try Task.checkCancellation()
             (data, response) = try await attempt(until: deadline)

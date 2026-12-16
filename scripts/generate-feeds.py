@@ -177,7 +177,7 @@ def make_documents(config: dict, actual: dict, published_at: str, tag: str | Non
 
 
 def subscription_tags(stable: str, releases: list[dict]) -> list[str]:
-    """Keep the stable app first, then every public beta still awaiting a stable release."""
+    """Load stable metadata first. Display order is determined by the verified builds."""
     require(re.fullmatch(r"v\d+\.\d+\.\d+", stable) is not None, "Invalid stable tag")
     base = tuple(map(int, stable[1:].split(".")))
     pending = {}
@@ -221,11 +221,14 @@ def subscriptions(repository: str, expected_tag: str, output: Path, *, check: bo
     require(expected_tag in tags, "Release is not public or already superseded: " + expected_tag)
     docs = published_documents(repository, tags[0])
     require(docs["update.json"] == stable, "Stable update.json does not match the published package")
+    source = docs["source.json"]
     for tag in tags[1:]:
         beta = published_documents(repository, tag)
-        docs["source.json"]["apps"].extend(beta["source.json"]["apps"])
-    write_documents(output, {"source.json": docs["source.json"]}, check)
-    print("Verified subscription entries:", ", ".join(tags))
+        source["apps"].extend(beta["source.json"]["apps"])
+    # read_config requires positive integer builds, and each one was checked against its own IPA.
+    source["apps"].sort(key=lambda app: app["build"], reverse=True)
+    write_documents(output, {"source.json": source}, check)
+    print("Verified subscription entries:", ", ".join("v" + app["version"] for app in source["apps"]))
 
 
 def generate(config_path: Path, ipa: Path, output: Path, *, tag: str | None = None, published_at: str | None = None,
