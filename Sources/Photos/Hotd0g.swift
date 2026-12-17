@@ -192,6 +192,44 @@ enum Hotd0g {
         } else {
             lines.append("     列举失败 errno=\((vr["errnoValue"] as? NSNumber)?.intValue ?? -1)")
         }
+        // Descend into both V2 subtrees to find leaf files and naming style.
+        for sub in [v2 + "/PhotoData", v2 + "/DCIM/101APPLE"] {
+            lines.append(contentsOf: v2SubtreeSamples(root: sub, depth: 3, maxLeaves: 12))
+        }
+        return lines
+    }
+
+    /// Walks a Thumbnails/V2 subtree and reports directories + leaf file samples.
+    private static func v2SubtreeSamples(root: String, depth: Int, maxLeaves: Int) -> [String] {
+        var lines: [String] = []
+        var leaves: [String] = []
+        var dirs: [String] = []
+        var queue: [(String, Int)] = [(root, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 4000, leaves.count < maxLeaves {
+            let (dir, d) = queue.removeFirst()
+            guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]) else { continue }
+            let entries = r["entries"] as? [[String: Any]] ?? []
+            for e in entries {
+                visited += 1
+                if visited >= 4000 || leaves.count >= maxLeaves { break }
+                let name = string(e["name"]) ?? ""
+                let full = dir + "/" + name
+                if bool(e["isDir"]) {
+                    if d < depth { queue.append((full, d + 1)) }
+                    if dirs.count < 8 {
+                        dirs.append(full.replacingOccurrences(of: mediaRoot + "/", with: ""))
+                    }
+                } else if bool(e["isLink"]) {
+                    continue
+                } else if leaves.count < maxLeaves {
+                    leaves.append(name)
+                }
+            }
+        }
+        lines.append("     子树 \(root.replacingOccurrences(of: mediaRoot + "/", with: ""))：")
+        lines.append("       目录样例：\(dirs.joined(separator: ", "))")
+        lines.append("       文件样例：\(leaves.joined(separator: ", "))")
         return lines
     }
 
