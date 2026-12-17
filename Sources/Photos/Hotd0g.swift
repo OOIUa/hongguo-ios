@@ -1,5 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
+import SQLite3
+
+/// One photo or video file found under the Media root.
+struct Hotd0gPhoto: Identifiable, Hashable {
+    let path: String
+    let isVideo: Bool
+    let isHidden: Bool
+
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+    var isLivePhotoVideo: Bool { isVideo && !path.contains("/DCIM/") }
+
+    /// Path relative to `Media` for display in the list.
+    var relativeName: String {
+        path.hasPrefix(Hotd0g.mediaRoot + "/") ? String(path.dropFirst(Hotd0g.mediaRoot.count + 1)) : path
+    }
+}
 
 /// Result of one hotd0g route attempt.
 struct Hotd0gGrant {
@@ -120,30 +137,128 @@ enum Hotd0g {
 
     // MARK: - Photo listing
 
-    /// Returns regular files below `directory` that look like images or videos,
-    /// recursively, without following symlinks. Bounded by `limit`.
-    static func photoFiles(in directory: String, limit: Int = 2000) -> [String] {
-        var out: [String] = []
-        var stack = [directory]
+    /// Default cap for the list. Scanning all of Media walks the derivative cache
+    /// (PhotoData/UBF/...) first, so we stay bounded and scan DCIM originals only.
+    static let photoLimit = 200
+    static let dcimRoot = "/private/var/mobile/Media/DCIM"
+    static let photosDatabase = "/private/var/mobile/Media/PhotoData/Photos.sqlite"
+
+    /// Lists photo/video originals under DCIM, hidden items first, capped at `limit`.
+    /// Hidden detection reads a copied Photos.sqlite; if that fails the list still
+    /// returns DCIM files without hidden flags.
+    static func listPhotos(limit: Int = photoLimit) -> [Hotd0gPhoto] {
+        let hidden = hiddenPhotoPaths()
+        var out: [Hotd0gPhoto] = []
+        var seen = Set<String>()
+
+        // Hidden entries first, but only those that actually exist on disk.
+        for p in hidden {
+            guard out.count < limit else { break }
+            guard !seen.contains(p), bool(hd_status(p)["exists"]) else { continue }
+            seen.insert(p)
+            out.append(Hotd0gPhoto(path: p, isVideo: isVideoPath(p), isHidden: true))
+        }
+
+        // Then the regular DCIM originals.
+        var stack = [dcimRoot]
         while let dir = stack.popLast() {
-            guard let r = hd_list(dir) as? [String: Any],
-                  bool(r["ok"]) else { continue }
+            guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]) else { continue }
             let entries = r["entries"] as? [[String: Any]] ?? []
             for e in entries {
+                guard out.count < limit else { return out }
                 let name = string(e["name"]) ?? ""
                 let full = dir == "/" ? "/" + name : dir + "/" + name
                 if bool(e["isDir"]) {
                     stack.append(full)
                 } else if bool(e["isLink"]) {
                     continue
-                } else if isPhotoOrVideo(name) {
-                    out.append(full)
-                    if out.count >= limit { return out }
+                } else if isPhotoOrVideo(name), !seen.contains(full) {
+                    seen.insert(full)
+                    out.append(Hotd0gPhoto(path: full, isVideo: isVideoPath(full), isHidden: false))
                 }
             }
         }
         return out
     }
+
+    /// Copies Photos.sqlite (+ WAL/SHM) into the app's tmp dir and reads `ZHIDDEN = 1`
+    /// rows from ZASSET. Returns full paths. Empty when unavailable.
+    private static func hiddenPhotoPaths() -> [String] {
+        let fm = FileManager.default
+        guard let tmp = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return [] }
+        let dbDir = tmp.appendingPathComponent("PhotosDB", isDirectory: true)
+        try? fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let dbURL = dbDir.appendingPathComponent("Photos.sqlite")
+
+        // Copy the main DB and its WAL/SHM so SQLite sees recent changes.
+        var ok = false
+        for suffix in ["", "-wal", "-shm"] {
+            let src = photosDatabase + suffix
+            let dst = dbURL.path + suffix
+            try? fm.removeItem(atPath: dst)
+            let r = dictOptional(hd_status(src)) ?? [:]
+            guard bool(r["exists"]) else { continue }
+            if copyMediaFile(src, to: dst) { ok = true }
+        }
+        guard ok, fm.fileExists(atPath: dbURL.path) else { return [] }
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, db != nil else {
+            sqlite3_close(db)
+            return []
+        }
+        defer { sqlite3_close(db) }
+
+        // ZDIRECTORY is usually relative to DCIM (e.g. "100APPLE"), sometimes already
+        // includes "DCIM/". Resolve against both roots.
+        let sql = "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+
+        var paths: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let dirC = sqlite3_column_text(stmt, 0), let fileC = sqlite3_column_text(stmt, 1) else { continue }
+            let dir = String(cString: dirC)
+            let file = String(cString: fileC)
+            let candidates: [String] = [
+                dcimRoot + "/" + dir + "/" + file,
+                mediaRoot + "/" + dir + "/" + file,
+            ]
+            if let found = candidates.first(where: { bool(hd_status($0)["exists"]) }) {
+                paths.append(found)
+            }
+        }
+        try? fm.removeItem(at: dbDir)
+        return paths
+    }
+
+    /// Copies a Media file into the app sandbox in 4 MB chunks through hd_read.
+    private static func copyMediaFile(_ src: String, to dst: String) -> Bool {
+        let chunk: UInt64 = 4 * 1024 * 1024
+        var offset: UInt64 = 0
+        _ = FileManager.default.createFile(atPath: dst, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: dst)) else { return false }
+        defer { try? handle.close() }
+        while true {
+            guard let r = dictOptional(hd_read(src, offset, chunk)), bool(r["ok"]),
+                  let data = r["data"] as? Data else { return false }
+            if data.isEmpty { break }
+            do { try handle.write(contentsOf: data) } catch { return false }
+            offset += UInt64(data.count)
+            if data.count < Int(chunk) { break }
+        }
+        return true
+    }
+
+    static func isVideoPath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return !ext.isEmpty && videoExtensions.contains(ext)
+    }
+
+    private static let videoExtensions: Set<String> = [
+        "mov", "mp4", "m4v", "avi", "mkv", "3gp"
+    ]
 
     /// Reads `maxBytes` at `offset` from a path the extension already covers.
     static func read(_ path: String, offset: UInt64 = 0, maxBytes: UInt64 = 64 * 1024) -> Data? {

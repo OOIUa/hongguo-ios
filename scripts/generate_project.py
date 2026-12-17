@@ -59,7 +59,7 @@ for config in ('Debug', 'Release'):
         'TARGETED_DEVICE_FAMILY': '1', 'SUPPORTED_PLATFORMS': 'iphoneos iphonesimulator',
         'SUPPORTS_MACCATALYST': 'NO', 'SWIFT_VERSION': '5.0',
         'SWIFT_STRICT_CONCURRENCY': 'targeted', 'ENABLE_USER_SCRIPT_SANDBOXING': 'YES',
-        'ASSETCATALOG_COMPILER_APPICON_NAME': 'AppIcon', 'OTHER_LDFLAGS': '-lz -framework FileProvider',
+        'ASSETCATALOG_COMPILER_APPICON_NAME': 'AppIcon', 'OTHER_LDFLAGS': '-lz -framework FileProvider -lsqlite3',
         'SWIFT_OBJC_BRIDGING_HEADER': 'Sources/Photos/Hotd0gBridge.h',
         'CLANG_ENABLE_OBJC_ARC': 'YES',
         'LD_RUNPATH_SEARCH_PATHS': '$(inherited) @executable_path/Frameworks',

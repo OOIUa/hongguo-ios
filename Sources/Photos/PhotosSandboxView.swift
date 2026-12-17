@@ -4,13 +4,14 @@ import AVKit
 import UIKit
 
 /// Settings page backed by the hotd0g sandbox escape. Grants the Media root through
-/// siriactionsd + PhotosFileProvider, then lists and opens photo/video files.
+/// siriactionsd + PhotosFileProvider, then lists and opens photo/video originals.
 struct PhotosSandboxView: View {
     @EnvironmentObject private var model: AppModel
     @State private var phase: Phase = .idle
-    @State private var files: [String] = []
+    @State private var files: [Hotd0gPhoto] = []
     @State private var statusText = ""
     @State private var preview: PreviewItem?
+    @State private var isPreparingPreview = false
 
     private enum Phase: Equatable {
         case idle, working, granted, failed
@@ -66,27 +67,38 @@ struct PhotosSandboxView: View {
 
             if !files.isEmpty {
                 Section {
-                    ForEach(files, id: \.self) { path in
+                    ForEach(files) { item in
                         Button {
-                            open(path)
+                            open(item)
                         } label: {
-                            HStack {
-                                Image(systemName: fileIcon(path))
+                            HStack(spacing: 10) {
+                                Image(systemName: item.isVideo ? "video.fill" : "photo.fill")
                                     .foregroundStyle(model.appearance.accent)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text((path as NSString).lastPathComponent)
-                                        .lineLimit(1)
-                                    Text(relativeName(path))
+                                    HStack(spacing: 6) {
+                                        Text(item.name)
+                                            .lineLimit(1)
+                                        if item.isHidden {
+                                            Text("已隐藏")
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(model.appearance.soft, in: Capsule())
+                                                .foregroundStyle(model.appearance.muted)
+                                        }
+                                    }
+                                    Text(item.relativeName)
                                         .font(.caption2)
                                         .foregroundStyle(model.appearance.muted)
                                         .lineLimit(1)
                                 }
+                                Spacer(minLength: 0)
                             }
                         }
                         .buttonStyle(.plain)
                     }
                 } header: {
-                    Text("相册文件（\(files.count)）")
+                    Text("相册文件（\(files.count) / 最多 \(Hotd0g.photoLimit)）")
                 }
             }
         }
@@ -125,7 +137,9 @@ struct PhotosSandboxView: View {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
+                            .frame(maxWidth: .infinity)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "photo")
@@ -144,13 +158,14 @@ struct PhotosSandboxView: View {
         .onDisappear { try? FileManager.default.removeItem(at: item.url) }
     }
 
-    /// Runs the whole chain off the main thread: connect, grant, list. Files are copied
-    /// into the app container lazily when tapped (videos can be very large).
+    /// Runs the whole chain off the main thread: connect, grant, list originals under
+    /// DCIM with hidden items first (capped at 200).
     @MainActor
     private func run() async {
         phase = .working
         statusText = "正在连接 siriactionsd…"
-        let result: (grant: Hotd0gGrant, files: [String]) =
+        isPreparingPreview = false
+        let result: (grant: Hotd0gGrant, photos: [Hotd0gPhoto]) =
             await Task.detached(priority: .userInitiated) {
                 let conn = Hotd0g.connect()
                 guard conn.ok else {
@@ -160,18 +175,16 @@ struct PhotosSandboxView: View {
                 }
                 let grant = Hotd0g.grantPhotosLibrary()
                 guard grant.ok else { return (grant, []) }
-                let paths = Hotd0g.photoFiles(in: Hotd0g.mediaRoot)
-                return (grant, paths)
+                return (grant, Hotd0g.listPhotos())
             }.value
 
+        phase = result.grant.ok ? .granted : .failed
         statusText = result.grant.summary
         if result.grant.ok {
-            files = result.files
-            phase = .granted
-            if files.isEmpty { statusText += "\n已获授权，但未找到图片或视频文件。" }
-        } else {
-            phase = .failed
+            files = result.photos
+            if files.isEmpty { statusText += "\n已获授权，但 DCIM 下未找到图片或视频。" }
         }
+        isPreparingPreview = false
     }
 
     private func diagnose() async {
@@ -184,31 +197,22 @@ struct PhotosSandboxView: View {
         phase = .idle
     }
 
-    private func open(_ path: String) {
-        statusText = "正在读取 \((path as NSString).lastPathComponent)…"
+    private func open(_ item: Hotd0gPhoto) {
+        isPreparingPreview = true
         Task {
             let local: String? = await Task.detached(priority: .userInitiated) {
-                Hotd0g.copyToAppDocuments(path)
+                Hotd0g.copyToAppDocuments(item.path)
             }.value
             guard let local else {
-                statusText = "读取失败：\(path)"
+                statusText = "读取失败：\(item.path)"
+                isPreparingPreview = false
                 return
             }
-            let ext = (path as NSString).pathExtension.lowercased()
-            let isVideo = ["mov", "mp4", "m4v", "avi", "mkv", "3gp"].contains(ext)
-            preview = PreviewItem(name: (path as NSString).lastPathComponent,
-                                  url: URL(fileURLWithPath: local), isVideo: isVideo)
+            isPreparingPreview = false
+            preview = PreviewItem(name: item.name,
+                                  url: URL(fileURLWithPath: local),
+                                  isVideo: item.isVideo)
         }
-    }
-
-    private func relativeName(_ path: String) -> String {
-        path.replacingOccurrences(of: Hotd0g.mediaRoot + "/", with: "")
-    }
-
-    private func fileIcon(_ path: String) -> String {
-        let ext = (path as NSString).pathExtension.lowercased()
-        if ["mov", "mp4", "m4v", "avi", "mkv", "3gp"].contains(ext) { return "video.fill" }
-        return "photo.fill"
     }
 }
 
