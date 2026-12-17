@@ -78,8 +78,8 @@ struct PhotosSandboxView: View {
                                     HStack(spacing: 6) {
                                         Text(item.name)
                                             .lineLimit(1)
-                                        if item.isHidden {
-                                            Text("已隐藏")
+                                        if !item.sourceLabel.isEmpty {
+                                            Text(item.sourceLabel)
                                                 .font(.caption2.weight(.medium))
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)

@@ -7,10 +7,24 @@ struct Hotd0gPhoto: Identifiable, Hashable {
     let path: String
     let isVideo: Bool
     let isHidden: Bool
+    let isDerivative: Bool
+
+    init(path: String, isVideo: Bool, isHidden: Bool, isDerivative: Bool = false) {
+        self.path = path
+        self.isVideo = isVideo
+        self.isHidden = isHidden
+        self.isDerivative = isDerivative
+    }
 
     var id: String { path }
     var name: String { (path as NSString).lastPathComponent }
     var isLivePhotoVideo: Bool { isVideo && !path.contains("/DCIM/") }
+
+    /// Badge shown in the list, e.g. "已隐藏" or "缩略图".
+    var sourceLabel: String {
+        if isDerivative { return isHidden ? "已隐藏·缩略图" : "缩略图" }
+        return isHidden ? "已隐藏" : ""
+    }
 
     /// Path relative to `Media` for display in the list.
     var relativeName: String {
@@ -132,8 +146,26 @@ enum Hotd0g {
         lines.append(contentsOf: local.diagnostics.map { "   \($0)" })
 
         lines.append(contentsOf: hiddenDiagnostics())
+        lines.append(contentsOf: photoSourceDiagnostics())
 
         return lines.joined(separator: "\n")
+    }
+
+    /// ⑤ Source tier summary: hidden originals → hidden derivatives → normal
+    /// originals → normal derivatives, matching the order used by `listPhotos`.
+    private static func photoSourceDiagnostics() -> [String] {
+        var lines: [String] = ["⑤ 图像来源分层："]
+        let s = collectPhotoSources()
+        lines.append("   已隐藏原片（本地存在）：\(s.hiddenOriginals.count)")
+        lines.append("   已隐藏缩略图（原片缺失时兜底）：\(s.hiddenDerivatives.count)")
+        lines.append("   普通原片（本地存在）：\(s.normalOriginals.count)")
+        lines.append("   普通缩略图（原片缺失时兜底）：\(s.normalDerivatives.count)")
+        lines.append("   缩略图索引条目：\(s.derivativeIndexCount)")
+        if let first = s.hiddenOriginals.first { lines.append("   隐藏原片样例：\(first)") }
+        if let first = s.hiddenDerivatives.first { lines.append("   隐藏缩略图样例：\(first)") }
+        if let first = s.normalOriginals.first { lines.append("   普通原片样例：\(first)") }
+        if let first = s.normalDerivatives.first { lines.append("   普通缩略图样例：\(first)") }
+        return lines
     }
 
     /// Per-root report: pre-grant state, both grant routes and the post-grant
@@ -378,41 +410,185 @@ enum Hotd0g {
     static let photosDatabase = "/private/var/mobile/Media/PhotoData/Photos.sqlite"
 
     /// Lists photo/video originals under DCIM, hidden items first, capped at `limit`.
-    /// Hidden detection reads a copied Photos.sqlite; if that fails the list still
-    /// returns DCIM files without hidden flags.
+    /// Priority: hidden originals → hidden derivatives → normal originals → normal derivatives.
     static func listPhotos(limit: Int = photoLimit) -> [Hotd0gPhoto] {
-        let hidden = hiddenPhotoPaths()
+        let sources = collectPhotoSources()
         var out: [Hotd0gPhoto] = []
         var seen = Set<String>()
 
-        // Hidden entries first, but only those that actually exist on disk.
-        for p in hidden {
-            guard out.count < limit else { break }
-            guard !seen.contains(p), bool(hd_status(p)["exists"]) else { continue }
-            seen.insert(p)
-            out.append(Hotd0gPhoto(path: p, isVideo: isVideoPath(p), isHidden: true))
+        func append(_ paths: [String], hidden: Bool, derivative: Bool) {
+            for p in paths {
+                guard out.count < limit else { return }
+                guard !seen.contains(p) else { continue }
+                seen.insert(p)
+                out.append(Hotd0gPhoto(path: p,
+                                       isVideo: derivative ? false : isVideoPath(p),
+                                       isHidden: hidden,
+                                       isDerivative: derivative))
+            }
         }
 
-        // Then the regular DCIM originals.
+        append(sources.hiddenOriginals, hidden: true, derivative: false)
+        append(sources.hiddenDerivatives, hidden: true, derivative: true)
+        append(sources.normalOriginals, hidden: false, derivative: false)
+        append(sources.normalDerivatives, hidden: false, derivative: true)
+        return out
+    }
+
+    private struct PhotoSources {
+        var hiddenOriginals: [String] = []
+        var hiddenDerivatives: [String] = []
+        var normalOriginals: [String] = []
+        var normalDerivatives: [String] = []
+        var derivativeIndexCount: Int = 0
+    }
+
+    private struct AssetRow {
+        let dir: String
+        let file: String
+        let hidden: Bool
+    }
+
+    /// Splits all assets into four buckets: hidden/normal originals that exist locally,
+    /// and derivatives (thumbnails) for rows whose original is not downloaded.
+    private static func collectPhotoSources() -> PhotoSources {
+        var result = PhotoSources()
+        let rows = loadAssetRows()
+        let hidden = rows.filter { $0.hidden }
+        let normal = rows.filter { !$0.hidden }
+
+        var hiddenMissing: [AssetRow] = []
+        for row in hidden {
+            if let found = resolvedCandidates(dir: row.dir, file: row.file)
+                .first(where: { bool(hd_status($0)["exists"]) }) {
+                result.hiddenOriginals.append(found)
+            } else {
+                hiddenMissing.append(row)
+            }
+        }
+        var normalMissing: [AssetRow] = []
+        for row in normal {
+            if let found = resolvedCandidates(dir: row.dir, file: row.file)
+                .first(where: { bool(hd_status($0)["exists"]) }) {
+                result.normalOriginals.append(found)
+            } else {
+                normalMissing.append(row)
+            }
+        }
+
+        // Plain DCIM originals that the database does not list.
+        var seenNormal = Set(result.normalOriginals)
         var stack = [dcimRoot]
         while let dir = stack.popLast() {
             guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]) else { continue }
             let entries = r["entries"] as? [[String: Any]] ?? []
             for e in entries {
-                guard out.count < limit else { return out }
                 let name = string(e["name"]) ?? ""
                 let full = dir == "/" ? "/" + name : dir + "/" + name
                 if bool(e["isDir"]) {
                     stack.append(full)
                 } else if bool(e["isLink"]) {
                     continue
-                } else if isPhotoOrVideo(name), !seen.contains(full) {
-                    seen.insert(full)
-                    out.append(Hotd0gPhoto(path: full, isVideo: isVideoPath(full), isHidden: false))
+                } else if isPhotoOrVideo(name), !seenNormal.contains(full) {
+                    seenNormal.insert(full)
+                    result.normalOriginals.append(full)
                 }
             }
         }
-        return out
+
+        // Derivatives are only needed for rows without a local original.
+        if !hiddenMissing.isEmpty || !normalMissing.isEmpty {
+            let index = derivativeIndex()
+            result.derivativeIndexCount = index.count
+            if !index.isEmpty {
+                for row in hiddenMissing {
+                    if let p = index[assetUUID(row.file)] {
+                        result.hiddenDerivatives.append(p)
+                    }
+                }
+                for row in normalMissing {
+                    if let p = index[assetUUID(row.file)] {
+                        result.normalDerivatives.append(p)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func loadAssetRows() -> [AssetRow] {
+        guard let dbURL = preparePhotosDatabase() else { return [] }
+        guard let db = openDatabase(dbURL) else {
+            try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+            return []
+        }
+        defer {
+            sqlite3_close(db)
+            try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+        }
+        let sql = "SELECT ZDIRECTORY, ZFILENAME, ZHIDDEN FROM ZASSET WHERE ZFILENAME IS NOT NULL"
+        guard let stmt = prepare(db, sql) else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var rows: [AssetRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let dirC = sqlite3_column_text(stmt, 0), let fileC = sqlite3_column_text(stmt, 1) else { continue }
+            rows.append(AssetRow(dir: String(cString: dirC),
+                                 file: String(cString: fileC),
+                                 hidden: sqlite3_column_int(stmt, 2) == 1))
+        }
+        return rows
+    }
+
+    /// Asset UUID normalized to 32 uppercase hex characters.
+    private static func assetUUID(_ fileName: String) -> String {
+        ((fileName as NSString).deletingPathExtension)
+            .uppercased().replacingOccurrences(of: "-", with: "")
+    }
+
+    /// Map normalized asset UUID -> local thumbnail/derivative path.
+    private static func derivativeIndex() -> [String: String] {
+        var index: [String: String] = [:]
+        var stack = [mediaRoot + "/PhotoData/Thumbnails"]
+        var visited = 0
+        let maxVisited = 60000
+        while let dir = stack.popLast(), visited < maxVisited {
+            guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]) else { continue }
+            let entries = r["entries"] as? [[String: Any]] ?? []
+            for e in entries {
+                visited += 1
+                if visited >= maxVisited { break }
+                let name = string(e["name"]) ?? ""
+                let full = dir + "/" + name
+                if bool(e["isDir"]) {
+                    stack.append(full)
+                } else if bool(e["isLink"]) {
+                    continue
+                } else if isPreviewImage(name), let key = uuidKey(from: name), index[key] == nil {
+                    index[key] = full
+                }
+            }
+        }
+        return index
+    }
+
+    /// Extracts a 32-hex UUID from a file name (hyphens ignored).
+    private static func uuidKey(from name: String) -> String? {
+        let base = (name as NSString).deletingPathExtension
+            .uppercased().replacingOccurrences(of: "-", with: "")
+        let chars = Array(base)
+        guard chars.count >= 32 else { return nil }
+        for start in 0...(chars.count - 32) {
+            let slice = chars[start..<(start + 32)]
+            if slice.allSatisfy({ $0.isHexDigit }) {
+                return String(slice)
+            }
+        }
+        return nil
+    }
+
+    private static func isPreviewImage(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ["jpg", "jpeg", "png", "heic", "heif", "webp", "bmp", "gif", "tif", "tiff"].contains(ext)
     }
 
     /// Candidate full paths for a ZASSET row. `ZDIRECTORY` is relative to `Media`:
@@ -425,30 +601,6 @@ enum Hotd0g {
             return [mediaRoot + "/" + trimmed + "/" + file]
         }
         return [dcimRoot + "/" + trimmed + "/" + file]
-    }
-
-    /// Copies Photos.sqlite (+ WAL/SHM) into the app's tmp dir and reads `ZHIDDEN = 1`
-    /// rows from ZASSET. Returns full paths. Empty when unavailable.
-    private static func hiddenPhotoPaths() -> [String] {
-        guard let dbURL = preparePhotosDatabase() else { return [] }
-        guard let db = openDatabase(dbURL) else { return [] }
-        defer { sqlite3_close(db) }
-
-        let sql = "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL"
-        guard let stmt = prepare(db, sql) else { return [] }
-        defer { sqlite3_finalize(stmt) }
-
-        var paths: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let dirC = sqlite3_column_text(stmt, 0), let fileC = sqlite3_column_text(stmt, 1) else { continue }
-            let dir = String(cString: dirC)
-            let file = String(cString: fileC)
-            if let found = resolvedCandidates(dir: dir, file: file).first(where: { bool(hd_status($0)["exists"]) }) {
-                paths.append(found)
-            }
-        }
-        try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
-        return paths
     }
 
     /// Copies a Media file into the app sandbox in 4 MB chunks through hd_read.
