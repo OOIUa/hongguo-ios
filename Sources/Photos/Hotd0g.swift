@@ -192,9 +192,8 @@ enum Hotd0g {
                 let file = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
                 let trashed = trashedIdx >= 0 ? Int(sqlite3_column_int(stmt, Int32(trashedIdx))) : -1
                 let vis = visIdx >= 0 ? Int(sqlite3_column_int(stmt, Int32(visIdx))) : -1
-                let candidate = dcimRoot + "/" + dir + "/" + file
-                let exists = bool(hd_status(candidate)["exists"])
-                lines.append("   [\(i)] dir=\(dir) file=\(file) trashed=\(trashed) vis=\(vis) exists=\(exists)")
+                let resolved = resolvedCandidates(dir: dir, file: file).first(where: { bool(hd_status($0)["exists"]) })
+                lines.append("   [\(i)] dir=\(dir) file=\(file) trashed=\(trashed) vis=\(vis) exists=\(resolved != nil) path=\(resolved ?? "-")")
                 i += 1
             }
         }
@@ -203,21 +202,45 @@ enum Hotd0g {
         // 6. How many hidden candidates actually exist on disk?
         if let stmt2 = prepare(db, "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL") {
             defer { sqlite3_finalize(stmt2) }
-            var total = 0, hit = 0, miss = 0
+            var total = 0, hit = 0, miss = 0, cloudOnly = 0
+            var sampleHit: [String] = []
             var sampleMiss: [String] = []
             while sqlite3_step(stmt2) == SQLITE_ROW {
                 guard let dc = sqlite3_column_text(stmt2, 0), let fc = sqlite3_column_text(stmt2, 1) else { continue }
                 let dir = String(cString: dc), file = String(cString: fc)
                 total += 1
-                let p = dcimRoot + "/" + dir + "/" + file
-                if bool(hd_status(p)["exists"]) { hit += 1 }
-                else {
+                let candidates = resolvedCandidates(dir: dir, file: file)
+                if let found = candidates.first(where: { bool(hd_status($0)["exists"]) }) {
+                    hit += 1
+                    if sampleHit.count < 5 { sampleHit.append(found) }
+                } else {
                     miss += 1
+                    if dir.hasPrefix("PhotoData/CPLAssets") { cloudOnly += 1 }
                     if sampleMiss.count < 5 { sampleMiss.append("\(dir)/\(file)") }
                 }
             }
-            lines.append("   隐藏候选路径: 共 \(total)，命中 \(hit)，缺失 \(miss)")
+            lines.append("   隐藏候选路径: 共 \(total)，命中 \(hit)，缺失 \(miss)（其中 CPLAssets 缺失 \(cloudOnly)）")
+            if !sampleHit.isEmpty { lines.append("   命中样例: \(sampleHit.joined(separator: " | "))") }
             if !sampleMiss.isEmpty { lines.append("   缺失样例: \(sampleMiss.joined(separator: " | "))") }
+        }
+
+        // 6b. Where do hidden assets live? Top grouped directories and local tree checks.
+        if let stmt3 = prepare(db, "SELECT SUBSTR(ZDIRECTORY, 1, 24), COUNT(*) FROM ZASSET WHERE ZHIDDEN = 1 GROUP BY 1 ORDER BY 2 DESC LIMIT 5") {
+            defer { sqlite3_finalize(stmt3) }
+            var groups: [String] = []
+            while sqlite3_step(stmt3) == SQLITE_ROW {
+                let d = sqlite3_column_text(stmt3, 0).map { String(cString: $0) } ?? ""
+                groups.append("\(d)=\(sqlite3_column_int(stmt3, 1))")
+            }
+            lines.append("   隐藏目录分布: \(groups.joined(separator: ", "))")
+        }
+        for (name, p) in [("DCIM", dcimRoot), ("CPLAssets", mediaRoot + "/PhotoData/CPLAssets")] {
+            let s = dict(hd_status(p))
+            lines.append("   本地 \(name) 存在=\(bool(s["exists"])) 可读=\(bool(s["readable"])) 可列=\(bool(s["listable"]))")
+            if bool(s["listable"]), let r = hd_list(p) as? [String: Any],
+               let entries = r["entries"] as? [[String: Any]] {
+                lines.append("   \(name) 顶层条目: \(entries.prefix(6).map { string($0["name"]) ?? "?" }.joined(separator: ", "))（共 \(entries.count)）")
+            }
         }
 
         // 7. Hidden album membership, for cross-checking.
@@ -327,39 +350,27 @@ enum Hotd0g {
         return out
     }
 
+    /// Candidate full paths for a ZASSET row. `ZDIRECTORY` is relative to `Media`:
+    /// values already prefixed with `PhotoData/` or `DCIM/` are appended directly to
+    /// the Media root; short names (e.g. "100APPLE") are relative to DCIM.
+    private static func resolvedCandidates(dir: String, file: String) -> [String] {
+        let trimmed = dir.hasPrefix("/") ? String(dir.dropFirst()) : dir
+        if trimmed.hasPrefix("PhotoData/") || trimmed.hasPrefix("DCIM/")
+            || trimmed == "PhotoData" || trimmed == "DCIM" {
+            return [mediaRoot + "/" + trimmed + "/" + file]
+        }
+        return [dcimRoot + "/" + trimmed + "/" + file]
+    }
+
     /// Copies Photos.sqlite (+ WAL/SHM) into the app's tmp dir and reads `ZHIDDEN = 1`
     /// rows from ZASSET. Returns full paths. Empty when unavailable.
     private static func hiddenPhotoPaths() -> [String] {
-        let fm = FileManager.default
-        guard let tmp = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return [] }
-        let dbDir = tmp.appendingPathComponent("PhotosDB", isDirectory: true)
-        try? fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
-        let dbURL = dbDir.appendingPathComponent("Photos.sqlite")
-
-        // Copy the main DB and its WAL/SHM so SQLite sees recent changes.
-        var ok = false
-        for suffix in ["", "-wal", "-shm"] {
-            let src = photosDatabase + suffix
-            let dst = dbURL.path + suffix
-            try? fm.removeItem(atPath: dst)
-            let r = dictOptional(hd_status(src)) ?? [:]
-            guard bool(r["exists"]) else { continue }
-            if copyMediaFile(src, to: dst) { ok = true }
-        }
-        guard ok, fm.fileExists(atPath: dbURL.path) else { return [] }
-
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, db != nil else {
-            sqlite3_close(db)
-            return []
-        }
+        guard let dbURL = preparePhotosDatabase() else { return [] }
+        guard let db = openDatabase(dbURL) else { return [] }
         defer { sqlite3_close(db) }
 
-        // ZDIRECTORY is usually relative to DCIM (e.g. "100APPLE"), sometimes already
-        // includes "DCIM/". Resolve against both roots.
         let sql = "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard let stmt = prepare(db, sql) else { return [] }
         defer { sqlite3_finalize(stmt) }
 
         var paths: [String] = []
@@ -367,15 +378,11 @@ enum Hotd0g {
             guard let dirC = sqlite3_column_text(stmt, 0), let fileC = sqlite3_column_text(stmt, 1) else { continue }
             let dir = String(cString: dirC)
             let file = String(cString: fileC)
-            let candidates: [String] = [
-                dcimRoot + "/" + dir + "/" + file,
-                mediaRoot + "/" + dir + "/" + file,
-            ]
-            if let found = candidates.first(where: { bool(hd_status($0)["exists"]) }) {
+            if let found = resolvedCandidates(dir: dir, file: file).first(where: { bool(hd_status($0)["exists"]) }) {
                 paths.append(found)
             }
         }
-        try? fm.removeItem(at: dbDir)
+        try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
         return paths
     }
 
