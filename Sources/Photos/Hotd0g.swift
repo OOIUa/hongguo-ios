@@ -628,11 +628,14 @@ enum Hotd0g {
     }
 
     /// Map normalized asset UUID -> local thumbnail/derivative path.
+    /// V2 stores thumbnails inside per-asset folders named after the asset
+    /// (e.g. V2/PhotoData/CPLAssets/groupN/<UUID>.HEIC/<n>.JPG), so a UUID may
+    /// come from either a directory name or a file name.
     private static func derivativeIndex() -> [String: String] {
         var index: [String: String] = [:]
-        var stack = [mediaRoot + "/PhotoData/Thumbnails"]
+        var stack = [mediaRoot + "/PhotoData/Thumbnails/V2"]
         var visited = 0
-        let maxVisited = 60000
+        let maxVisited = 100000
         while let dir = stack.popLast(), visited < maxVisited {
             guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]) else { continue }
             let entries = r["entries"] as? [[String: Any]] ?? []
@@ -642,6 +645,9 @@ enum Hotd0g {
                 let name = string(e["name"]) ?? ""
                 let full = dir + "/" + name
                 if bool(e["isDir"]) {
+                    if let key = uuidKey(from: name), index[key] == nil {
+                        index[key] = firstPreviewFile(in: full)
+                    }
                     stack.append(full)
                 } else if bool(e["isLink"]) {
                     continue
@@ -651,6 +657,28 @@ enum Hotd0g {
             }
         }
         return index
+    }
+
+    /// Returns the path of the first image (or any file) inside a per-asset folder.
+    private static func firstPreviewFile(in dir: String) -> String? {
+        guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]),
+              let entries = r["entries"] as? [[String: Any]] else { return nil }
+        for e in entries {
+            let name = string(e["name"]) ?? ""
+            if bool(e["isDir"]) { continue }
+            if isPreviewImage(name) { return dir + "/" + name }
+        }
+        if let first = entries.first(where: { !bool($0["isDir"]) }),
+           let name = string(first["name"]) {
+            return dir + "/" + name
+        }
+        // Some layouts nest one more level: per-asset folder/<variant>/file.jpg
+        for e in entries where bool(e["isDir"]) {
+            if let sub = string(e["name"]) {
+                if let p = firstPreviewFile(in: dir + "/" + sub) { return p }
+            }
+        }
+        return nil
     }
 
     /// Extracts a 32-hex UUID from a file name (hyphens ignored).
