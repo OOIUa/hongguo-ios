@@ -147,8 +147,52 @@ enum Hotd0g {
 
         lines.append(contentsOf: hiddenDiagnostics())
         lines.append(contentsOf: photoSourceDiagnostics())
+        lines.append(contentsOf: libraryDiagnostics())
 
         return lines.joined(separator: "\n")
+    }
+
+    /// ⑥ Library entry listing plus a quick look at Thumbnails/V2 structure.
+    private static func libraryDiagnostics() -> [String] {
+        var lines: [String] = ["⑥ Library 内容与缩略图结构："]
+        let lr = dict(hd_list(libraryRoot))
+        if let entries = lr["entries"] as? [[String: Any]], bool(lr["ok"]) {
+            let names = entries.map { e -> String in
+                let n = string(e["name"]) ?? "?"
+                return bool(e["isDir"]) ? n + "/" : n
+            }
+            lines.append("   Library 共 \(entries.count) 项：")
+            for chunk in stride(from: 0, to: names.count, by: 8) {
+                lines.append("     " + names[chunk..<min(chunk + 8, names.count)].joined(separator: ", "))
+            }
+        } else {
+            lines.append("   Library 列举失败 errno=\((lr["errnoValue"] as? NSNumber)?.intValue ?? -1)")
+        }
+        let v2 = mediaRoot + "/PhotoData/Thumbnails/V2"
+        let vs = dict(hd_status(v2))
+        lines.append("   Thumbnails/V2：存在=\(bool(vs["exists"])) 可读=\(bool(vs["readable"])) 可列=\(bool(vs["listable"]))")
+        let vr = dict(hd_list(v2))
+        if let entries = vr["entries"] as? [[String: Any]], bool(vr["ok"]) {
+            let names = entries.prefix(20).map { e -> String in
+                let n = string(e["name"]) ?? "?"
+                return bool(e["isDir"]) ? n + "/" : n
+            }
+            lines.append("     顶层条目 \(entries.count) 项，前 20：\(names.joined(separator: ", "))")
+            if let firstDir = entries.first(where: { bool($0["isDir"]) }),
+               let dn = string(firstDir["name"]) {
+                let sub = v2 + "/" + dn
+                let sr = dict(hd_list(sub))
+                if let subEntries = sr["entries"] as? [[String: Any]], bool(sr["ok"]) {
+                    let sn = subEntries.prefix(10).map { string($0["name"]) ?? "?" }
+                    lines.append("     \(dn) 下 \(subEntries.count) 项，样例：\(sn.joined(separator: ", "))")
+                } else {
+                    lines.append("     \(dn) 列举失败 errno=\((sr["errnoValue"] as? NSNumber)?.intValue ?? -1)")
+                }
+            }
+        } else {
+            lines.append("     列举失败 errno=\((vr["errnoValue"] as? NSNumber)?.intValue ?? -1)")
+        }
+        return lines
     }
 
     /// ⑤ Source tier summary: hidden originals → hidden derivatives → normal
