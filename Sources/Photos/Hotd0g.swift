@@ -132,8 +132,154 @@ enum Hotd0g {
         lines.append("③ LocalStorage fid=：ok=\(local.ok) path=\(local.resolvedPath) token=\(local.tokenClass) detail=\(local.detail)")
         lines.append(contentsOf: local.diagnostics.map { "   \($0)" })
 
+        lines.append(contentsOf: hiddenDiagnostics())
+
         return lines.joined(separator: "\n")
     }
+
+    /// Detailed report for the Photos.sqlite hidden-photo lookup, so a mismatch
+    /// (missing files, different ZDIRECTORY format, extra hidden markers) can be
+    /// identified from the on-device diagnostics.
+    private static func hiddenDiagnostics() -> [String] {
+        var lines: [String] = ["④ 隐藏相册诊断："]
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return lines }
+
+        // 1. Inspect the DB files on the Media side before copying.
+        for suffix in ["", "-wal", "-shm"] {
+            let st = dict(hd_status(photosDatabase + suffix))
+            lines.append("   Photos.sqlite\(suffix) 存在=\(bool(st["exists"])) 大小=\(st["size"] ?? "?")")
+        }
+
+        // 2. Copy and open.
+        let dbURL = preparePhotosDatabase()
+        guard let dbURL else {
+            lines.append("   ✗ 数据库拷贝/打开失败")
+            return lines
+        }
+        let db = openDatabase(dbURL)
+        guard let db else {
+            lines.append("   ✗ sqlite3_open 失败")
+            return lines
+        }
+        defer { sqlite3_close(db) }
+
+        // 3. Counts.
+        lines.append("   总行数=\(scalarInt(db, "SELECT COUNT(*) FROM ZASSET"))")
+        lines.append("   ZHIDDEN=1 计数=\(scalarInt(db, "SELECT COUNT(*) FROM ZASSET WHERE ZHIDDEN = 1"))")
+
+        // 4. Which columns exist in ZASSET?
+        let cols = tableColumns(db, "ZASSET")
+        let interesting = ["ZDIRECTORY", "ZFILENAME", "ZHIDDEN", "ZTRASHEDSTATE", "ZVISIBILITYSTATE", "ZCLOUDASSETGUID", "ZUNIFORMTYPEIDENTIFIER"]
+        let present = interesting.filter { cols.contains($0) }
+        lines.append("   ZASSET 列: \(present.joined(separator: ", "))" + (cols.count > present.count ? " (还有 \(cols.count - present.count) 列未列出)" : ""))
+
+        // 5. Sample hidden rows.
+        let hasTrashed = cols.contains("ZTRASHEDSTATE")
+        let hasVis = cols.contains("ZVISIBILITYSTATE")
+        var sampleSQL = "SELECT ZDIRECTORY, ZFILENAME"
+        if hasTrashed { sampleSQL += ", ZTRASHEDSTATE" }
+        if hasVis { sampleSQL += ", ZVISIBILITYSTATE" }
+        sampleSQL += " FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL LIMIT 10"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sampleSQL, -1, &stmt, nil) == SQLITE_OK {
+            var i = 0
+            var idx = 2
+            let trashedIdx = hasTrashed ? idx : -1; if hasTrashed { idx += 1 }
+            let visIdx = hasVis ? idx : -1
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let dir = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                let file = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                let trashed = trashedIdx >= 0 ? Int(sqlite3_column_int(stmt, Int32(trashedIdx))) : -1
+                let vis = visIdx >= 0 ? Int(sqlite3_column_int(stmt, Int32(visIdx))) : -1
+                let candidate = dcimRoot + "/" + dir + "/" + file
+                let exists = bool(hd_status(candidate)["exists"])
+                lines.append("   [\(i)] dir=\(dir) file=\(file) trashed=\(trashed) vis=\(vis) exists=\(exists)")
+                i += 1
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        // 6. How many hidden candidates actually exist on disk?
+        if let stmt2 = prepare(db, "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL") {
+            defer { sqlite3_finalize(stmt2) }
+            var total = 0, hit = 0, miss = 0
+            var sampleMiss: [String] = []
+            while sqlite3_step(stmt2) == SQLITE_ROW {
+                guard let dc = sqlite3_column_text(stmt2, 0), let fc = sqlite3_column_text(stmt2, 1) else { continue }
+                let dir = String(cString: dc), file = String(cString: fc)
+                total += 1
+                let p = dcimRoot + "/" + dir + "/" + file
+                if bool(hd_status(p)["exists"]) { hit += 1 }
+                else {
+                    miss += 1
+                    if sampleMiss.count < 5 { sampleMiss.append("\(dir)/\(file)") }
+                }
+            }
+            lines.append("   隐藏候选路径: 共 \(total)，命中 \(hit)，缺失 \(miss)")
+            if !sampleMiss.isEmpty { lines.append("   缺失样例: \(sampleMiss.joined(separator: " | "))") }
+        }
+
+        // 7. Hidden album membership, for cross-checking.
+        let albumTotal = hasVis ? scalarInt(db, "SELECT COUNT(*) FROM ZASSET WHERE ZVISIBILITYSTATE = 1") : -1
+        lines.append("   ZVISIBILITYSTATE=1 计数=\(albumTotal)")
+        let albums = tableColumns(db, "ZGENERICALBUM")
+        lines.append("   ZGENERICALBUM 列: \(albums.prefix(12).joined(separator: ", "))")
+        lines.append("   Hidden 相册: \(scalarInt(db, "SELECT COUNT(*) FROM ZGENERICALBUM WHERE ZTITLE LIKE '%Hidden%' OR ZTITLE LIKE '%隐藏%'")) 个")
+
+        return lines
+    }
+
+    private static func scalarInt(_ db: OpaquePointer, _ sql: String) -> Int {
+        guard let stmt = prepare(db, sql) else { return -1 }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return -1 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    private static func prepare(_ db: OpaquePointer, _ sql: String) -> OpaquePointer? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        return stmt
+    }
+
+    private static func tableColumns(_ db: OpaquePointer, _ table: String) -> [String] {
+        guard let stmt = prepare(db, "PRAGMA table_info(\(table))") else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var cols: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 1) { cols.append(String(cString: c)) }
+        }
+        return cols
+    }
+
+    /// Copies Photos.sqlite (+ WAL/SHM) into Caches/PhotosDB and returns its URL.
+    private static func preparePhotosDatabase() -> URL? {
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dbDir = caches.appendingPathComponent("PhotosDB", isDirectory: true)
+        try? fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let dbURL = dbDir.appendingPathComponent("Photos.sqlite")
+        var ok = false
+        for suffix in ["", "-wal", "-shm"] {
+            let src = photosDatabase + suffix
+            let dst = dbURL.path + suffix
+            try? fm.removeItem(atPath: dst)
+            guard bool(hd_status(src)["exists"]) else { continue }
+            if copyMediaFile(src, to: dst) { ok = true }
+        }
+        return ok ? dbURL : nil
+    }
+
+    private static func openDatabase(_ url: URL) -> OpaquePointer? {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            return nil
+        }
+        return db
+    }
+
 
     // MARK: - Photo listing
 
