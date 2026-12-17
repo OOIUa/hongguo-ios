@@ -517,7 +517,7 @@ enum Hotd0g {
             }
         }
 
-        func appendRows(_ rows: [(original: String, thumb: String?)], hidden: Bool) {
+        func appendRows(_ rows: [SourceRow], hidden: Bool) {
             for row in rows {
                 guard out.count < limit else { return }
                 let hasOriginal = bool(hd_status(row.original)["exists"])
