@@ -72,8 +72,9 @@ struct PhotosSandboxView: View {
                             open(item)
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: item.isVideo ? "video.fill" : "photo.fill")
-                                    .foregroundStyle(model.appearance.accent)
+                                PhotoThumbnailView(path: item.path)
+                                    .frame(width: 44, height: 44)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(item.name)
@@ -200,18 +201,55 @@ struct PhotosSandboxView: View {
     private func open(_ item: Hotd0gPhoto) {
         isPreparingPreview = true
         Task {
+            guard let original = item.originalPath else {
+                statusText = "原片未下载，无法查看：\(item.name)"
+                isPreparingPreview = false
+                return
+            }
+            let exists: Bool = await Task.detached(priority: .userInitiated) { Hotd0g.hasOriginal(item) }.value
+            guard exists else {
+                statusText = "原片未下载，无法查看：\(item.name)"
+                isPreparingPreview = false
+                return
+            }
             let local: String? = await Task.detached(priority: .userInitiated) {
-                Hotd0g.copyToAppDocuments(item.path)
+                Hotd0g.copyToAppDocuments(original)
             }.value
             guard let local else {
-                statusText = "读取失败：\(item.path)"
+                statusText = "原片读取失败：\(item.name)"
                 isPreparingPreview = false
                 return
             }
             isPreparingPreview = false
             preview = PreviewItem(name: item.name,
                                   url: URL(fileURLWithPath: local),
-                                  isVideo: item.isVideo)
+                                  isVideo: Hotd0g.isVideoPath(original))
+        }
+    }
+}
+
+/// Lazily loads a thumbnail from the Media path for one list row.
+private struct PhotoThumbnailView: View {
+    let path: String
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.secondary.opacity(0.12))
+        .task(id: path) {
+            guard image == nil, path.contains("/Thumbnails/"), Hotd0g.isPreviewImagePath(path) else { return }
+            let data = await Task.detached(priority: .utility) { Hotd0g.thumbnailData(path) }.value
+            if let data, let ui = UIImage(data: data) { image = ui }
         }
     }
 }

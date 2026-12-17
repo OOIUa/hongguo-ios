@@ -4,20 +4,33 @@ import SQLite3
 
 /// One photo or video file found under the Media root.
 struct Hotd0gPhoto: Identifiable, Hashable {
+    /// Path of the thumbnail used in the list (or the original when no thumbnail).
     let path: String
+    /// Local original path, when one exists.
+    let originalPath: String?
+    /// Original asset file name, used for display (e.g. UUID.HEIC).
+    let assetName: String
     let isVideo: Bool
     let isHidden: Bool
+    /// True when only a thumbnail is available (original not downloaded).
     let isDerivative: Bool
 
-    init(path: String, isVideo: Bool, isHidden: Bool, isDerivative: Bool = false) {
+    init(path: String,
+         originalPath: String? = nil,
+         assetName: String? = nil,
+         isVideo: Bool,
+         isHidden: Bool,
+         isDerivative: Bool = false) {
         self.path = path
+        self.originalPath = originalPath
+        self.assetName = assetName ?? (path as NSString).lastPathComponent
         self.isVideo = isVideo
         self.isHidden = isHidden
         self.isDerivative = isDerivative
     }
 
     var id: String { path }
-    var name: String { (path as NSString).lastPathComponent }
+    var name: String { assetName }
     var isLivePhotoVideo: Bool { isVideo && !path.contains("/DCIM/") }
 
     /// Badge shown in the list, e.g. "已隐藏" or "缩略图".
@@ -28,7 +41,8 @@ struct Hotd0gPhoto: Identifiable, Hashable {
 
     /// Path relative to `Media` for display in the list.
     var relativeName: String {
-        path.hasPrefix(Hotd0g.mediaRoot + "/") ? String(path.dropFirst(Hotd0g.mediaRoot.count + 1)) : path
+        let p = originalPath ?? path
+        return p.hasPrefix(Hotd0g.mediaRoot + "/") ? String(p.dropFirst(Hotd0g.mediaRoot.count + 1)) : p
     }
 }
 
@@ -221,7 +235,7 @@ enum Hotd0g {
     }
 
     /// ⑤ Source tier summary: hidden originals → hidden derivatives → normal
-    /// originals → normal derivatives, matching the order used by `listPhotos`.
+    /// originals → normal derivatives → other thumbnails, matching `listPhotos`.
     private static func photoSourceDiagnostics() -> [String] {
         var lines: [String] = ["⑤ 图像来源分层："]
         let s = collectPhotoSources()
@@ -229,11 +243,12 @@ enum Hotd0g {
         lines.append("   已隐藏缩略图（原片缺失时兜底）：\(s.hiddenDerivatives.count)")
         lines.append("   普通原片（本地存在）：\(s.normalOriginals.count)")
         lines.append("   普通缩略图（原片缺失时兜底）：\(s.normalDerivatives.count)")
+        lines.append("   其他缩略图：\(s.otherDerivatives.count)")
         lines.append("   缩略图索引条目：\(s.derivativeIndexCount)")
-        if let first = s.hiddenOriginals.first { lines.append("   隐藏原片样例：\(first)") }
-        if let first = s.hiddenDerivatives.first { lines.append("   隐藏缩略图样例：\(first)") }
-        if let first = s.normalOriginals.first { lines.append("   普通原片样例：\(first)") }
-        if let first = s.normalDerivatives.first { lines.append("   普通缩略图样例：\(first)") }
+        if let first = s.hiddenOriginals.first { lines.append("   隐藏原片样例：\(first.original)") }
+        if let first = s.hiddenDerivatives.first { lines.append("   隐藏缩略图样例：\(first.original)") }
+        if let first = s.normalOriginals.first { lines.append("   普通原片样例：\(first.original)") }
+        if let first = s.normalDerivatives.first { lines.append("   普通缩略图样例：\(first.original)") }
         return lines
     }
 
@@ -474,12 +489,13 @@ enum Hotd0g {
 
     /// Default cap for the list. Scanning all of Media walks the derivative cache
     /// (PhotoData/UBF/...) first, so we stay bounded and scan DCIM originals only.
-    static let photoLimit = 200
+    static let photoLimit = 2000
     static let dcimRoot = "/private/var/mobile/Media/DCIM"
     static let photosDatabase = "/private/var/mobile/Media/PhotoData/Photos.sqlite"
 
-    /// Lists photo/video originals under DCIM, hidden items first, capped at `limit`.
-    /// Priority: hidden originals → hidden derivatives → normal originals → normal derivatives.
+    /// Lists photo/video items capped at `limit`.
+    /// Priority: hidden originals → hidden derivatives → normal originals →
+    /// normal derivatives → other cached thumbnails.
     static func listPhotos(limit: Int = photoLimit) -> [Hotd0gPhoto] {
         let sources = collectPhotoSources()
         var out: [Hotd0gPhoto] = []
@@ -488,27 +504,62 @@ enum Hotd0g {
         func append(_ paths: [String], hidden: Bool, derivative: Bool) {
             for p in paths {
                 guard out.count < limit else { return }
-                guard !seen.contains(p) else { continue }
-                seen.insert(p)
+                let key = derivative ? p : "orig:" + p
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                let name = (p as NSString).lastPathComponent
                 out.append(Hotd0gPhoto(path: p,
+                                       originalPath: derivative ? nil : p,
+                                       assetName: name,
                                        isVideo: derivative ? false : isVideoPath(p),
                                        isHidden: hidden,
                                        isDerivative: derivative))
             }
         }
 
-        append(sources.hiddenOriginals, hidden: true, derivative: false)
-        append(sources.hiddenDerivatives, hidden: true, derivative: true)
-        append(sources.normalOriginals, hidden: false, derivative: false)
-        append(sources.normalDerivatives, hidden: false, derivative: true)
+        func appendRows(_ rows: [(original: String, thumb: String?)], hidden: Bool) {
+            for row in rows {
+                guard out.count < limit else { return }
+                let hasOriginal = bool(hd_status(row.original)["exists"])
+                let display = row.thumb ?? row.original
+                let key = row.thumb == nil ? "orig:" + row.original : "thumb:" + row.thumb!
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                out.append(Hotd0gPhoto(path: display,
+                                       originalPath: hasOriginal ? row.original : nil,
+                                       assetName: (row.original as NSString).lastPathComponent,
+                                       isVideo: hasOriginal && isVideoPath(row.original),
+                                       isHidden: hidden,
+                                       isDerivative: row.thumb != nil && !hasOriginal))
+            }
+        }
+
+        // 1. Hidden originals that exist locally (with their own thumbnail when available).
+        appendRows(sources.hiddenOriginals, hidden: true)
+        // 2. Hidden derivatives (original not downloaded).
+        appendRows(sources.hiddenDerivatives, hidden: true)
+        // 3. Normal originals that exist locally.
+        appendRows(sources.normalOriginals, hidden: false)
+        // 4. Normal derivatives (original not downloaded).
+        appendRows(sources.normalDerivatives, hidden: false)
+        // 5. Other cached thumbnails not tied to a listed asset.
+        append(sources.otherDerivatives, hidden: false, derivative: true)
         return out
     }
 
+    private struct SourceRow {
+        /// Original path (may not exist locally for derivative rows).
+        let original: String
+        /// Thumbnail path, when one exists.
+        let thumb: String?
+    }
+
     private struct PhotoSources {
-        var hiddenOriginals: [String] = []
-        var hiddenDerivatives: [String] = []
-        var normalOriginals: [String] = []
-        var normalDerivatives: [String] = []
+        var hiddenOriginals: [SourceRow] = []
+        var hiddenDerivatives: [SourceRow] = []
+        var normalOriginals: [SourceRow] = []
+        var normalDerivatives: [SourceRow] = []
+        var otherDerivatives: [String] = []
         var derivativeIndexCount: Int = 0
     }
 
@@ -518,70 +569,53 @@ enum Hotd0g {
         let hidden: Bool
     }
 
-    /// Splits all assets into four buckets: hidden/normal originals that exist locally,
-    /// and derivatives (thumbnails) for rows whose original is not downloaded.
+    /// Splits all assets into originals that exist locally and derivatives for rows
+    /// whose original is not downloaded.
     private static func collectPhotoSources() -> PhotoSources {
         var result = PhotoSources()
         let rows = loadAssetRows()
         let hidden = rows.filter { $0.hidden }
         let normal = rows.filter { !$0.hidden }
 
-        var hiddenMissing: [AssetRow] = []
-        for row in hidden {
-            if let found = resolvedCandidates(dir: row.dir, file: row.file)
-                .first(where: { bool(hd_status($0)["exists"]) }) {
-                result.hiddenOriginals.append(found)
-            } else {
-                hiddenMissing.append(row)
-            }
-        }
-        var normalMissing: [AssetRow] = []
-        for row in normal {
-            if let found = resolvedCandidates(dir: row.dir, file: row.file)
-                .first(where: { bool(hd_status($0)["exists"]) }) {
-                result.normalOriginals.append(found)
-            } else {
-                normalMissing.append(row)
-            }
-        }
+        // Build the thumbnail index once; it maps asset UUID -> thumbnail file.
+        let index = derivativeIndex()
+        result.derivativeIndexCount = index.count
+        var usedThumbs = Set<String>()
 
-        // Plain DCIM originals that the database does not list.
-        var seenNormal = Set(result.normalOriginals)
-        var stack = [dcimRoot]
-        while let dir = stack.popLast() {
-            guard let r = hd_list(dir) as? [String: Any], bool(r["ok"]) else { continue }
-            let entries = r["entries"] as? [[String: Any]] ?? []
-            for e in entries {
-                let name = string(e["name"]) ?? ""
-                let full = dir == "/" ? "/" + name : dir + "/" + name
-                if bool(e["isDir"]) {
-                    stack.append(full)
-                } else if bool(e["isLink"]) {
-                    continue
-                } else if isPhotoOrVideo(name), !seenNormal.contains(full) {
-                    seenNormal.insert(full)
-                    result.normalOriginals.append(full)
-                }
-            }
-        }
-
-        // Derivatives are only needed for rows without a local original.
-        if !hiddenMissing.isEmpty || !normalMissing.isEmpty {
-            let index = derivativeIndex()
-            result.derivativeIndexCount = index.count
-            if !index.isEmpty {
-                for row in hiddenMissing {
-                    if let p = index[assetUUID(row.file)] {
-                        result.hiddenDerivatives.append(p)
-                    }
-                }
-                for row in normalMissing {
-                    if let p = index[assetUUID(row.file)] {
-                        result.normalDerivatives.append(p)
+        func makeRows(_ rows: [AssetRow], hidden: Bool) -> (originals: [SourceRow], derivatives: [SourceRow]) {
+            var originals: [SourceRow] = []
+            var derivatives: [SourceRow] = []
+            for row in rows {
+                let candidates = resolvedCandidates(dir: row.dir, file: row.file)
+                let original = candidates.first(where: { bool(hd_status($0)["exists"]) })
+                    ?? candidates.first ?? ""
+                let key = assetUUID(row.file)
+                let thumb = index[key]
+                if let thumb { usedThumbs.insert(thumb) }
+                if original.isEmpty { continue }
+                if bool(hd_status(original)["exists"]) {
+                    originals.append(SourceRow(original: original, thumb: thumb))
+                } else {
+                    if let thumb {
+                        derivatives.append(SourceRow(original: original, thumb: thumb))
                     }
                 }
             }
+            return (originals, derivatives)
         }
+
+        let h = makeRows(hidden, hidden: true)
+        result.hiddenOriginals = h.originals
+        result.hiddenDerivatives = h.derivatives
+        let n = makeRows(normal, hidden: false)
+        result.normalOriginals = n.originals
+        result.normalDerivatives = n.derivatives
+
+        // Any thumbnail in the index that was not paired with a DB asset.
+        for (_, p) in index where !usedThumbs.contains(p) {
+            result.otherDerivatives.append(p)
+        }
+        result.otherDerivatives.sort()
         return result
     }
 
@@ -734,11 +768,28 @@ enum Hotd0g {
         return r["data"] as? Data
     }
 
+    /// Reads a small thumbnail file on demand for the list row.
+    static func thumbnailData(_ path: String) -> Data? {
+        let r = dictOptional(hd_read(path, 0, 4 * 1024 * 1024)) ?? [:]
+        guard bool(r["ok"]) else { return nil }
+        return r["data"] as? Data
+    }
+
+    /// True when the asset's original file is present locally.
+    static func hasOriginal(_ photo: Hotd0gPhoto) -> Bool {
+        guard let p = photo.originalPath, !p.isEmpty else { return false }
+        return bool(hd_status(p)["exists"])
+    }
+
+    /// True when the path has an image extension that the list can preview.
+    static func isPreviewImagePath(_ path: String) -> Bool {
+        isPreviewImage((path as NSString).lastPathComponent)
+    }
+
     /// Copies a file outside the sandbox into the app's Documents/ImportedPhotos
     /// directory by reading it in 4 MB chunks through the shim.
     @discardableResult
-    static func copyToAppDocuments(_ path: String) -> String? {
-        let fm = FileManager.default
+    static func copyToAppDocuments(_ path: String) -> String? {        let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let destDir = docs.appendingPathComponent("ImportedPhotos", isDirectory: true)
         try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
