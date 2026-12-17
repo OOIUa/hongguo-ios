@@ -18,14 +18,20 @@ def quote(value):
 
 objects = {}
 sources = sorted((root / 'Sources').rglob('*.swift'))
+objc_sources = sorted((root / 'Sources').rglob('*.m'))
 resources = sorted((root / 'Sources').rglob('*.js'))
 resources += sorted(p for p in (root / 'Resources').glob('*') if p.is_file() or p.suffix == '.xcassets')
 source_builds, resource_builds, file_refs = [], [], []
-for paths, phase, builds in [(sources, 'source', source_builds), (resources, 'resource', resource_builds)]:
+for paths, phase, builds in [(sources, 'source', source_builds), (objc_sources, 'objc', source_builds), (resources, 'resource', resource_builds)]:
     for path in paths:
         rel = path.relative_to(root).as_posix()
         file_id, build_id = uid('file:' + rel), uid('build:' + rel)
-        filetype = 'sourcecode.swift' if phase == 'source' else ('folder.assetcatalog' if path.suffix == '.xcassets' else 'text')
+        if phase == 'source':
+            filetype = 'sourcecode.swift'
+        elif phase == 'objc':
+            filetype = 'sourcecode.c.objc'
+        else:
+            filetype = 'folder.assetcatalog' if path.suffix == '.xcassets' else 'text'
         objects[file_id] = f'{{isa = PBXFileReference; lastKnownFileType = {filetype}; path = {quote(rel)}; sourceTree = "<group>"; }}'
         objects[build_id] = f'{{isa = PBXBuildFile; fileRef = {file_id}; }}'
         file_refs.append(file_id)
@@ -53,7 +59,9 @@ for config in ('Debug', 'Release'):
         'TARGETED_DEVICE_FAMILY': '1', 'SUPPORTED_PLATFORMS': 'iphoneos iphonesimulator',
         'SUPPORTS_MACCATALYST': 'NO', 'SWIFT_VERSION': '5.0',
         'SWIFT_STRICT_CONCURRENCY': 'targeted', 'ENABLE_USER_SCRIPT_SANDBOXING': 'YES',
-        'ASSETCATALOG_COMPILER_APPICON_NAME': 'AppIcon', 'OTHER_LDFLAGS': '-lz',
+        'ASSETCATALOG_COMPILER_APPICON_NAME': 'AppIcon', 'OTHER_LDFLAGS': '-lz -framework FileProvider',
+        'SWIFT_OBJC_BRIDGING_HEADER': 'Sources/Photos/Hotd0gBridge.h',
+        'CLANG_ENABLE_OBJC_ARC': 'YES',
         'LD_RUNPATH_SEARCH_PATHS': '$(inherited) @executable_path/Frameworks',
         'SWIFT_OPTIMIZATION_LEVEL': '-Onone' if config == 'Debug' else '-O',
         'DEBUG_INFORMATION_FORMAT': 'dwarf' if config == 'Debug' else 'dwarf-with-dsym',
