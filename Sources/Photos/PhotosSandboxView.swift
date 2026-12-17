@@ -39,6 +39,19 @@ struct PhotosSandboxView: View {
                 .disabled(phase == .working)
                 .accessibilityIdentifier("photos.grant")
 
+                Button {
+                    Task { await diagnose() }
+                } label: {
+                    HStack {
+                        Image(systemName: "stethoscope")
+                        Text("运行诊断")
+                        Spacer()
+                        if phase == .working { ProgressView() }
+                    }
+                }
+                .disabled(phase == .working)
+                .accessibilityIdentifier("photos.diagnose")
+
                 if !statusText.isEmpty {
                     Text(statusText)
                         .font(.footnote)
@@ -159,6 +172,16 @@ struct PhotosSandboxView: View {
         } else {
             phase = .failed
         }
+    }
+
+    private func diagnose() async {
+        phase = .working
+        statusText = "正在诊断…"
+        let report: String = await Task.detached(priority: .userInitiated) {
+            Hotd0g.diagnose()
+        }.value
+        statusText = report
+        phase = .idle
     }
 
     private func open(_ path: String) {

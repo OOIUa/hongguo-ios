@@ -8,10 +8,16 @@ struct Hotd0gGrant {
     let resolvedPath: String
     let tokenClass: String
     let detail: String
+    /// Extra route-level diagnostics (e.g. why the earlier route failed).
+    var diagnostics: [String] = []
 
     var summary: String {
         let state = ok ? "已拿到沙盒扩展" : "失败"
-        return "\(route)：\(state) \(resolvedPath.isEmpty ? "-" : resolvedPath) [\(tokenClass)] \(detail)"
+        var text = "\(route)：\(state) \(resolvedPath.isEmpty ? "-" : resolvedPath) [\(tokenClass)] \(detail)"
+        if !diagnostics.isEmpty {
+            text += "\n" + diagnostics.joined(separator: "\n")
+        }
+        return text
     }
 }
 
@@ -19,7 +25,6 @@ struct Hotd0gGrant {
 /// results into Swift values. The shim gets a sandbox extension minted by siriactionsd
 /// through `resolveBookmarkData:`, then widens it with the PhotosFileProvider path
 /// traversal or the LocalStorage `fid=<inode>` namespace.
-/// See Sources/Photos/Hotd0gShim.m for the original implementation.
 enum Hotd0g {
     /// The three roots the chain can reach as the mobile user.
     static let containersRoot = "/private/var/mobile/Containers"
@@ -41,7 +46,8 @@ enum Hotd0g {
             route: "PhotosFileProvider",
             resolvedPath: string(r["url"]) ?? "",
             tokenClass: string(r["tokenClass"]) ?? "none",
-            detail: failureDetail(r)
+            detail: failureDetail(r),
+            diagnostics: routeDiagnostics(r)
         )
     }
 
@@ -53,19 +59,28 @@ enum Hotd0g {
             route: "LocalStorage fid=",
             resolvedPath: string(r["resolved"]) ?? "",
             tokenClass: string(r["tokenClass"]) ?? "none",
-            detail: failureDetail(r)
+            detail: failureDetail(r),
+            diagnostics: routeDiagnostics(r)
         )
     }
 
     /// Picks the cheapest route for a path. Media and Containers use the Photos
     /// traversal; everything else (Library, etc.) falls back to LocalStorage `fid=`.
+    /// On failure both routes' errors are returned so the page shows why each failed.
     static func grantBestRoute(for path: String) -> Hotd0gGrant {
         let canonical = normalized(path)
         if canonical == mediaRoot || canonical.hasPrefix(mediaRoot + "/")
             || canonical.hasPrefix(containersRoot + "/") {
             let photos = grantPhotos(canonical)
             if photos.ok { return photos }
-            return grantLocalStorage(canonical)
+            let local = grantLocalStorage(canonical)
+            if local.ok { return local }
+            var merged = local
+            merged.diagnostics = [
+                "① PhotosFileProvider：\(photos.detail.isEmpty ? "无详情" : photos.detail)",
+                "② LocalStorage fid=：\(local.detail.isEmpty ? "无详情" : local.detail)"
+            ] + photos.diagnostics + local.diagnostics
+            return merged
         }
         return grantLocalStorage(canonical)
     }
@@ -76,6 +91,33 @@ enum Hotd0g {
         grantBestRoute(for: mediaRoot)
     }
 
+    /// Runs the full chain and returns a human-readable report so a failure can be
+    /// diagnosed on device without a debugger.
+    static func diagnose() -> String {
+        var lines: [String] = []
+        let identity = dict(hd_identity())
+        lines.append("设备：\(string(identity["machine"]) ?? "?") · iOS \(string(identity["os"]) ?? "?") (\(string(identity["build"]) ?? "?")) · uid=\(identity["uid"] ?? "?") · bundle=\(string(identity["bundleID"]) ?? "?")")
+
+        let conn = Hotd0g.connect()
+        lines.append("① XPC 连接：ok=\(conn.ok) control=\(conn.control)")
+        guard conn.ok else { return lines.joined(separator: "\n") }
+
+        for (name, root) in [("Media（相册）", mediaRoot), ("Containers", containersRoot), ("Library", libraryRoot)] {
+            let s = dict(hd_status(root))
+            lines.append("目标 \(name)：存在=\(bool(s["exists"])) 可读=\(bool(s["readable"])) 可列=\(bool(s["listable"])) errno=\(s["errnoValue"] ?? "?")")
+        }
+
+        let photos = grantPhotos(mediaRoot)
+        lines.append("② PhotosFileProvider：ok=\(photos.ok) path=\(photos.resolvedPath) token=\(photos.tokenClass) detail=\(photos.detail)")
+        lines.append(contentsOf: photos.diagnostics.map { "   \($0)" })
+
+        let local = grantLocalStorage(mediaRoot)
+        lines.append("③ LocalStorage fid=：ok=\(local.ok) path=\(local.resolvedPath) token=\(local.tokenClass) detail=\(local.detail)")
+        lines.append(contentsOf: local.diagnostics.map { "   \($0)" })
+
+        return lines.joined(separator: "\n")
+    }
+
     // MARK: - Photo listing
 
     /// Returns regular files below `directory` that look like images or videos,
@@ -84,7 +126,6 @@ enum Hotd0g {
         var out: [String] = []
         var stack = [directory]
         while let dir = stack.popLast() {
-            // hd_list uses lstat, so symlinked directories are shown as links and skipped.
             guard let r = hd_list(dir) as? [String: Any],
                   bool(r["ok"]) else { continue }
             let entries = r["entries"] as? [[String: Any]] ?? []
@@ -136,7 +177,7 @@ enum Hotd0g {
         return dest.path
     }
 
-    /// Writes data to a path the extension already covers (kept simple: full file).
+    /// Writes data to a path the extension already covers (simple full-file write).
     @discardableResult
     static func write(_ path: String, data: Data) -> Bool {
         let url = URL(fileURLWithPath: path)
@@ -162,9 +203,13 @@ enum Hotd0g {
 
     // MARK: - Helpers
 
+    /// Canonical `/private/...` form. Avoid trusting `standardizingPath` alone: it can
+    /// map `/private/var/...` to `/var/...`, which would make every prefix check fail
+    /// and silently skip the Photos route.
     static func normalized(_ path: String) -> String {
-        let p = path.hasPrefix("/var/") ? "/private" + path : path
-        return (p as NSString).standardizingPath
+        var p = (path as NSString).standardizingPath
+        if p.hasPrefix("/var/") { p = "/private" + p }
+        return p
     }
 
     private static func dict(_ v: Any?) -> [String: Any] {
@@ -187,5 +232,22 @@ enum Hotd0g {
         if let e = string(r["error"]), !e.isEmpty { return e }
         if let d = string(r["detail"]), !d.isEmpty { return d }
         return ""
+    }
+
+    /// Extra per-route diagnostics from the shim's dictionary.
+    private static func routeDiagnostics(_ r: [String: Any]) -> [String] {
+        var parts: [String] = []
+        if let s = string(r["state"]), !s.isEmpty { parts.append("state=\(s)") }
+        if let s = string(r["stage"]), !s.isEmpty { parts.append("stage=\(s)") }
+        if let s = string(r["provider"]), !s.isEmpty { parts.append("provider=\(s)") }
+        if let s = string(r["resolvedPath"]), !s.isEmpty { parts.append("resolvedPath=\(s)") }
+        if let s = string(r["standardizedResolvedPath"]), !s.isEmpty { parts.append("stdPath=\(s)") }
+        if let e = string(r["error"]), !e.isEmpty { parts.append("error=\(e)") }
+        if let d = string(r["detail"]), !d.isEmpty { parts.append("detail=\(d)") }
+        if let v = r["urlMatches"] { parts.append("urlMatches=\(v)") }
+        if let v = r["afterOpenError"] { parts.append("afterOpenError=\(v)") }
+        if let v = r["beforeOpenError"] { parts.append("beforeOpenError=\(v)") }
+        if let v = r["newOpenAccess"] { parts.append("newOpenAccess=\(v)") }
+        return parts.isEmpty ? [] : [parts.joined(separator: " ")]
     }
 }
