@@ -122,6 +122,19 @@ struct SettingsView: View {
                     )
                 }
                 .accessibilityIdentifier("settings.storage")
+
+                NavigationLink {
+                    PhotosSandboxView()
+                } label: {
+                    SettingsHubRow(
+                        title: "相册访问（hotd0g）",
+                        subtitle: "通过 siriactionsd 沙盒扩展读取相册文件",
+                        status: "实验",
+                        symbol: "photo.on.rectangle.angled",
+                        tint: .orange
+                    )
+                }
+                .accessibilityIdentifier("settings.photos")
             }
         }
         .scrollContentBackground(.hidden)
