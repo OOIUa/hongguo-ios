@@ -4,14 +4,15 @@ import AVKit
 import UIKit
 
 /// Settings page backed by the hotd0g sandbox escape. Grants the Media root through
-/// siriactionsd + PhotosFileProvider, then lists and opens photo/video originals.
+/// siriactionsd + PhotosFileProvider, then lists thumbnails (hidden first) and
+/// loads originals on demand.
 struct PhotosSandboxView: View {
     @EnvironmentObject private var model: AppModel
     @State private var phase: Phase = .idle
-    @State private var files: [Hotd0gPhoto] = []
+    @State private var allPhotos: [Hotd0gPhoto] = []
+    @State private var visibleCount = 0
     @State private var statusText = ""
     @State private var preview: PreviewItem?
-    @State private var isPreparingPreview = false
 
     private enum Phase: Equatable {
         case idle, working, granted, failed
@@ -19,9 +20,11 @@ struct PhotosSandboxView: View {
 
     private struct PreviewItem: Identifiable {
         let id = UUID()
-        let name: String
-        let url: URL
-        let isVideo: Bool
+        let photo: Hotd0gPhoto
+    }
+
+    private var files: [Hotd0gPhoto] {
+        Array(allPhotos.prefix(visibleCount))
     }
 
     var body: some View {
@@ -67,12 +70,12 @@ struct PhotosSandboxView: View {
 
             if !files.isEmpty {
                 Section {
-                    ForEach(files) { item in
+                    ForEach(Array(files.enumerated()), id: \.element.id) { index, item in
                         Button {
-                            open(item)
+                            preview = PreviewItem(photo: item)
                         } label: {
                             HStack(spacing: 10) {
-                                PhotoThumbnailView(path: item.path)
+                                PhotoThumbnailView(path: item.thumbPath, isVideo: item.isVideo)
                                     .frame(width: 44, height: 44)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                                 VStack(alignment: .leading, spacing: 2) {
@@ -97,9 +100,10 @@ struct PhotosSandboxView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .onAppear { loadMoreIfNeeded(index: index) }
                     }
                 } header: {
-                    Text("相册文件（\(files.count) / 最多 \(Hotd0g.photoLimit)）")
+                    Text("相册文件（\(files.count) / \(allPhotos.count)）")
                 }
             }
         }
@@ -110,62 +114,21 @@ struct PhotosSandboxView: View {
         .navigationBarTitleDisplayMode(.inline)
         .secondaryPage()
         .fullScreenCover(item: $preview) { item in
-            previewScreen(item)
+            PhotoPreviewScreen(photo: item.photo) { preview = nil }
         }
     }
 
-    private func previewScreen(_ item: PreviewItem) -> some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 12) {
-                HStack {
-                    Text(item.name)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("关闭") { preview = nil }
-                        .foregroundStyle(.white)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-
-                if item.isVideo {
-                    VideoPreviewView(url: item.url)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let image = UIImage(contentsOfFile: item.url.path) {
-                    ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo")
-                            .font(.largeTitle)
-                        Text("无法显示")
-                            .font(.headline)
-                        Text("文件读取失败")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        }
-        .onDisappear { try? FileManager.default.removeItem(at: item.url) }
+    private func loadMoreIfNeeded(index: Int) {
+        guard visibleCount < allPhotos.count else { return }
+        guard index >= visibleCount - 1 else { return }
+        visibleCount = min(visibleCount + Hotd0g.photoLimit, allPhotos.count)
     }
 
-    /// Runs the whole chain off the main thread: connect, grant, list originals under
-    /// DCIM with hidden items first (capped at 200).
+    /// Runs the whole chain off the main thread: connect, grant, build the list.
     @MainActor
     private func run() async {
         phase = .working
         statusText = "正在连接 siriactionsd…"
-        isPreparingPreview = false
         let result: (grant: Hotd0gGrant, photos: [Hotd0gPhoto]) =
             await Task.detached(priority: .userInitiated) {
                 let conn = Hotd0g.connect()
@@ -182,10 +145,10 @@ struct PhotosSandboxView: View {
         phase = result.grant.ok ? .granted : .failed
         statusText = result.grant.summary
         if result.grant.ok {
-            files = result.photos
-            if files.isEmpty { statusText += "\n已获授权，但 DCIM 下未找到图片或视频。" }
+            allPhotos = result.photos
+            visibleCount = min(Hotd0g.photoLimit, allPhotos.count)
+            if allPhotos.isEmpty { statusText += "\n已获授权，但未找到图片或视频。" }
         }
-        isPreparingPreview = false
     }
 
     private func diagnose() async {
@@ -197,40 +160,163 @@ struct PhotosSandboxView: View {
         statusText = report
         phase = .idle
     }
+}
 
-    private func open(_ item: Hotd0gPhoto) {
-        isPreparingPreview = true
-        Task {
-            guard let original = item.originalPath else {
-                statusText = "原片未下载，无法查看：\(item.name)"
-                isPreparingPreview = false
-                return
+/// Full-screen preview: shows the thumbnail first; the original is loaded only
+/// when the user taps the "查看原图 / 查看视频" button.
+private struct PhotoPreviewScreen: View {
+    let photo: Hotd0gPhoto
+    let onClose: () -> Void
+
+    @State private var thumbImage: UIImage?
+    @State private var originalImage: UIImage?
+    @State private var originalVideoURL: URL?
+    @State private var originalLocalURL: URL?
+    @State private var status: String?
+    @State private var isLoadingOriginal = false
+    @State private var showingOriginal = false
+    @State private var hasOriginal = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Text(photo.name)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    if showingOriginal {
+                        Button("返回缩略图") { showingOriginal = false }
+                            .foregroundStyle(.white)
+                    }
+                    Button("关闭") { onClose() }
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                content
+
+                if let status {
+                    Text(status)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                }
+
+                Button {
+                    Task { await loadOriginal() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isLoadingOriginal { ProgressView().tint(.black) }
+                        Text(photo.isVideo ? "查看视频" : "查看原图")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.white, in: Capsule())
+                    .foregroundStyle(.black)
+                }
+                .disabled(isLoadingOriginal)
+                .padding(.bottom, 16)
             }
-            let exists: Bool = await Task.detached(priority: .userInitiated) { Hotd0g.hasOriginal(item) }.value
-            guard exists else {
-                statusText = "原片未下载，无法查看：\(item.name)"
-                isPreparingPreview = false
-                return
-            }
-            let local: String? = await Task.detached(priority: .userInitiated) {
-                Hotd0g.copyToAppDocuments(original)
-            }.value
-            guard let local else {
-                statusText = "原片读取失败：\(item.name)"
-                isPreparingPreview = false
-                return
-            }
-            isPreparingPreview = false
-            preview = PreviewItem(name: item.name,
-                                  url: URL(fileURLWithPath: local),
-                                  isVideo: Hotd0g.isVideoPath(original))
         }
+        .task {
+            await loadThumbnail()
+            hasOriginal = await Task.detached(priority: .userInitiated) {
+                Hotd0g.hasOriginal(photo)
+            }.value
+        }
+        .onDisappear {
+            if let url = originalLocalURL { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if showingOriginal, let originalImage {
+            ScrollView([.horizontal, .vertical]) {
+                Image(uiImage: originalImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if showingOriginal, let originalVideoURL {
+            VideoPreviewView(url: originalVideoURL)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let thumbImage {
+            ScrollView([.horizontal, .vertical]) {
+                Image(uiImage: thumbImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: photo.isVideo ? "video" : "photo")
+                    .font(.largeTitle)
+                Text("无缩略图")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func loadThumbnail() async {
+        guard let path = photo.thumbPath, Hotd0g.isPreviewImagePath(path) else { return }
+        let data = await Task.detached(priority: .userInitiated) { Hotd0g.thumbnailData(path) }.value
+        if let data, let ui = UIImage(data: data) { thumbImage = ui }
+    }
+
+    private func loadOriginal() async {
+        guard !isLoadingOriginal else { return }
+        guard let original = photo.originalPath else {
+            status = "原片未下载，无法查看"
+            return
+        }
+        isLoadingOriginal = true
+        defer { isLoadingOriginal = false }
+        let exists: Bool = await Task.detached(priority: .userInitiated) {
+            Hotd0g.hasOriginal(photo)
+        }.value
+        guard exists else {
+            status = "原片未下载，无法查看"
+            return
+        }
+        let local: String? = await Task.detached(priority: .userInitiated) {
+            Hotd0g.copyToAppDocuments(original)
+        }.value
+        guard let local else {
+            status = "原片读取失败"
+            return
+        }
+        let url = URL(fileURLWithPath: local)
+        let isVideo = Hotd0g.isVideoPath(original)
+        if isVideo {
+            originalVideoURL = url
+        } else if let image = UIImage(contentsOfFile: local) {
+            originalImage = image
+        } else {
+            status = "原片无法显示"
+            return
+        }
+        originalLocalURL = url
+        status = nil
+        showingOriginal = true
     }
 }
 
 /// Lazily loads a thumbnail from the Media path for one list row.
 private struct PhotoThumbnailView: View {
-    let path: String
+    let path: String?
+    let isVideo: Bool
     @State private var image: UIImage?
 
     var body: some View {
@@ -240,14 +326,14 @@ private struct PhotoThumbnailView: View {
                     .resizable()
                     .scaledToFill()
             } else {
-                Image(systemName: "photo")
+                Image(systemName: isVideo ? "video" : "photo")
                     .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.secondary.opacity(0.12))
         .task(id: path) {
-            guard image == nil, path.contains("/Thumbnails/"), Hotd0g.isPreviewImagePath(path) else { return }
+            guard image == nil, let path, path.contains("/Thumbnails/"), Hotd0g.isPreviewImagePath(path) else { return }
             let data = await Task.detached(priority: .utility) { Hotd0g.thumbnailData(path) }.value
             if let data, let ui = UIImage(data: data) { image = ui }
         }

@@ -2,36 +2,29 @@
 import Foundation
 import SQLite3
 
-/// One photo or video file found under the Media root.
+/// One photo or video asset shown in the list. `thumbPath` is the thumbnail used
+/// for display; `originalPath` is the local original file when it was downloaded.
 struct Hotd0gPhoto: Identifiable, Hashable {
-    /// Path of the thumbnail used in the list (or the original when no thumbnail).
-    let path: String
-    /// Local original path, when one exists.
+    let thumbPath: String?
     let originalPath: String?
-    /// Original asset file name, used for display (e.g. UUID.HEIC).
     let assetName: String
     let isVideo: Bool
     let isHidden: Bool
-    /// True when only a thumbnail is available (original not downloaded).
-    let isDerivative: Bool
 
-    init(path: String,
-         originalPath: String? = nil,
-         assetName: String? = nil,
-         isVideo: Bool,
-         isHidden: Bool,
-         isDerivative: Bool = false) {
-        self.path = path
+    init(thumbPath: String?, originalPath: String?, assetName: String, isVideo: Bool, isHidden: Bool) {
+        self.thumbPath = thumbPath
         self.originalPath = originalPath
-        self.assetName = assetName ?? (path as NSString).lastPathComponent
+        self.assetName = assetName
         self.isVideo = isVideo
         self.isHidden = isHidden
-        self.isDerivative = isDerivative
     }
 
-    var id: String { path }
+    var id: String { thumbPath ?? originalPath ?? assetName }
     var name: String { assetName }
-    var isLivePhotoVideo: Bool { isVideo && !path.contains("/DCIM/") }
+    var path: String { thumbPath ?? originalPath ?? "" }
+    /// True when no local original exists (thumbnail-only item).
+    var isDerivative: Bool { originalPath == nil }
+    var isLivePhotoVideo: Bool { isVideo && !(originalPath ?? "").contains("/DCIM/") }
 
     /// Badge shown in the list, e.g. "已隐藏" or "缩略图".
     var sourceLabel: String {
@@ -41,7 +34,7 @@ struct Hotd0gPhoto: Identifiable, Hashable {
 
     /// Path relative to `Media` for display in the list.
     var relativeName: String {
-        let p = originalPath ?? path
+        let p = originalPath ?? thumbPath ?? ""
         return p.hasPrefix(Hotd0g.mediaRoot + "/") ? String(p.dropFirst(Hotd0g.mediaRoot.count + 1)) : p
     }
 }
@@ -487,63 +480,51 @@ enum Hotd0g {
 
     // MARK: - Photo listing
 
-    /// Default cap for the list. Scanning all of Media walks the derivative cache
-    /// (PhotoData/UBF/...) first, so we stay bounded and scan DCIM originals only.
+    /// Number of items loaded per page. The list loads more when scrolled to the end.
     static let photoLimit = 2000
     static let dcimRoot = "/private/var/mobile/Media/DCIM"
     static let photosDatabase = "/private/var/mobile/Media/PhotoData/Photos.sqlite"
 
-    /// Lists photo/video items capped at `limit`.
-    /// Priority: hidden originals → hidden derivatives → normal originals →
-    /// normal derivatives → other cached thumbnails.
-    static func listPhotos(limit: Int = photoLimit) -> [Hotd0gPhoto] {
+    /// Builds the complete ordered list (not yet paginated).
+    /// Order: hidden thumbnails → normal image thumbnails → other thumbnails.
+    /// Items with an original but no thumbnail keep a placeholder row.
+    static func listPhotos(limit: Int = Int.max) -> [Hotd0gPhoto] {
         let sources = collectPhotoSources()
         var out: [Hotd0gPhoto] = []
         var seen = Set<String>()
 
-        func append(_ paths: [String], hidden: Bool, derivative: Bool) {
-            for p in paths {
-                guard out.count < limit else { return }
-                let key = derivative ? p : "orig:" + p
-                guard !seen.contains(key) else { continue }
-                seen.insert(key)
-                let name = (p as NSString).lastPathComponent
-                out.append(Hotd0gPhoto(path: p,
-                                       originalPath: derivative ? nil : p,
-                                       assetName: name,
-                                       isVideo: derivative ? false : isVideoPath(p),
-                                       isHidden: hidden,
-                                       isDerivative: derivative))
-            }
-        }
-
-        func appendRows(_ rows: [SourceRow], hidden: Bool) {
+        func append(_ rows: [SourceRow], hidden: Bool) {
             for row in rows {
                 guard out.count < limit else { return }
-                let hasOriginal = bool(hd_status(row.original)["exists"])
-                let display = row.thumb ?? row.original
-                let key = row.thumb == nil ? "orig:" + row.original : "thumb:" + row.thumb!
+                let key = row.thumb ?? ("orig:" + row.original)
                 guard !seen.contains(key) else { continue }
                 seen.insert(key)
-                out.append(Hotd0gPhoto(path: display,
+                let hasOriginal = bool(hd_status(row.original)["exists"])
+                out.append(Hotd0gPhoto(thumbPath: row.thumb,
                                        originalPath: hasOriginal ? row.original : nil,
                                        assetName: (row.original as NSString).lastPathComponent,
                                        isVideo: hasOriginal && isVideoPath(row.original),
-                                       isHidden: hidden,
-                                       isDerivative: row.thumb != nil && !hasOriginal))
+                                       isHidden: hidden))
             }
         }
 
-        // 1. Hidden originals that exist locally (with their own thumbnail when available).
-        appendRows(sources.hiddenOriginals, hidden: true)
-        // 2. Hidden derivatives (original not downloaded).
-        appendRows(sources.hiddenDerivatives, hidden: true)
-        // 3. Normal originals that exist locally.
-        appendRows(sources.normalOriginals, hidden: false)
-        // 4. Normal derivatives (original not downloaded).
-        appendRows(sources.normalDerivatives, hidden: false)
-        // 5. Other cached thumbnails not tied to a listed asset.
-        append(sources.otherDerivatives, hidden: false, derivative: true)
+        // 1. Hidden items (thumbnail first, placeholder if only the original exists).
+        append(sources.hiddenOriginals, hidden: true)
+        append(sources.hiddenDerivatives, hidden: true)
+        // 2. Normal image/video items.
+        append(sources.normalOriginals, hidden: false)
+        append(sources.normalDerivatives, hidden: false)
+        // 3. Other cached thumbnails not tied to a listed asset.
+        for p in sources.otherDerivatives {
+            guard out.count < limit else { break }
+            guard !seen.contains(p) else { continue }
+            seen.insert(p)
+            out.append(Hotd0gPhoto(thumbPath: p,
+                                   originalPath: nil,
+                                   assetName: (p as NSString).lastPathComponent,
+                                   isVideo: false,
+                                   isHidden: false))
+        }
         return out
     }
 
