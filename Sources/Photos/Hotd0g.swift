@@ -120,8 +120,7 @@ enum Hotd0g {
         guard conn.ok else { return lines.joined(separator: "\n") }
 
         for (name, root) in [("Media（相册）", mediaRoot), ("Containers", containersRoot), ("Library", libraryRoot)] {
-            let s = dict(hd_status(root))
-            lines.append("目标 \(name)：存在=\(bool(s["exists"])) 可读=\(bool(s["readable"])) 可列=\(bool(s["listable"])) errno=\(s["errnoValue"] ?? "?")")
+            lines.append(contentsOf: grantReport(name: name, root: root))
         }
 
         let photos = grantPhotos(mediaRoot)
@@ -135,6 +134,34 @@ enum Hotd0g {
         lines.append(contentsOf: hiddenDiagnostics())
 
         return lines.joined(separator: "\n")
+    }
+
+    /// Per-root report: pre-grant state, both grant routes and the post-grant
+    /// readability/listability/error codes for Media, Containers and Library.
+    private static func grantReport(name: String, root: String) -> [String] {
+        var lines: [String] = ["目标 \(name)：\(root)"]
+        let before = dict(hd_status(root))
+        lines.append("   授权前：存在=\(bool(before["exists"])) 可读=\(bool(before["readable"])) 可列=\(bool(before["listable"])) errno=\(before["errnoValue"] ?? "?")")
+
+        let photos = grantPhotos(root)
+        lines.append("   PhotosFileProvider：ok=\(photos.ok) token=\(photos.tokenClass) detail=\(photos.detail.isEmpty ? "-" : photos.detail)")
+        lines.append(contentsOf: photos.diagnostics.map { "      \($0)" })
+
+        let local = grantLocalStorage(root)
+        lines.append("   LocalStorage fid=：ok=\(local.ok) token=\(local.tokenClass) detail=\(local.detail.isEmpty ? "-" : local.detail)")
+        lines.append(contentsOf: local.diagnostics.map { "      \($0)" })
+
+        let after = dict(hd_status(root))
+        var listErr = 0
+        var listCount = -1
+        let r = dict(hd_list(root))
+        if bool(r["ok"]) {
+            listCount = (r["entries"] as? [[String: Any]])?.count ?? -1
+        } else {
+            listErr = (r["errnoValue"] as? NSNumber)?.intValue ?? -1
+        }
+        lines.append("   授权后：存在=\(bool(after["exists"])) 可读=\(bool(after["readable"])) 可列=\(bool(after["listable"])) errno=\(after["errnoValue"] ?? "?") 列举ok=\(bool(r["ok"])) 条目=\(listCount) 列举errno=\(listErr)")
+        return lines
     }
 
     /// Detailed report for the Photos.sqlite hidden-photo lookup, so a mismatch
@@ -240,6 +267,44 @@ enum Hotd0g {
             if bool(s["listable"]), let r = hd_list(p) as? [String: Any],
                let entries = r["entries"] as? [[String: Any]] {
                 lines.append("   \(name) 顶层条目: \(entries.prefix(6).map { string($0["name"]) ?? "?" }.joined(separator: ", "))（共 \(entries.count)）")
+            }
+        }
+
+        // 6c. Lightweight CPLAssets/thumbnail spot check for one missing hidden item.
+        if let stmt4 = prepare(db, "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE ZHIDDEN = 1 AND ZFILENAME IS NOT NULL LIMIT 1") {
+            defer { sqlite3_finalize(stmt4) }
+            if sqlite3_step(stmt4) == SQLITE_ROW,
+               let dc = sqlite3_column_text(stmt4, 0), let fc = sqlite3_column_text(stmt4, 1) {
+                let dir = String(cString: dc), file = String(cString: fc)
+                let fullDir = mediaRoot + "/" + dir
+                let ds = dict(hd_status(fullDir))
+                lines.append("   CPLAssets 抽查: \(fullDir) 存在=\(bool(ds["exists"])) 可读=\(bool(ds["readable"])) 可列=\(bool(ds["listable"]))")
+                let lr = dict(hd_list(fullDir))
+                if let entries = lr["entries"] as? [[String: Any]], bool(lr["ok"]) {
+                    lines.append("      目录条目数=\(entries.count) 样例: \(entries.prefix(6).map { string($0["name"]) ?? "?" }.joined(separator: ", "))")
+                } else {
+                    lines.append("      目录列举失败 errno=\((lr["errnoValue"] as? NSNumber)?.intValue ?? -1)")
+                }
+                let sameGroup = (file as NSString).deletingPathExtension
+                let idName = (sameGroup as NSString).lastPathComponent
+                lines.append("      目标文件=\(file) 本地存在=\(bool(hd_status(fullDir + "/" + file)["exists"]))")
+            }
+        }
+        for (name, p) in [("PhotoData", mediaRoot + "/PhotoData"),
+                          ("Thumbnails", mediaRoot + "/PhotoData/Thumbnails"),
+                          ("CPL", mediaRoot + "/PhotoData/CPL"),
+                          ("Render", mediaRoot + "/PhotoData/Render")]
+        {
+            let s = dict(hd_status(p))
+            if bool(s["exists"]) {
+                var extra = ""
+                if bool(s["listable"]), let r = hd_list(p) as? [String: Any],
+                   let entries = r["entries"] as? [[String: Any]] {
+                    extra = " 顶层=\(entries.prefix(5).map { string($0["name"]) ?? "?" }.joined(separator: ", "))（共 \(entries.count)）"
+                }
+                lines.append("   缓存 \(name)：存在=true 可读=\(bool(s["readable"])) 可列=\(bool(s["listable"]))\(extra)")
+            } else {
+                lines.append("   缓存 \(name)：存在=false")
             }
         }
 
