@@ -6,6 +6,23 @@
   "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2/distribution/icon.png",
   "apps": [
     {
+      "name": "红果独立版（测试版 v0.2.3-beta.1）",
+      "type": "1",
+      "bundleIdentifier": "com.ooiua.hongguo.ios",
+      "version": "0.2.3-beta.1",
+      "build": 44,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-18T09:05:37Z",
+      "versionDescription": "测试版 v0.2.3-beta.1，供手动安装验证。\n支持下载选集、管理离线剧集、切换剧季、预约待上线作品和本机上线提醒。\n新增 AirPlay 入口和 DLNA 电视投屏，支持手动添加电视。自动发现需要签名具备组播权限。\n精简竖屏播放控件，增加模糊背景和拉伸填充。首页三个频道分别去重。\n优化账号恢复和联网重试，观看进度同步开关按账号保存。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "lock": "0",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.3-beta.1/Hongguo-iOS-0.2.3-beta.1-unsigned.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.3-beta.1/distribution/icon.png",
+      "tintColor": "E8463F",
+      "size": "4953094",
+      "sha256": "f0f100a9225128295ef25a4f5918b2f90e80196b05890a2592b97a1b30e1e818"
+    },
+    {
       "name": "红果独立版",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
