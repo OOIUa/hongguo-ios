@@ -85,6 +85,16 @@ private struct RecommendationPreloadEffect: ViewModifier {
     }
 }
 
+private extension HomeChannel {
+    /// Reserve the selected title's width so the other buttons stay put as this title grows.
+    func label(selected: Bool, selectedSize: CGFloat) -> some View {
+        Text(title)
+            .font(.system(size: selectedSize, weight: selected ? .bold : .medium))
+            .fixedSize()
+            .scaleEffect(selected ? 1 : 15 / selectedSize, anchor: .bottom)
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
@@ -201,10 +211,8 @@ struct HomeView: View {
                         }
                     } label: {
                         VStack(spacing: 5) {
-                            Text(channel.title)
-                                .font(.system(size: selected ? 16.5 : 15, weight: selected ? .bold : .medium))
+                            channel.label(selected: selected, selectedSize: 16.5)
                                 .foregroundStyle(selected ? model.appearance.ink : model.appearance.muted)
-                                .fixedSize()
                             ZStack {
                                 Capsule().fill(Color.clear).frame(width: 28, height: 2.5)
                                 if selected {
@@ -240,6 +248,8 @@ struct HomeView: View {
                     HStack { Text(drama.episodeCount > 0 ? "全 \(drama.episodeCount) 集" : "精彩短剧").font(.caption).foregroundStyle(.white.opacity(0.8)); Spacer(); Button { model.play(drama) } label: { Label("立即播放", systemImage: "play.fill").font(.caption.bold()).padding(.horizontal, 13).padding(.vertical, 10).background(.white, in: Capsule()).foregroundStyle(Color(hex: 0xA9341F)) }.buttonStyle(.plain) }
                 }.padding(18)
             }.frame(height: 210).clipShape(RoundedRectangle(cornerRadius: 20))
+                // The scaled poster extends past its crop. Keep taps on the channels below it.
+                .contentShape(RoundedRectangle(cornerRadius: 20))
         }.buttonStyle(.plain).accessibilityIdentifier("home.featured.\(drama.id)")
     }
 
@@ -732,8 +742,8 @@ private struct ImmersiveFeed: View {
                     }
                 } label: {
                     VStack(spacing: 4) {
-                        Text(channel.title).font(.system(size: selected ? 17 : 15, weight: selected ? .bold : .medium))
-                            .foregroundStyle(.white.opacity(selected ? 1 : 0.72)).fixedSize()
+                        channel.label(selected: selected, selectedSize: 17)
+                            .foregroundStyle(.white.opacity(selected ? 1 : 0.72))
                             .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
                         ZStack {
                             Capsule().fill(Color.clear).frame(width: 18, height: 3)

@@ -159,7 +159,6 @@ struct DramaPage: Sendable {
 }
 
 enum HomeChannel: String, CaseIterable, Sendable {
-    case latest
     case liveAction = "live_action"
     case comic
     case recommendation = "guess"
@@ -168,7 +167,6 @@ enum HomeChannel: String, CaseIterable, Sendable {
 
     var title: String {
         switch self {
-        case .latest: "最新"
         case .liveAction: "真人剧"
         case .comic: "漫剧"
         case .recommendation: "推荐"

@@ -1086,8 +1086,16 @@ private func checkCatalogue(resources: URL) async throws {
     precondition(CatalogueFixture.requests == detailAndSearch)
     print("PASS catalogue detail route, empty-data retry, ordered IDs, cache, refusal and empty search")
 
-    precondition(HomeChannel.allCases.map(\.title) == ["最新", "真人剧", "漫剧", "推荐"])
+    precondition(HomeChannel.allCases.map(\.title) == ["真人剧", "漫剧", "推荐"])
+    precondition(HomeChannel.allCases.map(\.rawValue) == ["live_action", "comic", "guess"])
     precondition(HomeChannel.preferred == .recommendation)
+    do {
+        _ = try await api.home(feed: "latest", offset: 0)
+        fatalError("Removed home channel must not load a catalogue")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("无法读取此首页频道"))
+    }
+    precondition(CatalogueFixture.requests == detailAndSearch)
     let liveAction = HomeChannel.liveAction.rawValue
     let firstPage = try await api.home(feed: liveAction, offset: 0)
     precondition(firstPage.dramas.map(\.id) == (1000..<1018).map(String.init) && firstPage.hasMore && firstPage.nextOffset == 33)

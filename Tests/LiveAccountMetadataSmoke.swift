@@ -7,7 +7,7 @@ import ImageIO
             guard CommandLine.arguments.contains("--live") else { throw HGError.message("Explicit --live required") }
             let root=URL(fileURLWithPath:CommandLine.arguments.last!,isDirectory:true)
             let api=DramaAPI(resourceDirectory:root.appendingPathComponent("Sources/Networking"))
-            let catalog=try await api.home(feed:"latest",offset:0)
+            let catalog = try await api.browse(genre: "short_play", filters: ["sort": "online_time"], offset: 0)
             let selected=Array(catalog.dramas.prefix(12));guard !selected.isEmpty else { throw HGError.message("Empty catalog") }
             let config=URLSessionConfiguration.ephemeral;config.httpShouldSetCookies=false;config.httpCookieStorage=nil
             let session=URLSession(configuration:config)

@@ -34,7 +34,7 @@ This is fully offline. It checks the four pinned Node signing outputs in JavaScr
 
 ## Review against the Android implementation
 
-- The recommended home tab maps to the short-play catalogue sorted by `hot_score`; latest maps to `online_time`; comic maps to the comic recommendation rank. This provides the same catalogue capabilities without reproducing Android's exact page composition.
+- The three home channels are live action (short-play catalogue sorted by `hot_score`), comic (comic recommendation rank) and recommendations (the default, via `GuessPager`). The release calendar uses the separate catalogue sort `online_time`.
 - Search cursors retain upstream offset, passback, and search ID; displayed offsets count visible results. Browse/ranking offsets count consumed upstream rows. Browse sends the most recent 180 displayed IDs. Requests are bounded to three browse iterations and eight search iterations per call, so a sparse result set can produce a short page.
 - Catalogue identity is an anonymous process-scoped generated ID. Playback separately registers an anonymous identity and reuses it only after obtaining a usable track. Empty single-endpoint replies trigger bounded recovery (up to five attempts); registration failures have a 10-second cooldown. Account cookies never enter either flow. Android persists its catalogue identity between launches; this iOS version regenerates it at process launch.
 - Metadata caches stay in memory: at most 80 details with a six-hour expiry, 16 search cursor accumulators with a ten-minute expiry, and 32 discovery filter contexts. Filter panels are bounded to three supported genres and last for the process lifetime. No raw responses, device identities, or URLs are logged or written to cache files.
