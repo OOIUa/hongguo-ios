@@ -3,6 +3,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import Network
 
 private struct AccountSnapshot: Codable {
     var credentials: AccountCredentials
@@ -68,8 +69,9 @@ private enum AccountVault {
         #endif
     }
     static func load() throws -> AccountSnapshot? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let data = try Data(contentsOf: url)
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
         guard data.count <= 8 * 1024 * 1024 else { throw HGError.message("账号缓存文件过大") }
         let key = try AccountStorageKey.key(service: keyService, create: false)
         let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key)
@@ -109,9 +111,17 @@ final class AccountService: ObservableObject {
     @Published private(set) var favoriteBusyIDs = Set<String>()
     @Published private(set) var pendingProgressCount = 0
     @Published private(set) var lastSyncAt: Date?
-    @Published var progressUploadsEnabled = UserDefaults.standard.bool(forKey: "account.progressUploadsEnabled") {
+    private let progressPreference = ProgressUploadPreference(defaults: .standard)
+    private let networkMonitor = NWPathMonitor()
+    private var appActive = false
+    private var networkAvailable: Bool?
+    private var networkRevision = 0
+    @Published private(set) var localReadFailed = false
+    @Published private(set) var waitingForNetwork = false
+    @Published var progressUploadsEnabled = false {
         didSet {
-            UserDefaults.standard.set(progressUploadsEnabled, forKey: "account.progressUploadsEnabled")
+            guard authenticated, !profileID.isEmpty else { return }
+            progressPreference.set(progressUploadsEnabled, for: profileID)
             if !progressUploadsEnabled { cancelUploads(); pendingProgress = [:]; try? persist() }
         }
     }
@@ -132,21 +142,92 @@ final class AccountService: ObservableObject {
     private var session: URLSession { AccountTransport.shared.session }
 
     private init() {
+        readSavedAccount()
+        networkMonitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            Task { @MainActor in self?.networkChanged(available) }
+        }
+        networkMonitor.start(queue: DispatchQueue(label: "hongguo.account.reconnect"))
+    }
+
+    private func readSavedAccount() {
         do {
-            if let snapshot = try AccountVault.load() {
-                credentials = snapshot.credentials; profileID = snapshot.profileID; nickname = snapshot.nickname
-                avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
-                favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
-                if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
-                pendingProgressCount = pendingProgress.count
-                state = "登录态待验证"
+            let snapshot = try AccountVault.load()
+            localReadFailed = false
+            message = nil
+            progressUploadsEnabled = progressPreference.restore(savedOwner: snapshot?.profileID)
+            guard let snapshot else { state = "未登录"; return }
+            credentials = snapshot.credentials; profileID = snapshot.profileID; nickname = snapshot.nickname
+            avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
+            favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
+            if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
+            pendingProgressCount = pendingProgress.count
+            state = "登录态待验证"
+        } catch {
+            localReadFailed = true
+            state = "暂时无法读取本机账号"
+            message = "本机登录资料已保留。请解锁设备后重新读取。"
+        }
+    }
+
+    func retrySavedAccount() async {
+        guard localReadFailed, !busy else { return }
+        readSavedAccount()
+        if hasCredentials { await verify() }
+    }
+
+    func restoreAtLaunch() async {
+        if localReadFailed {
+            for delay in [250, 750] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, localReadFailed else { return }
+                await retrySavedAccount()
+                if !localReadFailed { return }
             }
-        } catch { message = "账号缓存暂时无法读取，可重新登录；未登录记录不受影响。" }
+        } else if hasCredentials { await verify() }
+    }
+
+    func clearUnreadableAccount() {
+        guard localReadFailed, !busy else { return }
+        do {
+            try AccountVault.clear()
+            localReadFailed = false
+            _ = progressPreference.restore(savedOwner: nil)
+            state = "未登录"
+            message = nil
+        } catch { message = "登录资料清理失败，请稍后重试。" }
+    }
+
+    func setAppActive(_ active: Bool) {
+        guard active != appActive else { return }
+        appActive = active
+        if active { retryOnlineIfNeeded() }
+    }
+
+    private func networkChanged(_ available: Bool) {
+        guard available != networkAvailable else { return }
+        let previous = networkAvailable
+        networkAvailable = available
+        guard available, previous == false else { return }
+        networkRevision += 1
+        retryOnlineIfNeeded()
+    }
+
+    private func retryOnlineIfNeeded() {
+        guard appActive, networkAvailable != false, waitingForNetwork, !busy else { return }
+        let ticket = generation
+        Task {
+            guard self.appActive, self.networkAvailable != false, self.waitingForNetwork,
+                  ticket == self.generation, self.hasCredentials, !self.authenticated else { return }
+            await self.verify()
+        }
     }
     var hasCredentials: Bool { credentials != nil }
     var playbackToken: UUID { generation }
     var historyOwner: String? { authenticated && !profileID.isEmpty ? profileID : nil }
     var statusPill: String {
+        if localReadFailed { return "待重读" }
+        if waitingForNetwork { return "等待联网" }
         if authenticated { return progressUploadsEnabled ? "同步已开" : "已登录" }
         if busy { return "确认中" }
         if hasCredentials { return state.contains("官网已登录") ? "待连接" : "待验证" }
@@ -175,7 +256,7 @@ final class AccountService: ObservableObject {
     }
 
     func importCredentials(_ candidate: AccountCredentials) async {
-        guard !busy else { return }
+        guard !busy, !localReadFailed else { return }
         let cookie = candidate.cookie
         guard cookie.count <= 131072, !cookie.isEmpty,
               !cookie.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -190,6 +271,7 @@ final class AccountService: ObservableObject {
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
         profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        progressUploadsEnabled = false
         credentials = candidate
         await verify()
     }
@@ -198,11 +280,16 @@ final class AccountService: ObservableObject {
         guard var candidate = credentials, !busy else { return }
         cancelUploads(); authenticated = false
         let ticket = generation
+        let initialRevision = networkRevision
+        waitingForNetwork = false
         busy = true; message = nil; state = "正在验证账号"
         var websiteVerified = false
         var website: (avatar: String?, name: String?) = (nil, nil)
         defer {
-            if ticket == generation { busy = false }
+            if ticket == generation {
+                busy = false
+                if initialRevision != networkRevision { retryOnlineIfNeeded() }
+            }
             finishInitialVerificationWaiters()
         }
         do {
@@ -242,6 +329,7 @@ final class AccountService: ObservableObject {
             avatarURL = AccountRules.avatarURL(data) ?? website.avatar ?? ""
             credentials = candidate
             try persist()
+            progressUploadsEnabled = progressPreference.enabled(for: rawID)
             authenticated = true; state = "云账号已连接"
             // The recommendation owner is known before the slower library refresh completes.
             finishInitialVerificationWaiters()
@@ -255,7 +343,14 @@ final class AccountService: ObservableObject {
             message = safeMessage(error)
             if let failure = error as? AccountFailure, failure.expired {
                 expire()
-            } else if websiteVerified { try? persist() }
+            } else {
+                if AccountRecovery.canRetryAfterReconnect(error) {
+                    waitingForNetwork = true
+                    state = "等待联网验证"
+                    message = "登录资料已保留。恢复网络后将自动验证，也可手动重试。"
+                }
+                if websiteVerified { try? persist() }
+            }
         }
     }
 
@@ -264,6 +359,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
+        waitingForNetwork = false; progressUploadsEnabled = false
         finishInitialVerificationWaiters()
         favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
@@ -933,6 +1029,7 @@ final class AccountService: ObservableObject {
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
+        waitingForNetwork = false; progressUploadsEnabled = false
         nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         message = "登录会话已失效，请重新登录。"
         try? AccountVault.clear()

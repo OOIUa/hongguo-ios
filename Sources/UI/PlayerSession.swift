@@ -67,6 +67,7 @@ final class FeedPlaybackHandoff {
 final class PlayerSession: ObservableObject {
     let detail: DramaDetail
     let app: AppModel
+    let offlineOnly: Bool
     let recordsLocalHistory: Bool
     let sleepTimer = SleepTimerController()
     @Published private(set) var index: Int
@@ -88,6 +89,19 @@ final class PlayerSession: ObservableObject {
     @Published private(set) var endMessage: String?
     /// Transient notice shown once when a manually selected quality fell back to the closest available track.
     @Published private(set) var qualityNotice: String?
+    /// Kept separate from the online preference. An empty definition is still a downloaded item.
+    @Published private(set) var downloadedDefinition: String?
+    var downloadedQuality: String? {
+        guard let downloadedDefinition else { return nil }
+        let pixels = PlaybackQuality.pixels(of: downloadedDefinition)
+        return pixels > 0 ? "\(pixels)p" : downloadedDefinition.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var qualityLabel: String {
+        guard let quality = downloadedQuality else {
+            return offlineOnly ? "已下载" : PlaybackQuality.label(app.playbackQuality)
+        }
+        return quality.isEmpty ? "已下载" : "已下载 \(quality)"
+    }
     /// The picture's display size; zero until the first video format is known.
     @Published private(set) var videoSize: CGSize = .zero
     private var finished = false
@@ -102,6 +116,7 @@ final class PlayerSession: ObservableObject {
     private var warmSource: Task<VideoTrack, Error>?
     private var warmTask: Task<Void, Never>?
     private var warmURL: URL?
+    private var warmDownload: URL?
     private var warmDefinition = ""
     private var warmEpisodeID: String?
     private var warmQuality = ""
@@ -153,6 +168,11 @@ final class PlayerSession: ObservableObject {
     init(request: PlaybackRequest, app: AppModel) {
         detail = request.detail; index = request.index; initialPosition = request.position
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
+        #if os(iOS)
+        offlineOnly = request.offlineOnly
+        #else
+        offlineOnly = false
+        #endif
         onClose = request.onClose
         feedHandoff = request.feedHandoff
         accountToken = AccountService.shared.playbackToken
@@ -242,6 +262,22 @@ final class PlayerSession: ObservableObject {
         rendered = false; endMessage = nil; holding = false; scrubbing = false; prefetchStarted = false; finished = false
         if !keepVisibleFrame { videoSize = .zero }
 
+        var downloaded: String?
+        #if os(iOS)
+        if (offlineOnly || checkQualityFallback == nil),
+           let local = DownloadLibrary.shared.local(detail.drama, nextEpisode) {
+            if let cached = preparedURL { Task { await MediaPreparer.shared.unpin(cached) } }
+            source?.cancel()
+            preparedURL = local.0
+            preparedDefinition = local.1
+            downloaded = local.1
+            stage = "正在读取下载"
+        } else if offlineOnly {
+            preparing = false
+            error = "已下载的剧集无法读取，请在下载管理中删除后重新下载。"
+            return
+        }
+        #endif
         let prepared = preparedURL
         let recommendations = app.recommendationPreloads
         let owner = historyOwner, series = detail
@@ -253,7 +289,10 @@ final class PlayerSession: ObservableObject {
                 let actualDefinition: String
                 var usedRecommendation = false
                 if let prepared {
-                    guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { await MediaPreparer.shared.unpin(prepared); return }
+                    guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else {
+                        if downloaded == nil { await MediaPreparer.shared.unpin(prepared) }
+                        return
+                    }
                     newURL = prepared
                     actualDefinition = preparedDefinition
                     self.progress = 1
@@ -297,7 +336,7 @@ final class PlayerSession: ObservableObject {
                 await PlaybackAudioMix.install(on: item)
                 guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else {
                     newStream?.close()
-                    if let newURL { await MediaPreparer.shared.unpin(newURL) }
+                    if let newURL, downloaded == nil { await MediaPreparer.shared.unpin(newURL) }
                     return
                 }
                 if let requested = checkQualityFallback,
@@ -305,7 +344,7 @@ final class PlayerSession: ObservableObject {
                     self.showQualityNotice(notice)
                 }
                 self.install(item: item, startAt: saved, autoPlay: self.desiredAutoPlay, ticket: ticket,
-                             newStream: newStream, newURL: newURL, quality: requestedQuality)
+                             newStream: newStream, newURL: newURL, quality: requestedQuality, downloaded: downloaded)
                 if usedRecommendation {
                     if newStream == nil { self.progress = 1 }
                     else { self.reusedFeedMedia = true }
@@ -402,13 +441,15 @@ final class PlayerSession: ObservableObject {
     }
 
     private func install(item: AVPlayerItem, startAt: Double, autoPlay: Bool, ticket: UUID,
-                         newStream: ProgressivePlayback?, newURL: URL?, quality: String, reusedPlayer: AVQueuePlayer? = nil) {
+                         newStream: ProgressivePlayback?, newURL: URL?, quality: String, downloaded: String? = nil,
+                         reusedPlayer: AVQueuePlayer? = nil) {
         item.audioTimePitchAlgorithm = .spectral
         let qp = ensureQueuePlayer(reusing: reusedPlayer)
         releaseActiveMedia(clearPlayerItem: false)
         currentStream = newStream
         currentURL = newURL
         currentQuality = quality
+        downloadedDefinition = downloaded
         reusedFeedMedia = reusedPlayer != nil
         activeItem = item
         desiredAutoPlay = autoPlay
@@ -575,9 +616,10 @@ final class PlayerSession: ObservableObject {
         player.rate = playbackRate
     }
     func setQuality(_ quality: String) {
+        if offlineOnly { showNotice("离线播放使用已下载的清晰度"); return }
         let normalized = PlaybackQuality.normalize(quality)
-        guard app.playbackQuality != normalized else { return }
         if let queuedItem, queuePlayer?.currentItem === queuedItem { adoptQueuedNext() }
+        guard downloadedDefinition != nil || app.playbackQuality != normalized else { return }
         let currentPos: Double
         if finished {
             currentPos = 0
@@ -665,7 +707,7 @@ final class PlayerSession: ObservableObject {
         if let queuedItem, queuePlayer?.currentItem === queuedItem { adoptQueuedNext() }
         let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
         let continuousContinuation = (pictureInPicture || app.backgroundPlayback) && allowAutoNext
-        if !app.preloadNext && (!continuousContinuation || warmStreamTicket == nil) {
+        if !app.preloadNext && (!continuousContinuation || (warmStreamTicket == nil && warmDownload == nil)) {
             cancelWarm()
             prefetchStarted = false
         }
@@ -703,7 +745,8 @@ final class PlayerSession: ObservableObject {
               warmEpisodeID == detail.episodes[index + 1].id else { return }
         recordEpisodeCompletion()
         endHold()
-        let nextURL = warmURL, stream = warmStream, ticket = warmStreamTicket ?? UUID(), quality = warmQuality
+        let nextURL = warmDownload ?? warmURL, stream = warmStream, ticket = warmStreamTicket ?? UUID(), quality = warmQuality
+        let downloaded = warmDownload != nil ? warmDefinition : nil
         queuedItem = nil; warmURL = nil; warmStream = nil
         cancelWarm()
         releaseActiveMedia(clearPlayerItem: false)
@@ -711,6 +754,7 @@ final class PlayerSession: ObservableObject {
         currentURL = nextURL
         currentStream = stream
         currentQuality = quality
+        downloadedDefinition = downloaded
         progress = stream == nil ? 1 : 0
         activeItem = nextItem
         switchedEpisode = true
@@ -765,7 +809,7 @@ final class PlayerSession: ObservableObject {
             self.rendered = false
             self.prefetchStarted = false
             self.install(item: replacement, startAt: 0, autoPlay: true, ticket: self.playID,
-                         newStream: nil, newURL: url, quality: self.currentQuality)
+                         newStream: nil, newURL: url, quality: self.currentQuality, downloaded: self.downloadedDefinition)
             self.watchQueuedStart(ticket: self.playID, retried: true)
         }
     }
@@ -809,7 +853,7 @@ final class PlayerSession: ObservableObject {
             }
         } else {
             endMessage = "已播完最后一集"
-            Task { await advanceSeason() }
+            if !offlineOnly { Task { await advanceSeason() } }
         }
         updateNowPlayingInfo()
     }
@@ -843,13 +887,30 @@ final class PlayerSession: ObservableObject {
         guard streamNext || (app.preloadNext && allowAutoNext && (currentStream == nil || progress >= 0.999)) else { return }
         prefetchStarted = true
         let next = detail.episodes[index + 1], ticket = playID, quality = app.playbackQuality
+        warmEpisodeID = next.id
+        warmQuality = quality
+        #if os(iOS)
+        if let (url, definition) = DownloadLibrary.shared.local(detail.drama, next) {
+            // Persistent downloads are never owned or pinned by the disposable media cache.
+            warmDownload = url
+            warmDefinition = definition
+            warmTask = Task { [weak self] in
+                let item = AVPlayerItem(url: url)
+                await PlaybackAudioMix.install(on: item)
+                guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
+                      self.warmDownload == url, self.app.playbackQuality == quality else { return }
+                self.warmItem = item
+                self.syncQueuedNextItem()
+            }
+            return
+        }
+        if offlineOnly { return }
+        #endif
         let source = Task { [seriesID = detail.drama.id] in
             try await DramaAPI.shared.track(episodeID: next.id, seriesID: seriesID, quality: quality)
         }
         let streamTicket = streamNext ? UUID() : nil
         warmStreamTicket = streamTicket
-        warmEpisodeID = next.id
-        warmQuality = quality
         warmSource = source
         warmTask = Task { [weak self] in
             do {
@@ -918,12 +979,26 @@ final class PlayerSession: ObservableObject {
         warmItem = nil
         warmStream?.close(); warmStream = nil; warmStreamTicket = nil
         if let url = warmURL { Task { await MediaPreparer.shared.unpin(url) } }
-        warmURL = nil; warmDefinition = ""; warmEpisodeID = nil; warmQuality = ""
+        warmURL = nil; warmDownload = nil; warmDefinition = ""; warmEpisodeID = nil; warmQuality = ""
     }
 
     private var currentPlaybackPosition: Double {
         let value = rendered && latestSeekTicket == nil ? (activeItem?.currentTime().seconds ?? position) : position
         return value.isFinite ? max(0, value) : position
+    }
+
+    /// Only use the last position reported by the receiver, in the same account scope as local playback.
+    func saveTVProgress(index: Int, seconds: Double, length: Double) {
+        guard !stopped, detail.episodes.indices.contains(index), seconds.isFinite, seconds > 0 else { return }
+        let episode = detail.episodes[index]
+        if let historyStore {
+            historyStore.record(drama: detail.drama, episode: episode, position: seconds)
+            historyStore.flush()
+        }
+        if length > 0 {
+            AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: seconds,
+                                                   duration: length, token: accountToken, force: false)
+        }
     }
 
     private func saveProgress(flush: Bool = false) {
@@ -957,8 +1032,9 @@ final class PlayerSession: ObservableObject {
             isPlaying = false; buffering = false
         }
         currentStream?.close(); currentStream = nil
-        if let url = currentURL { Task { await MediaPreparer.shared.unpin(url) } }
+        if let url = currentURL, downloadedDefinition == nil { Task { await MediaPreparer.shared.unpin(url) } }
         currentURL = nil
+        downloadedDefinition = nil
         currentQuality = ""
         reusedFeedMedia = false
     }
@@ -976,7 +1052,7 @@ final class PlayerSession: ObservableObject {
         // The feed's ready item can go straight back even if the cover never rendered its own frame.
         guard rendered || reusedFeedMedia, !initialSeekPending, !preparing,
               !pictureInPicture, !isAppBackgrounded, !scrubbing, latestSeekTicket == nil,
-              error == nil, currentQuality == app.playbackQuality, let queuePlayer, let activeItem,
+              error == nil, downloadedDefinition == nil, currentQuality == app.playbackQuality, let queuePlayer, let activeItem,
               queuePlayer.currentItem === activeItem, activeItem.status == .readyToPlay else { return nil }
         let media = FeedPlaybackMedia(player: queuePlayer, item: activeItem, episodeID: episode.id, quality: currentQuality,
                                       stream: currentStream, pinnedURL: currentURL)

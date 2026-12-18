@@ -45,6 +45,7 @@ struct NewDramaCalendarView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var account = AccountService.shared
+    @ObservedObject private var local = LocalReservations.shared
     @StateObject private var loader = CatalogLoader()
     @State private var tab: NewDramaCalendarTab = .today
     @State private var genre = "short_play"
@@ -59,6 +60,21 @@ struct NewDramaCalendarView: View {
     @State private var reservationChange: ReservationChange?
     private let genres = [("short_play", "短剧"), ("comic_series", "漫剧"), ("ai_series", "AI 剧")]
     private let todayStamp = TodayCalendarStamp.current()
+
+    init(showReservations: Bool = false) {
+        _tab = State(initialValue: showReservations ? .upcoming : .today)
+        _upcomingScope = State(initialValue: showReservations ? .mine : .official)
+    }
+
+    private var schedule: [ReservationListing] {
+        ReservationListing.merge(local.entries, cloud: account.authenticated ? account.reservations : [])
+    }
+
+    private func refreshSchedule(manual: Bool) async {
+        async let deviceRefresh: Void = local.refresh(manual: manual)
+        if account.authenticated && !account.busy { await account.refresh() }
+        await deviceRefresh
+    }
 
     private var todayTabLabel: String {
         genre == "short_play" ? "今日上新" : "近 7 天上新"
@@ -105,16 +121,12 @@ struct NewDramaCalendarView: View {
                 },
                 trailing: {
                     if tab == .upcoming && upcomingScope == .mine {
-                        if account.authenticated {
-                            Button {
-                                Task { await account.refresh() }
-                            } label: {
-                                EditorialHeroIcon(symbol: "arrow.clockwise", size: 15)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(account.busy)
-                            .accessibilityLabel(account.busy ? "同步中…" : "同步预约")
+                        Button { Task { await refreshSchedule(manual: true) } } label: {
+                            EditorialHeroIcon(symbol: "arrow.clockwise", size: 15)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(local.refreshing || account.busy)
+                        .accessibilityLabel(local.refreshing ? "正在刷新排期" : "刷新排期")
                     } else if tab == .upcoming {
                         Button { loadUpcoming(page: 1, force: true) } label: {
                             EditorialHeroIcon(symbol: "arrow.clockwise", size: 15)
@@ -165,8 +177,8 @@ struct NewDramaCalendarView: View {
                 if tab == .upcoming {
                     if upcomingScope == .official {
                         loadUpcoming(page: 1, force: true)
-                    } else if account.authenticated {
-                        await account.refresh()
+                    } else {
+                        await refreshSchedule(manual: true)
                     }
                 } else {
                     loadRecent(reset: true)
@@ -181,8 +193,8 @@ struct NewDramaCalendarView: View {
             if tab == .upcoming {
                 if upcomingScope == .official {
                     if upcomingPage == 0 && upcomingError == nil { loadUpcoming(page: 1, force: false) }
-                } else if account.authenticated && !account.busy {
-                    await account.refresh()
+                } else {
+                    await refreshSchedule(manual: false)
                 }
             } else {
                 loadRecent(reset: true)
@@ -263,13 +275,13 @@ struct NewDramaCalendarView: View {
     }
 
     @ViewBuilder private var upcomingContent: some View {
-        let myCount = account.reservations.count
+        let myCount = schedule.count
         HStack(spacing: 8) {
             EditorialTagChip(title: "官方预约榜", selected: upcomingScope == .official) {
                 upcomingScope = .official
             }
             EditorialTagChip(
-                title: account.authenticated && myCount > 0 ? "我的预约 (\(myCount))" : "我的预约",
+                title: myCount > 0 ? "我的预约 (\(myCount))" : "我的预约",
                 selected: upcomingScope == .mine
             ) {
                 upcomingScope = .mine
@@ -277,13 +289,13 @@ struct NewDramaCalendarView: View {
             Spacer(minLength: 0)
         }
 
-        if let message = account.message, !message.isEmpty {
+        if let message = local.message ?? account.message, !message.isEmpty {
             HStack(spacing: 8) {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(model.appearance.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("知道了") { account.clearMessage() }
+                Button("知道了") { if local.message != nil { local.message = nil } else { account.clearMessage() } }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(model.appearance.accent)
             }
@@ -314,7 +326,7 @@ struct NewDramaCalendarView: View {
                     officialUpcomingRow(
                         entry: entry,
                         showConnector: index < upcomingEntries.count - 1,
-                        reserved: account.isReserved(entry.id)
+                        reserved: account.authenticated ? account.isReserved(entry.id) : local.contains(entry.id)
                     )
                     .onAppear {
                         if index >= upcomingEntries.count - 3 && upcomingPage > 0 && upcomingPage < upcomingTotalPages && !upcomingLoading && upcomingError == nil {
@@ -403,32 +415,28 @@ struct NewDramaCalendarView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
-                        if account.authenticated {
-                            Button {
+                        Button {
+                            let work = RelatedWork(drama: entry.drama, season: "预告", upcoming: true,
+                                                   seasonNumber: 0, releaseText: entry.expectedPublishText)
+                            if account.authenticated {
                                 let source = AccountRules.ReservationSource.calendar(tags: entry.tags)
-                                if reserved {
-                                    reservationChange = .cancel(entry.drama, owner: account.playbackToken, source: source)
-                                } else {
-                                    reservationChange = .reserve(RelatedWork(
-                                        drama: entry.drama,
-                                        season: "预告",
-                                        upcoming: true,
-                                        seasonNumber: 0,
-                                        releaseText: entry.expectedPublishText
-                                    ), owner: account.playbackToken, source: source)
-                                }
-                            } label: {
-                                Text(reserved ? "取消预约" : "预约")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(reserved ? model.appearance.muted : .white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5)
-                                    .background(reserved ? model.appearance.soft : model.appearance.accent, in: Capsule())
+                                reservationChange = reserved
+                                    ? .cancel(entry.drama, owner: account.playbackToken, source: source)
+                                    : .reserve(work, owner: account.playbackToken, source: source)
+                            } else {
+                                reservationChange = reserved ? .removeLocal(entry.drama) : .local(work)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(account.busy)
-                            .accessibilityLabel(reserved ? "取消《\(entry.drama.title)》的预约" : "预约《\(entry.drama.title)》")
+                        } label: {
+                            Text(reserved ? "取消预约" : (account.authenticated ? "预约" : "本机预约"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(reserved ? model.appearance.muted : .white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(reserved ? model.appearance.soft : model.appearance.accent, in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(account.authenticated ? account.busy : local.readFailed)
+                        .accessibilityLabel(reserved ? "取消《\(entry.drama.title)》的预约" : "预约《\(entry.drama.title)》")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -443,28 +451,38 @@ struct NewDramaCalendarView: View {
     }
 
     @ViewBuilder private var myUpcomingSchedule: some View {
-        if !account.authenticated {
-            VStack(spacing: 14) {
-                EmptyStateView(symbol: "calendar.badge.clock", title: "登录后查看我的预约", message: "连接红果账号后，将自动同步你在官方与本机预约的待上线新剧及预计上线时间。")
-                NavigationLink { AccountView() } label: {
-                    Text("登录红果账号")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(model.appearance.accent, in: Capsule())
-                }
-                .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("本机预约上线提醒", isOn: Binding(get: { local.remindersEnabled }, set: { enabled in
+                Task { await local.setReminders(enabled) }
+            }))
+            .font(.subheadline.weight(.semibold))
+            .disabled(local.requestingPermission)
+            .tint(model.appearance.accent)
+            .accessibilityIdentifier("reservations.reminders")
+            Text("打开应用时检查排期，确认正片上线后通知一次。下拉可刷新全部排期。本机预约不会上传到账号。")
+                .font(.caption)
+                .foregroundStyle(model.appearance.muted)
+            if local.readFailed {
+                Button("重新读取本机预约") { Task { await local.refresh() } }
             }
-        } else {
-            let upcoming = account.reservations
-                .filter { !$0.online }
-                .sorted { lhs, rhs in
-                    let l = lhs.publishAt ?? 0, r = rhs.publishAt ?? 0
-                    if (l > 0) != (r > 0) { return l > 0 }
-                    return l < r
+            if !account.authenticated {
+                NavigationLink { AccountView() } label: {
+                    Text("登录后还可查看账号预约").font(.caption.weight(.medium))
                 }
-            let online = account.reservations.filter(\.online)
+            }
+            if local.refreshing { ProgressView("正在刷新排期…").font(.caption) }
+        }
+        .padding(14)
+        .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
+
+        let rows = schedule
+        let upcoming = rows.filter { !$0.item.online }.sorted {
+            let l = $0.item.publishAt ?? 0, r = $1.item.publishAt ?? 0
+            if (l > 0) != (r > 0) { return l > 0 }
+            return l < r
+        }
+        let online = rows.filter { $0.item.online }
+        Group {
             if upcoming.isEmpty && online.isEmpty {
                 EmptyStateView(
                     symbol: "calendar",
@@ -505,8 +523,9 @@ struct NewDramaCalendarView: View {
         }
     }
 
-    private func reservationTile(_ item: CloudReservation) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func reservationTile(_ row: ReservationListing) -> some View {
+        let item = row.item
+        return VStack(alignment: .leading, spacing: 4) {
             if item.canOpen {
                 NavigationLink { DetailView(drama: item.drama) } label: {
                     EditorialPosterTile(drama: item.drama, badge: "已上线", badgeColor: .green, caption: "已上线 · 点击观看")
@@ -517,17 +536,32 @@ struct NewDramaCalendarView: View {
                 let label = releaseLabel(item.publishText, publishAtMs: item.publishAt ?? 0)
                 EditorialPosterTile(drama: item.drama, badge: "预约", caption: label.isEmpty ? "待公布上线时间" : label)
             }
-            ReservationCancelButton(drama: item.drama, disabled: account.busy) {
-                reservationChange = .cancel(item.drama, owner: account.playbackToken)
+            Text(row.cloud == nil ? "本机" : (row.local == nil ? "账号" : "本机 · 账号"))
+                .font(.caption2).foregroundStyle(model.appearance.muted)
+            if let record = row.local, let cloud = row.cloud {
+                Menu {
+                    Button("取消本机预约", role: .destructive) { reservationChange = .removeLocal(record.drama) }
+                    Button("取消账号预约", role: .destructive) {
+                        reservationChange = .cancel(cloud.drama, owner: account.playbackToken)
+                    }.disabled(account.busy)
+                } label: {
+                    Text("取消预约").font(.caption.weight(.semibold)).foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+            } else {
+                ReservationCancelButton(drama: item.drama, disabled: row.cloud != nil && account.busy) {
+                    if let record = row.local { reservationChange = .removeLocal(record.drama) }
+                    else if let cloud = row.cloud { reservationChange = .cancel(cloud.drama, owner: account.playbackToken) }
+                }
             }
         }
     }
 
-    private func groupedUpcoming(_ items: [CloudReservation]) -> [(heading: String, items: [CloudReservation])] {
+    private func groupedUpcoming(_ items: [ReservationListing]) -> [(heading: String, items: [ReservationListing])] {
         var order: [String] = []
-        var map: [String: [CloudReservation]] = [:]
+        var map: [String: [ReservationListing]] = [:]
         for item in items {
-            let key = releaseDateHeading(item.publishText, publishAtMs: item.publishAt ?? 0)
+            let key = releaseDateHeading(item.item.publishText, publishAtMs: item.item.publishAt ?? 0)
             if map[key] == nil { order.append(key) }
             map[key, default: []].append(item)
         }

@@ -14,6 +14,13 @@ struct RelatedWork: Identifiable, Sendable {
     var releaseText = ""
 }
 
+/// The current season is the only item without a related card.
+struct SeasonChoice: Identifiable, Sendable {
+    let number: Int
+    let work: RelatedWork?
+    var id: Int { number }
+}
+
 /// The expected release of an upcoming work, as the official app words it ("预计11月21日上线"). The platform's own text
 /// wins; otherwise `publishAtMs` is formatted in Beijing time, with the year only when it differs from `now`'s.
 /// Empty when neither is known.
@@ -118,15 +125,14 @@ enum RelatedWorks {
                 guard upcoming || (onlineTypes.contains(type) && !ProtocolJSON.bool(row["disable_play"]) && episodes > 0) else { continue }
                 guard works.count < 30, seen.insert(id).inserted else { continue }
                 let tag = ProtocolJSON.text(ProtocolJSON.dictionary(row["tag_info"])["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let rawIndex = max(0, ProtocolJSON.integer(row["season_index"]))
-                let sameIP = tag.caseInsensitiveCompare("同IP") == .orderedSame
+                let rawIndex = ProtocolJSON.integer(row["season_index"])
                 let seasonNumber: Int
-                if sameIP {
+                if isSameIP(tag) {
                     seasonNumber = 0
                 } else {
                     let fromTag = parseSeasonNumber(tag)
                     if fromTag > 0 { seasonNumber = fromTag }
-                    else if rawIndex > 0 { seasonNumber = rawIndex }
+                    else if (1...999).contains(rawIndex) { seasonNumber = rawIndex }
                     else { seasonNumber = parseSeasonNumber(title) }
                 }
                 let season = !tag.isEmpty ? tag : (seasonNumber > 0 ? "第\(seasonNumber)季" : "")
@@ -193,13 +199,56 @@ enum RelatedWorks {
         return tens * 10 + ones
     }
 
-    /// The season after the current work. The plan lists every season except the current one, so the current season is
-    /// the single gap in the numbering. No gap means the current work is the newest; several gaps return nil instead of guessing.
+    private static func isSameIP(_ text: String) -> Bool {
+        text.range(of: #"同\s*IP"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Zero means unlabelled. Invalid or contradictory labels must never trigger inference.
+    private static let seasonPattern = try! NSRegularExpression(pattern: "第[0-9零〇一二两三四五六七八九十百千万]+[季部]")
+    private static func labelledSeason(_ text: String) -> Int? {
+        var number = 0
+        for match in seasonPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let range = Range(match.range, in: text) else { return nil }
+            let parsed = parseSeasonNumber(String(text[range]))
+            guard parsed > 0, number == 0 || number == parsed else { return nil }
+            number = parsed
+        }
+        return number
+    }
+
+    private static func inferredSeason(_ numbers: Set<Int>) -> Int? {
+        guard !numbers.isEmpty, numbers.count < 999 else { return nil }
+        let valid = 1...(numbers.count + 1)
+        guard numbers.allSatisfy(valid.contains) else { return nil }
+        return valid.first { !numbers.contains($0) }
+    }
+
+    static func seasonChoices(currentID: String, title: String, works: [RelatedWork]) -> [SeasonChoice] {
+        var byID = [String: Int]()
+        var seasons = [Int: RelatedWork]()
+        for work in works {
+            let number = work.seasonNumber
+            guard work.id != currentID, !work.id.isEmpty, (1...999).contains(number), !isSameIP(work.season) else { continue }
+            for text in [work.season, work.drama.title] {
+                guard let label = labelledSeason(text), label == 0 || label == number else { return [] }
+            }
+            if let previous = byID[work.id] {
+                guard previous == number else { return [] }
+                continue
+            }
+            guard seasons[number] == nil else { return [] }
+            byID[work.id] = number
+            seasons[number] = work
+        }
+        guard !seasons.isEmpty, let label = labelledSeason(title),
+              let current = label > 0 ? label : inferredSeason(Set(seasons.keys)), seasons[current] == nil else { return [] }
+        return (Array(seasons.keys) + [current]).sorted().map { SeasonChoice(number: $0, work: seasons[$0]) }
+    }
+
+    /// Autoplay requires the immediate successor of a single gap.
     static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? {
         let seasons = Dictionary(works.filter { $0.seasonNumber > 0 }.map { ($0.seasonNumber, $0) }) { first, _ in first }
-        guard let newest = seasons.keys.max() else { return nil }
-        let gaps = (1...newest).filter { seasons[$0] == nil }
-        guard gaps.count == 1 else { return nil }
-        return seasons[gaps[0] + 1]
+        guard let current = inferredSeason(Set(seasons.keys)) else { return nil }
+        return seasons[current + 1]
     }
 }

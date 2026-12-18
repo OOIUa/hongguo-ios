@@ -19,6 +19,15 @@ enum FeedPicture {
     }
 }
 
+enum PortraitPicture {
+    static func bandHeight(video: CGSize, page: CGSize) -> CGFloat {
+        guard page.height > page.width, page.width > 0, page.height.isFinite, video.width > 0,
+              video.height > video.width, video.height.isFinite else { return 0 }
+        // Leave the edge pixel alone when AVPlayerLayer rounds its display rect.
+        return max(0, floor((page.height - page.width * video.height / video.width) / 2))
+    }
+}
+
 /// A still of the last decoded picture for each visited card, scoped to this feed session.
 @MainActor
 final class RecentFeedFrames: ObservableObject {
@@ -109,15 +118,7 @@ final class RecentFeedFrames: ObservableObject {
         let time = item.currentTime()
         // Bound decoded buffers even while the IO queue catches up with a burst of swipes.
         guard time.isNumeric, pending[drama.id] == nil, inFlight < 2 else { return }
-        // An ended item may already be one tick past the final displayable sample.
-        let previous = CMTimeMaximum(.zero, time - CMTime(value: 1, timescale: 30))
-        guard var source = image(output, at: time) ?? image(output, at: previous) else { return }
-        if let track = item.tracks.compactMap(\.assetTrack).first(where: { $0.mediaType == .video }),
-           case let .loaded(transform) = track.status(of: .preferredTransform), !transform.isIdentity {
-            // The asset's display transform uses a downward Y axis, while Core Image's Y points up.
-            let flip = CGAffineTransform(scaleX: 1, y: -1)
-            source = source.transformed(by: flip.concatenating(transform).concatenating(flip))
-        }
+        guard let source = Self.decodedImage(of: item, output: output, at: time) else { return }
         // An 80px thumbnail's rounded dimensions can cross the crop threshold on rotation.
         let display = item.presentationSize
         let size = display.width > 0 && display.height > 0 && display.width.isFinite && display.height.isFinite
@@ -125,7 +126,22 @@ final class RecentFeedFrames: ObservableObject {
         store(source, id: drama.id, target: target, presentationSize: size)
     }
 
-    private func image(_ output: AVPlayerItemVideoOutput, at time: CMTime) -> CIImage? {
+    /// Reading the existing decoder preserves rotation and never creates another player.
+    static func decodedImage(of item: AVPlayerItem, output: AVPlayerItemVideoOutput, at time: CMTime) -> CIImage? {
+        guard time.isNumeric else { return nil }
+        // An ended item may already be one tick past the final displayable sample.
+        let previous = CMTimeMaximum(.zero, time - CMTime(value: 1, timescale: 30))
+        guard var source = image(output, at: time) ?? image(output, at: previous) else { return nil }
+        if let track = item.tracks.compactMap(\.assetTrack).first(where: { $0.mediaType == .video }),
+           case let .loaded(transform) = track.status(of: .preferredTransform), !transform.isIdentity {
+            // The asset's display transform uses a downward Y axis, while Core Image's Y points up.
+            let flip = CGAffineTransform(scaleX: 1, y: -1)
+            source = source.transformed(by: flip.concatenating(transform).concatenating(flip))
+        }
+        return source
+    }
+
+    private static func image(_ output: AVPlayerItemVideoOutput, at time: CMTime) -> CIImage? {
         if #available(iOS 27, macOS 27, *) {
             return output.pixelBufferAndDisplayTime(forItemTime: time).pixelBuffer?.withUnsafeBuffer {
                 CIImage(cvPixelBuffer: $0)

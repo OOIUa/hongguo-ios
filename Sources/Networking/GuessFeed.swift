@@ -32,9 +32,20 @@ struct GuessCheckpoint: Sendable, Equatable, Codable {
     let pendingRecFilterInfo: [String]
 }
 
+extension HomeChannel {
+    var recommendationTab: String {
+        switch self {
+        case .recommendation: "16"
+        case .liveAction: "39"
+        case .comic: "36"
+        }
+    }
+}
+
 /// Server pagination of one browse round. `GuessFeed.batch` advances it by the protocol in use: the
 /// entry tab by the rows it served, the cell continuation by the server's own next_offset.
 struct GuessCursor: Sendable, Equatable {
+    var channel: HomeChannel = .recommendation
     var session = "" {
         didSet {
             if oldValue != session { pendingRecFilterInfo = [] }
@@ -44,7 +55,7 @@ struct GuessCursor: Sendable, Equatable {
     var flow: GuessFlow?
     /// A signed request was answered with an explicit 110: keep the original unsigned form for this round.
     var unsigned = false
-    /// Shown series ids, sent as filter_ids on both entry and cell continuation.
+    /// Recommendation group IDs, with series IDs as a cold-start hint on the original tab.
     var filterIDs: [String] = []
     /// Recently shown group ids, sent as recent_impr_gid when available.
     var recentImprGIDs: [String] = []
@@ -107,6 +118,7 @@ struct GuessBatch: Sendable {
     var cursor = GuessCursor()
     /// Exposure metadata keyed by series_id, used only in memory for impression reporting.
     var impressionsBySeriesID: [String: GuessImpression] = [:]
+    var filterRecords: [String] = []
 }
 
 /// The account identity a 猜你喜欢 request may carry. nil requests the anonymous feed.
@@ -165,7 +177,7 @@ actor GuessIdentity {
     }
 }
 
-/// Official App 书城「猜你喜欢」(bookmall tab_type=16) + 曝光过滤上报（recommend_stat/report/v1）。
+/// Official App 书城推荐、真人剧和漫剧 + 曝光过滤上报（recommend_stat/report/v1）。
 ///
 /// Signed form (hongguoTV 0.1.26): the shared registered identity, the full App signature, version 7.4.3.32 and the
 /// registration cookies; signed in, the account's own login cookie replaces them. An explicit 110 on a signed request
@@ -240,7 +252,7 @@ enum GuessFeed {
             let registered = cursor.unsigned ? nil : try await identity()
             let currentKey = deviceKey(registered)
             // The direct continuation is bound to the identity it is sent with, so the check below keeps it.
-            if attempt == 0, let directFlow, cursor.flow == nil {
+            if attempt == 0, cursor.channel == .recommendation, let directFlow, cursor.flow == nil {
                 cursor.flow = directFlow
                 cursor.identityID = registered?.deviceID
                 cursor.identityKey = currentKey
@@ -274,7 +286,8 @@ enum GuessFeed {
             do {
                 let firstRequest = try await buildRequest(filterCap: filterLimit)
                 object = try await fetch(firstRequest)
-            } catch let httpError as GuessHTTPStatusError where (httpError.statusCode == 414 || httpError.statusCode == 400) && cursor.filterIDs.count > fallbackFilterLimit {
+            } catch let httpError as GuessHTTPStatusError where (httpError.statusCode == 414 || httpError.statusCode == 400)
+                    && (cursor.filterIDs.count > fallbackFilterLimit || !sentRecFilterInfo.isEmpty) {
                 let shrunkRequest = try await buildRequest(filterCap: fallbackFilterLimit)
                 object = try await fetch(shrunkRequest)
             } catch is GuessEmptyResponse where !cursor.continueSessionOnly && registered != nil && !last {
@@ -286,7 +299,7 @@ enum GuessFeed {
                 if registered != nil && code == 110 { cursor.unsigned = true }
                 continue
             }
-            var batch = try flow == nil ? parse(object) : parseCell(object)
+            var batch = try flow == nil ? parse(object, channel: cursor.channel) : parseCell(object, channel: cursor.channel)
             if cursor.continueSessionOnly && !batch.session.isEmpty && batch.session != cursor.session {
                 throw HGError.message("猜你喜欢会话已变化，请刷新")
             }
@@ -294,7 +307,7 @@ enum GuessFeed {
                 let next = ProtocolJSON.integer(ProtocolJSON.dictionary(object["data"])["next_offset"] ?? -1)
                 guard next > cursor.offset, next <= 1_000_000 else { throw HGError.message("猜你喜欢续页游标未前进，请刷新") }
                 cursor.offset = next
-            } else if let discovered = cellFlow(object) {
+            } else if let discovered = cellFlow(object, channel: cursor.channel) {
                 cursor.flow = discovered; cursor.offset = 0
             } else {
                 cursor.offset += max(1, batch.served)
@@ -304,11 +317,9 @@ enum GuessFeed {
                 let sentSet = Set(sentRecFilterInfo)
                 cursor.pendingRecFilterInfo.removeAll { sentSet.contains($0) }
             }
+            batch.filterRecords = recFilterInfo(from: object, cell: flow != nil, channel: cursor.channel)
             if !cursor.session.isEmpty {
-                let incoming = recFilterInfo(from: object, cell: flow != nil)
-                for raw in incoming where !cursor.pendingRecFilterInfo.contains(raw) {
-                    cursor.pendingRecFilterInfo.append(raw)
-                }
+                cursor.pendingRecFilterInfo = boundedRecords(cursor.pendingRecFilterInfo + batch.filterRecords)
             }
             batch.restarted = restarted
             batch.cursor = cursor
@@ -393,7 +404,7 @@ enum GuessFeed {
         }
         let version = signed ? signedVersionCode : "73532"
         for (key, value) in [("version_code",version), ("version_name",signed ? signedVersionName : "7.3.5.32"), ("manifest_version_code",version),
-                             ("update_version_code",version), ("tab_type","16"), ("bottom_tab_type","7"), ("landing_bottom_tab_type","7"),
+                             ("update_version_code",version), ("tab_type",cursor.channel.recommendationTab), ("bottom_tab_type","7"), ("landing_bottom_tab_type","7"),
                              ("offset",String(cursor.offset)), ("client_req_type", cursor.offset == 0 ? "1" : "2"),
                              ("client_template","7")] { put(key, value) }
         if let rticket { put("_rticket", String(rticket)) }
@@ -412,8 +423,10 @@ enum GuessFeed {
         if !cursor.recentImprGIDs.isEmpty {
             put("recent_impr_gid", Array(cursor.recentImprGIDs.suffix(recentImprLimit)).joined(separator: ","))
         }
-        if !cursor.pendingRecFilterInfo.isEmpty {
-            put("rec_filter_info_list", "[" + cursor.pendingRecFilterInfo.joined(separator: ",") + "]")
+        // A 400/414 retry drops the large records even if the group list itself was short.
+        if filterCap != fallbackFilterLimit, !cursor.pendingRecFilterInfo.isEmpty {
+            let records = boundedRecords(cursor.pendingRecFilterInfo)
+            if !records.isEmpty { put("rec_filter_info_list", "[" + records.joined(separator: ",") + "]") }
         }
         return query
     }
@@ -461,16 +474,31 @@ enum GuessFeed {
         return request
     }
 
-    private static func recommendTab(_ object: [String: Any]) -> [String: Any]? {
-        ProtocolJSON.array(ProtocolJSON.dictionary(object["data"])["tab_item"]).map(ProtocolJSON.dictionary)
-            .first(where: { ProtocolJSON.text($0["tab_type"]) == "16" })
+    // Some channels send single objects in place of one-element arrays.
+    private static func rows(_ value: Any?) -> [[String: Any]] {
+        if let object = value as? [String: Any] { return [object] }
+        return ProtocolJSON.array(value).map(ProtocolJSON.dictionary)
     }
 
-    /// Only an explicitly enabled single-column continuation with complete identifiers is used.
-    static func cellFlow(_ object: [String: Any]) -> GuessFlow? {
-        guard let tab = recommendTab(object), (tab["bottom_unlimited"] as? Bool) == true || ProtocolJSON.text(tab["bottom_unlimited"]) == "1",
-              ProtocolJSON.integer(tab["client_template"] ?? -1) == 7 else { return nil }
-        let cell = ProtocolJSON.dictionary(ProtocolJSON.array(tab["cell_data"]).first)
+    private static func cards(_ cell: [String: Any]) -> [[String: Any]] {
+        cell["cell_data"] == nil ? [cell] : rows(cell["cell_data"])
+    }
+
+    private static func recommendTab(_ object: [String: Any], channel: HomeChannel) -> [String: Any]? {
+        rows(ProtocolJSON.dictionary(object["data"])["tab_item"])
+            .first { first($0["tab_type"]) == channel.recommendationTab }
+    }
+
+    static func cellFlow(_ object: [String: Any], channel: HomeChannel = .recommendation) -> GuessFlow? {
+        let original = channel == .recommendation
+        guard let tab = recommendTab(object, channel: channel),
+              ProtocolJSON.bool(tab["bottom_unlimited"], default: !original),
+              ProtocolJSON.integer(tab["client_template"] ?? (original ? -1 : 7)) == 7 else { return nil }
+        // A comic tab can begin with a decorative header which has its own cell ID.
+        let cells = rows(tab["cell_data"])
+        guard let cell = original ? cells.first : cells.first(where: {
+            cards($0).contains { !rows($0["video_data"]).isEmpty }
+        }) else { return nil }
         let cellID = first(cell["cell_id_str"], cell["cell_id"]), planID = first(tab["bookstore_id"])
         let version = ProtocolJSON.text(tab["version_tag"])
         func numeric(_ value: String) -> Bool { value.count <= 30 && value.first != "0" && !value.isEmpty && value.allSatisfy { $0.isASCII && $0.isNumber } }
@@ -481,40 +509,43 @@ enum GuessFeed {
 
     /// Normalizes a cell continuation reply into the entry shape so parsing stays the same. Its has_more=false still
     /// brings new works; the pager's request cap and dedupe end the round.
-    static func parseCell(_ object: [String: Any]) throws -> GuessBatch {
+    static func parseCell(_ object: [String: Any], channel: HomeChannel = .recommendation) throws -> GuessBatch {
         let code = ProtocolJSON.integer(object["code"] ?? -1)
         guard object["code"] != nil, code == 0 else { throw HGError.message("猜你喜欢续刷暂不可用（错误码 \(code)），请稍后刷新") }
         let data = ProtocolJSON.dictionary(object["data"])
         guard let view = data["cell_view"] as? [String: Any] else { throw HGError.message("猜你喜欢续刷单元缺失") }
-        let cell: [String: Any] = view["cell_data"] != nil ? view : ["cell_data": [view]]
-        let tab: [String: Any] = ["tab_type": 16, "session_id": ProtocolJSON.text(data["session_id"]), "cell_data": [cell]]
-        return try parse(["code": 0, "data": ["tab_item": [tab]]])
+        for node in [data, view] {
+            let echo = first(node["tab_type"])
+            if !echo.isEmpty && echo != channel.recommendationTab { throw HGError.message("\(channel.title)续刷频道不匹配，请刷新") }
+        }
+        let tab: [String: Any] = ["tab_type": channel.recommendationTab, "session_id": ProtocolJSON.text(data["session_id"]), "cell_data": [view]]
+        return try parse(["code": 0, "data": ["tab_item": [tab]]], channel: channel)
     }
 
-    static func parse(_ object: [String: Any]) throws -> GuessBatch {
+    static func parse(_ object: [String: Any], channel: HomeChannel = .recommendation) throws -> GuessBatch {
         let code = ProtocolJSON.integer(object["code"] ?? -1)
         guard object["code"] != nil, code == 0 else { throw HGError.message("猜你喜欢暂不可用（错误码 \(code)），请稍后刷新") }
-        guard let tab = recommendTab(object) else { throw HGError.message("猜你喜欢数据格式已变化") }
+        guard let tab = recommendTab(object, channel: channel) else { throw HGError.message("猜你喜欢数据格式已变化") }
         let session = ProtocolJSON.text(tab["session_id"])
         guard session.count <= 4096, !session.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
             throw HGError.message("猜你喜欢分页标记无效")
         }
         // No 30-card cap: a large batch keeps every valid work after the thirtieth (hongguoTV 3d319a6).
         var seen = Set<String>(), dramas = [Drama](), impressions = [String: GuessImpression](), served = 0
-        for cell in ProtocolJSON.array(tab["cell_data"]).map(ProtocolJSON.dictionary) {
+        for cell in rows(tab["cell_data"]) {
             let cellShowType = ProtocolJSON.integer(cell["show_type"])
-            for card in ProtocolJSON.array(cell["cell_data"]).map(ProtocolJSON.dictionary) {
+            for card in cards(cell) {
                 let rawShowType = ProtocolJSON.integer(card["show_type"])
                 let showType = rawShowType > 0 ? rawShowType : (cellShowType > 0 ? cellShowType : 407)
-                let cardRecFilter = nonEmptyDict(card["rec_filter_info"])
-                    ?? nonEmptyDict(ProtocolJSON.dictionary(card["cell_extra_data"])["rec_filter_info"])
+                let cardRecFilter = filterRecord(card)
                 let cardRecInfo = first(card["recommend_info"])
-                for value in ProtocolJSON.array(card["video_data"]) {
+                for raw in rows(card["video_data"]) {
                     served += 1
-                    let raw = ProtocolJSON.dictionary(value), detail = ProtocolJSON.dictionary(raw["video_detail"])
+                    let detail = ProtocolJSON.dictionary(raw["video_detail"])
                     let row = detail.isEmpty ? raw : detail
-                    let id = first(row["series_id"], row["book_id"]), title = first(row["series_title"], row["book_name"], row["title"])
-                    guard id.count <= 24, ProtocolJSON.identifier(id) != nil, !title.isEmpty, seen.insert(id).inserted else { continue }
+                    let title = first(detail["series_title"], raw["series_title"], detail["book_name"], raw["book_name"], detail["title"], raw["title"])
+                    guard let id = numericID(detail["series_id"], raw["series_id"], detail["book_id"], raw["book_id"]),
+                          id.count <= 24, !title.isEmpty, seen.insert(id).inserted else { continue }
                     let firstVID = extractFirstEpisodeVID(raw: raw, detail: detail)
                     let commentCount = extractFirstEpisodeCommentCount(raw: raw, detail: detail)
                     dramas.append(Drama(
@@ -526,10 +557,11 @@ enum GuessFeed {
                         firstEpisodeVID: firstVID,
                         commentCount: commentCount
                     ))
-                    let recFilter = nonEmptyDict(raw["rec_filter_info"]) ?? nonEmptyDict(detail["rec_filter_info"]) ?? cardRecFilter
-                    let groupID = first(raw["recommend_group_id"], detail["recommend_group_id"], recFilter?["rec_group_id"], id)
+                    let recFilter = filterRecord(raw) ?? filterRecord(detail) ?? cardRecFilter
+                    let groupID = numericID(raw["recommend_group_id"], detail["recommend_group_id"], recFilter?["rec_group_id"])
+                        ?? (channel == .recommendation ? id : nil)
                     let recInfo = first(raw["recommend_info"], detail["recommend_info"], cardRecInfo)
-                    if !groupID.isEmpty || !recInfo.isEmpty {
+                    if let groupID {
                         let rowContentType = ProtocolJSON.integer(row["content_type"])
                         let rawContentType = ProtocolJSON.integer(raw["content_type"])
                         let contentType = rowContentType > 0 ? rowContentType : (rawContentType > 0 ? rawContentType : 1)
@@ -581,9 +613,29 @@ enum GuessFeed {
         return bestCount
     }
 
-    private static func recFilterInfo(from object: [String: Any], cell: Bool) -> [String] {
+    private static func numericID(_ values: Any?...) -> String? {
+        values.lazy.compactMap { ProtocolJSON.identifier(first($0)) }.first
+    }
+
+    private static func filterRecord(_ node: [String: Any]) -> [String: Any]? {
+        nonEmptyDict(node["rec_filter_info"]) ?? nonEmptyDict(ProtocolJSON.dictionary(node["cell_extra_data"])["rec_filter_info"])
+    }
+
+    static func boundedRecords(_ records: [String], limit: Int = 64) -> [String] {
+        var remaining = 4 * 1024 - 6, selected = [String](), seen = Set<String>() // Encoded brackets.
+        for record in records.reversed() where seen.insert(record).inserted {
+            let bytes = encode(record).utf8.count
+            guard bytes <= remaining else { continue }
+            selected.append(record)
+            remaining -= bytes + 3
+            if selected.count == limit || remaining <= 0 { break }
+        }
+        return selected.reversed()
+    }
+
+    private static func recFilterInfo(from object: [String: Any], cell: Bool, channel: HomeChannel) -> [String] {
         let data = ProtocolJSON.dictionary(object["data"])
-        let section: [String: Any]? = cell ? nonEmptyDict(data["cell_view"]) : recommendTab(object)
+        let section: [String: Any]? = cell ? nonEmptyDict(data["cell_view"]) : recommendTab(object, channel: channel)
         guard let root = section else { return [] }
         var queue: [[String: Any]] = [root]
         var cursor = 0
@@ -598,12 +650,8 @@ enum GuessFeed {
                     result.append(raw)
                 }
             }
-            for child in ProtocolJSON.array(node["cell_data"]) {
-                if let dict = nonEmptyDict(child) { queue.append(dict) }
-            }
-            for child in ProtocolJSON.array(node["video_data"]) {
-                if let dict = nonEmptyDict(child) { queue.append(dict) }
-            }
+            queue += rows(node["cell_data"])
+            queue += rows(node["video_data"])
             if let detail = nonEmptyDict(node["video_detail"]) { queue.append(detail) }
         }
         return result
@@ -626,11 +674,19 @@ enum GuessFeed {
     }
 }
 
-/// One browse round of 猜你喜欢 for one owner. Supports active-session continuation on manual refresh, short-lived
+/// One browse round of a single channel for one owner. Supports active-session continuation on manual refresh, short-lived
 /// persisted checkpoints across launches, impression reporting, oldest-fallback on empty pools, and direct-flow
 /// continuation-first opening when no active checkpoint is available.
 actor GuessPager {
     nonisolated let owner: UUID?
+    nonisolated let channel: HomeChannel
+    nonisolated let historyKey: String
+    private let catalogue: (@Sendable (Int, [String]) async throws -> DramaPage)?
+    private var catalogueOffset: Int?
+    private var groups = [String]()
+    private var refreshRecords = [String]()
+    private var delivered = Set<String>()
+    private var unexposed = [String: GuessImpression]()
     private let fetch: @Sendable (GuessCursor) async throws -> GuessBatch
     /// The continuation-first form of `fetch`; nil disables the fast path and reads the entry as before.
     private let directFetch: (@Sendable (GuessCursor) async throws -> GuessBatch)?
@@ -640,7 +696,6 @@ actor GuessPager {
     private var inherit: GuessPager?
     private var batches = 0
     private let history: RecommendationHistory?
-    private let historyKey: String
     private let restoreCheckpoint: Bool
     private let initialCheckpoint: GuessCheckpoint?
     private let fallbackOldestOnEmpty: Bool
@@ -649,19 +704,27 @@ actor GuessPager {
 
     static let emptyFirstPageExtraRequests = 6
 
-    init(owner: UUID?, previous: GuessPager? = nil, history: RecommendationHistory? = nil, historyKey: String = "anonymous",
+    init(owner: UUID?, channel: HomeChannel = .recommendation, previous: GuessPager? = nil, history: RecommendationHistory? = nil, historyKey: String = "anonymous",
          restoreCheckpoint: Bool = false, initialCheckpoint: GuessCheckpoint? = nil, pullRefresh: Bool = false,
          fallbackOldestOnEmpty: Bool = false, onImpressions: (@Sendable ([GuessImpression]) -> Void)? = nil,
+         catalogue: (@Sendable (Int, [String]) async throws -> DramaPage)? = nil,
          fetch: @escaping @Sendable (GuessCursor) async throws -> GuessBatch,
          direct: (@Sendable (GuessCursor) async throws -> GuessBatch)? = nil) {
-        self.owner = owner; self.fetch = fetch; self.directFetch = direct
+        self.owner = owner; self.channel = channel; self.fetch = fetch
+        self.directFetch = channel == .recommendation ? direct : nil
+        self.catalogue = channel == .recommendation ? nil : catalogue
+        cursor.channel = channel
         self.history = history; self.historyKey = historyKey
-        self.restoreCheckpoint = restoreCheckpoint
-        self.initialCheckpoint = initialCheckpoint
+        self.restoreCheckpoint = channel == .recommendation && restoreCheckpoint
+        self.initialCheckpoint = channel == .recommendation ? initialCheckpoint : nil
         self.fallbackOldestOnEmpty = fallbackOldestOnEmpty
-        self.onImpressions = onImpressions
+        // All tabs send settled group IDs on the next page. Only the original recommendation
+        // feed additionally reports the dedicated impression event.
+        self.onImpressions = channel == .recommendation ? onImpressions : nil
         cursor.pullRefresh = pullRefresh
-        inherit = previous?.owner == owner ? previous : nil
+        if let previous, previous.owner == owner, previous.channel == channel, previous.historyKey == historyKey {
+            inherit = previous
+        }
     }
 
     /// Where a round opens on the continuation. The server pages about six works per offset step, so a start as far in
@@ -674,26 +737,45 @@ actor GuessPager {
 
     var seenIDs: [String] { get async { _ = await restoreState(); return seen } }
     var recentImpressionGIDs: [String] { get async { _ = await restoreState(); return recentImprGIDs } }
-    func activeCheckpoint() -> GuessCheckpoint? { cursor.checkpoint() }
+    func activeCheckpoint() -> GuessCheckpoint? { channel == .recommendation ? cursor.checkpoint() : nil }
+
+    /// Prefetch only reserves a work in the local ID window. Exposure requires settled visibility.
+    func visible(_ ids: [String]) {
+        guard !Task.isCancelled else { return }
+        let impressions = ids.compactMap { unexposed.removeValue(forKey: $0) }
+        guard !impressions.isEmpty else { return }
+        for impression in impressions {
+            recentImprGIDs.removeAll { $0 == impression.groupID }
+            recentImprGIDs.append(impression.groupID)
+        }
+        recentImprGIDs = Array(recentImprGIDs.suffix(GuessFeed.recentImprLimit))
+        onImpressions?(impressions)
+    }
 
     private func restoreState() async -> Bool {
         guard !restored else { return false }
         var resuming = false
+        var activeCheckpoint: GuessCheckpoint?
         if let previous = inherit {
             seen = await previous.seenIDs
             recentImprGIDs = await previous.recentImpressionGIDs
+            groups = await previous.groups
+            refreshRecords = await previous.refreshRecords
+            if cursor.pullRefresh { activeCheckpoint = await previous.activeCheckpoint() }
             inherit = nil
         }
         var savedCheckpoint: GuessCheckpoint?
         if let history {
-            seen = RecommendationHistory.normalized(await history.recent(for: historyKey) + seen)
+            seen = RecommendationHistory.normalized(await history.recent(for: historyKey, channel: channel) + seen)
             if restoreCheckpoint && initialCheckpoint == nil {
                 savedCheckpoint = await history.recentCheckpoint(for: historyKey)
             }
         }
-        if let checkpoint = initialCheckpoint ?? savedCheckpoint {
+        if let checkpoint = initialCheckpoint ?? activeCheckpoint ?? savedCheckpoint {
             cursor.restore(checkpoint)
             resuming = true
+        } else if cursor.pullRefresh {
+            cursor.pendingRecFilterInfo = refreshRecords
         }
         restored = true
         return resuming
@@ -702,40 +784,47 @@ actor GuessPager {
     func next() async throws -> DramaPage {
         var resuming = await restoreState()
         try Task.checkCancellation()
-        let firstPage = batches == 0
-        let requestLimit = firstPage ? (3 + Self.emptyFirstPageExtraRequests) : 3
-        var dramas = [Drama](), deliveredImpressions = [GuessImpression](), requests = 0
+        if let offset = catalogueOffset, let catalogue {
+            return try await fallbackPage(catalogue, offset: offset, reserve: [])
+        }
+        let firstPage = delivered.isEmpty
+        let requestLimit = firstPage && channel == .recommendation ? (3 + Self.emptyFirstPageExtraRequests) : 3
+        var dramas = [Drama](), deliveredImpressions = [String: GuessImpression](), requests = 0
         var fallbackOrder = [String](), fallbackDramas = [String: Drama](), fallbackImpressions = [String: GuessImpression]()
         var nextCursor = cursor
         var nextSeen = seen
-        var nextRecentImpr = recentImprGIDs
+        var nextGroups = groups, nextRecords = refreshRecords
+        var knownGroups = Set(groups)
+        var knownIDs = delivered.union(seen)
+        func filters() -> [String] {
+            channel == .recommendation && nextGroups.isEmpty ? nextSeen : nextGroups
+        }
         var received = 0
         var sessionAdvanced = false
         var saveCheckpoint = true
         var restartedFromResumed = false
 
         func recordBatch(_ batch: GuessBatch) {
+            nextRecords = GuessFeed.boundedRecords(nextRecords + batch.filterRecords, limit: 20)
             for drama in batch.dramas {
+                let impression = batch.impressionsBySeriesID[drama.id]
                 if fallbackDramas[drama.id] == nil {
                     fallbackOrder.append(drama.id)
                     fallbackDramas[drama.id] = drama
+                    fallbackImpressions[drama.id] = impression
                 }
-                if let imp = batch.impressionsBySeriesID[drama.id] {
-                    fallbackImpressions[drama.id] = imp
-                    if !imp.groupID.isEmpty {
-                        nextRecentImpr.removeAll { $0 == imp.groupID }
-                        nextRecentImpr.append(imp.groupID)
-                        if nextRecentImpr.count > GuessFeed.recentImprLimit {
-                            nextRecentImpr.removeFirst(nextRecentImpr.count - GuessFeed.recentImprLimit)
-                        }
-                    }
+                // A repeated work can arrive under a fresh group. Filter that group on the
+                // next request, but neither display the work nor count it as viewed.
+                if let group = impression?.groupID, !group.isEmpty {
+                    guard knownGroups.insert(group).inserted else { continue }
+                    nextGroups.append(group)
                 }
-                if !nextSeen.contains(drama.id) {
-                    nextSeen.append(drama.id)
-                    dramas.append(drama)
-                    if let imp = batch.impressionsBySeriesID[drama.id] { deliveredImpressions.append(imp) }
-                }
+                guard knownIDs.insert(drama.id).inserted else { continue }
+                nextSeen.append(drama.id)
+                dramas.append(drama)
+                deliveredImpressions[drama.id] = impression
             }
+            nextGroups = Array(nextGroups.suffix(RecommendationHistory.limit))
             if nextSeen.count > RecommendationHistory.limit {
                 nextSeen.removeFirst(nextSeen.count - RecommendationHistory.limit)
             }
@@ -743,8 +832,8 @@ actor GuessPager {
 
         if firstPage, !resuming, let directFetch, cursor.offset <= GuessFeed.maxOffset {
             var opening = cursor
-            opening.filterIDs = nextSeen
-            opening.recentImprGIDs = nextRecentImpr
+            opening.filterIDs = filters()
+            opening.recentImprGIDs = recentImprGIDs
             opening.offset = Self.openingOffset(seen: nextSeen.count)
             do {
                 let batch = try await directFetch(opening)
@@ -765,8 +854,8 @@ actor GuessPager {
             let resumedRequest = resuming
             resuming = false
             var request = nextCursor
-            request.filterIDs = nextSeen
-            request.recentImprGIDs = nextRecentImpr
+            request.filterIDs = filters()
+            request.recentImprGIDs = recentImprGIDs
             request.continueSessionOnly = resumedRequest || continuingEmpty
             let batch: GuessBatch
             do { batch = try await fetch(request) }
@@ -780,7 +869,7 @@ actor GuessPager {
                     if let history { await history.remember(nextSeen, checkpoint: nil, for: historyKey) }
                     continue
                 }
-                if dramas.isEmpty && !continuingEmpty { throw error }
+                if dramas.isEmpty && !continuingEmpty && catalogue == nil && !(fallbackOldestOnEmpty && !fallbackOrder.isEmpty) { throw error }
                 saveCheckpoint = false
                 break
             }
@@ -798,6 +887,16 @@ actor GuessPager {
         }
         try Task.checkCancellation()
 
+        if dramas.isEmpty, let catalogue {
+            let reserve = firstPage ? nextSeen.compactMap { fallbackDramas[$0] } : []
+            let page = try await fallbackPage(catalogue, offset: 0, reserve: Array(reserve.prefix(6)))
+            groups = nextGroups
+            refreshRecords = nextRecords
+            for drama in page.dramas {
+                if let impression = fallbackImpressions[drama.id] { unexposed[drama.id] = impression }
+            }
+            return page
+        }
         if dramas.isEmpty && firstPage && fallbackOldestOnEmpty && !fallbackOrder.isEmpty {
             var orderIndex = [String: Int]()
             for (idx, id) in nextSeen.enumerated() { orderIndex[id] = idx }
@@ -805,7 +904,7 @@ actor GuessPager {
             for id in recycledIDs {
                 guard let drama = fallbackDramas[id] else { continue }
                 dramas.append(drama)
-                if let imp = fallbackImpressions[id] { deliveredImpressions.append(imp) }
+                deliveredImpressions[id] = fallbackImpressions[id]
                 nextSeen.removeAll { $0 == id }
                 nextSeen.append(id)
             }
@@ -814,18 +913,65 @@ actor GuessPager {
             }
         }
 
+        let checkpoint = saveCheckpoint && channel == .recommendation ? nextCursor.checkpoint() : nil
+        if let history { await history.remember(nextSeen, checkpoint: checkpoint, for: historyKey, channel: channel) }
+        try Task.checkCancellation()
         cursor = nextCursor
         seen = nextSeen
-        recentImprGIDs = nextRecentImpr
+        groups = nextGroups
+        refreshRecords = nextRecords
         batches += received
-        let savedCheckpoint = saveCheckpoint ? cursor.checkpoint() : nil
-        if let history { await history.remember(seen, checkpoint: savedCheckpoint, for: historyKey) }
-        if !dramas.isEmpty && !deliveredImpressions.isEmpty {
-            onImpressions?(deliveredImpressions)
+        delivered.formUnion(dramas.map(\.id))
+        unexposed.merge(deliveredImpressions) { old, _ in old }
+        if unexposed.count > RecommendationHistory.limit {
+            unexposed = unexposed.filter { seen.contains($0.key) }
         }
         if firstPage && dramas.isEmpty && !seen.isEmpty {
             throw HGError.message("推荐接口暂未返回新作品（最近已去重 \(seen.count) 部），可稍后刷新，或切换其他分类继续发现。")
         }
-        return DramaPage(dramas: dramas, hasMore: !dramas.isEmpty && cursor.offset <= GuessFeed.maxOffset, nextOffset: batches)
+        let more = !dramas.isEmpty && (cursor.offset <= GuessFeed.maxOffset || catalogue != nil)
+        return DramaPage(dramas: dramas, hasMore: more, nextOffset: batches)
+    }
+
+    /// A failed or exhausted channel switches to its original catalogue. The catalogue always
+    /// starts at zero; keep the loader's page number monotonic even on a mid-scroll switch.
+    private func fallbackPage(_ fetch: @Sendable (Int, [String]) async throws -> DramaPage,
+                              offset: Int, reserve: [Drama]) async throws -> DramaPage {
+        var offset = offset, hints = seen
+        var repeats = Dictionary(uniqueKeysWithValues: reserve.map { ($0.id, $0) })
+        var known = delivered, fresh = [Drama](), more = false
+        let remembered = Set(seen)
+        for attempt in 0..<4 {
+            try Task.checkCancellation()
+            let page: DramaPage
+            do { page = try await fetch(offset, hints) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                guard !repeats.isEmpty else { throw error }
+                more = false
+                break
+            }
+            try Task.checkCancellation()
+            if delivered.isEmpty, attempt == 0, !hints.isEmpty, page.dramas.isEmpty {
+                hints = []
+                continue
+            }
+            for card in page.dramas where known.insert(card.id).inserted {
+                if !remembered.contains(card.id) { fresh.append(card) }
+                else if delivered.isEmpty { repeats[card.id] = card }
+            }
+            more = page.hasMore && page.nextOffset > offset
+            offset = page.nextOffset
+            if !fresh.isEmpty || !more { break }
+        }
+        if fresh.isEmpty { fresh = Array(seen.compactMap { repeats[$0] }.prefix(6)) }
+        let ids = fresh.map(\.id)
+        if !ids.isEmpty, let history { await history.remember(ids, for: historyKey, channel: channel) }
+        try Task.checkCancellation()
+        delivered.formUnion(ids)
+        seen = RecommendationHistory.normalized(seen + ids)
+        batches += 1
+        catalogueOffset = offset
+        return DramaPage(dramas: fresh, hasMore: more && !fresh.isEmpty, nextOffset: batches)
     }
 }

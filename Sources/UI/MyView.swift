@@ -5,6 +5,7 @@ struct MyView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
+    @ObservedObject private var localReservations = LocalReservations.shared
     @ObservedObject private var updates = UpdateService.shared
 
     private var visibleHistory: [LibraryEntry] {
@@ -53,13 +54,16 @@ struct MyView: View {
 
     private var accountCard: some View {
         let signedIn = account.authenticated
-        let displayName = signedIn
-            ? (account.nickname.isEmpty ? "红果用户" : account.nickname)
-            : (account.hasCredentials && !account.nickname.isEmpty ? account.nickname : "登录红果账号")
+        let displayName: String = {
+            if account.localReadFailed { return "暂时无法读取本机账号" }
+            if signedIn { return account.nickname.isEmpty ? "红果用户" : account.nickname }
+            return account.hasCredentials && !account.nickname.isEmpty ? account.nickname : "登录红果账号"
+        }()
         let subtitle: String = {
             if signedIn {
                 return account.progressUploadsEnabled ? "账号已连接 · 进度同步已开" : "账号已连接 · 收藏与历史已同步"
             }
+            if account.localReadFailed { return "登录资料已保留，点此重试" }
             if account.hasCredentials { return account.state }
             return "登录后同步收藏、历史与预约"
         }()
@@ -82,7 +86,7 @@ struct MyView: View {
                         HStack(spacing: 6) {
                             if signedIn {
                                 Circle().fill(Color.green).frame(width: 7, height: 7)
-                            } else if account.hasCredentials {
+                            } else if account.hasCredentials || account.localReadFailed {
                                 Circle().fill(Color.orange).frame(width: 7, height: 7)
                             }
                             Text(subtitle)
@@ -92,7 +96,7 @@ struct MyView: View {
                         }
                     }
                     Spacer(minLength: 6)
-                    Text(signedIn ? "我的账号" : (account.hasCredentials ? "管理" : "去登录"))
+                    Text(signedIn ? "我的账号" : (account.hasCredentials || account.localReadFailed ? "管理" : "去登录"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(signedIn ? model.appearance.ink : model.appearance.accent)
                         .padding(.horizontal, 12)
@@ -104,29 +108,29 @@ struct MyView: View {
             }
             .buttonStyle(.plain)
 
-            if signedIn {
-                Divider().padding(.horizontal, 16)
-                NavigationLink { AccountView(initialSection: 2) } label: {
-                    HStack(spacing: 8) {
-                        Label("我的预约", systemImage: "bell")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(model.appearance.ink)
-                        Spacer()
-                        if !account.reservations.isEmpty {
-                            Text("\(account.reservations.count) 部")
-                                .font(.caption)
-                                .foregroundStyle(model.appearance.muted)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
+            Divider().padding(.horizontal, 16)
+            NavigationLink { NewDramaCalendarView(showReservations: true) } label: {
+                HStack(spacing: 8) {
+                    Label("我的预约", systemImage: "bell")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(model.appearance.ink)
+                    Spacer()
+                    let total = ReservationListing.merge(localReservations.entries, cloud: signedIn ? account.reservations : []).count
+                    if total > 0 {
+                        Text("\(total) 部")
+                            .font(.caption)
                             .foregroundStyle(model.appearance.muted)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
-                    .contentShape(Rectangle())
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(model.appearance.muted)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+                .contentShape(Rectangle())
             }
+            .accessibilityIdentifier("my.reservationList")
+            .buttonStyle(.plain)
         }
         .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
@@ -239,6 +243,15 @@ struct MyView: View {
 
             Divider().padding(.leading, 62)
 
+            NavigationLink {
+                OfflineDownloadsView()
+            } label: {
+                menuRow(title: "下载管理", subtitle: "离线播放 · 下载队列", symbol: "arrow.down.circle", showDot: false) {
+                    EmptyView()
+                }
+            }
+            .accessibilityIdentifier("my.downloads")
+            Divider().padding(.leading, 62)
             NavigationLink {
                 SettingsView()
             } label: {
@@ -612,7 +625,7 @@ struct AboutView: View {
             } header: {
                 Text("开源与许可")
             } footer: {
-                Text("本项目基于红果独立版 Android 移植，分发版本须保留开源许可与对应源码。仅支持前台观看，缓存可能被清理，不提供永久离线下载，未登录时的本地记录在卸载后移除。")
+                Text("本项目基于红果独立版 Android 移植，分发版本须保留开源许可与对应源码。离线剧集独立于播放缓存，卸载会移除下载，未登录时的本地记录在卸载后移除。")
             }
         }
         .scrollContentBackground(.hidden)

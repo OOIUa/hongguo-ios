@@ -617,7 +617,7 @@ struct AccountSettingsView: View {
         if account.hasCredentials {
             return account.nickname.isEmpty ? "已保存账号" : account.nickname
         }
-        return "未登录红果账号"
+        return account.localReadFailed ? "暂时无法读取本机账号" : "未登录红果账号"
     }
 
     private var displaySubtitle: String {
@@ -627,14 +627,14 @@ struct AccountSettingsView: View {
         if account.hasCredentials {
             return account.state
         }
-        return "登录后同步收藏与观看历史"
+        return account.localReadFailed ? "请重新读取登录资料" : "登录后同步收藏与观看历史"
     }
 
     private var syncToggleFooter: String {
         if account.authenticated {
             return account.progressUploadsEnabled
-                ? "已开启：此后实际播放的剧集与进度将自动同步至红果账号。"
-                : "默认关闭：开启后仅同步此后实际播放的进度，不上传本机旧记录。"
+                ? "当前账号已开启同步。此后实际播放的剧集与进度将自动上报。"
+                : "按账号保存，默认关闭。开启后仅同步此后实际播放的进度，不上传本机旧记录。"
         }
         if account.hasCredentials {
             return "重新验证并连接云账号后，可管理观看进度同步。"
@@ -705,7 +705,7 @@ struct AccountSettingsView: View {
 
                         Spacer(minLength: 4)
 
-                        Text(account.authenticated ? "我的账号" : (account.hasCredentials ? "管理" : "去登录"))
+                        Text(account.authenticated ? "我的账号" : (account.hasCredentials || account.localReadFailed ? "管理" : "去登录"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(account.authenticated ? .secondary : model.appearance.accent)
                     }
@@ -728,6 +728,8 @@ struct AccountSettingsView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                } else if account.localReadFailed {
+                    Button("重新读取本机账号") { Task { await account.retrySavedAccount() } }
                 } else if account.hasCredentials {
                     Button {
                         Task { await account.verify() }
@@ -824,7 +826,7 @@ struct AccountSettingsView: View {
                 } label: {
                     Label("导入本人的登录态", systemImage: "key.horizontal")
                 }
-                .disabled(account.busy)
+                .disabled(account.busy || account.localReadFailed)
 
                 if account.authenticated || account.hasCredentials {
                     Button(role: .destructive) {

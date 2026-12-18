@@ -213,13 +213,23 @@ final class PlayerLayerHost: UIView {
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
 }
 
+private extension PlayerAspectMode {
+    var videoGravity: AVLayerVideoGravity {
+        switch self {
+        case .fit: return .resizeAspect
+        case .zoom: return .resizeAspectFill
+        case .fill: return .resize
+        }
+    }
+}
+
 /// A layer of its own per player, for the home feed's previews.
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let aspectMode: PlayerAspectMode
     let onFirstFrame: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onFirstFrame) }
-    private var gravity: AVLayerVideoGravity { aspectMode == .zoom ? .resizeAspectFill : .resizeAspect }
+    private var gravity: AVLayerVideoGravity { aspectMode.videoGravity }
     func makeUIView(context: Context) -> PlayerLayerHost {
         let view = PlayerLayerHost()
         view.clipsToBounds = true
@@ -244,7 +254,7 @@ struct PlayerSurfaceView: UIViewRepresentable {
     let aspectMode: PlayerAspectMode
     func makeUIView(context: Context) -> PlayerLayerHost { surface.view }
     func updateUIView(_ uiView: PlayerLayerHost, context: Context) {
-        let gravity: AVLayerVideoGravity = aspectMode == .zoom ? .resizeAspectFill : .resizeAspect
+        let gravity = aspectMode.videoGravity
         if uiView.playerLayer.videoGravity != gravity { uiView.playerLayer.videoGravity = gravity }
     }
 }

@@ -58,23 +58,23 @@ actor DramaAPI {
         deviceID = String(1_000_000_000_000_000 + value % 9_000_000_000_000_000)
     }
 
-    func home(feed: String, offset: Int) async throws -> DramaPage {
+    func home(feed: String, offset: Int, recentIDs: [String] = []) async throws -> DramaPage {
         switch feed {
         case HomeChannel.comic.rawValue:
-            return try await rank(offset: offset)
+            return try await rank(offset: offset, recentIDs: recentIDs)
         case HomeChannel.liveAction.rawValue, "recommend", "hot":
-            return try await browse(genre: "short_play", filters: ["sort":"hot_score"], offset: offset)
+            return try await browse(genre: "short_play", filters: ["sort":"hot_score"], offset: offset, homeFilters: recentIDs)
         default:
             throw HGError.message("无法读取此首页频道")
         }
     }
 
-    func browse(genre: String, filters: [String: String], offset: Int, onlyToday: Bool = false) async throws -> DramaPage {
+    func browse(genre: String, filters: [String: String], offset: Int, onlyToday: Bool = false, homeFilters: [String]? = nil) async throws -> DramaPage {
         try Task.checkCancellation()
         let genre = ["short_play", "comic_series", "ai_series"].contains(genre) ? genre : "short_play"
         let filterToday = onlyToday && genre == "short_play"
         let start = max(0, offset)
-        let key = genre + "|" + (filterToday ? "today=1|" : "") + filters.keys.sorted().map { "\($0)=\(filters[$0] ?? "")" }.joined(separator: "&")
+        let key = (homeFilters == nil ? "" : "home|") + genre + "|" + (filterToday ? "today=1|" : "") + filters.keys.sorted().map { "\($0)=\(filters[$0] ?? "")" }.joined(separator: "&")
         if start == 0 {
             if seenByDiscovery[key] == nil, seenByDiscovery.count >= 32, let oldest = seenByDiscovery.keys.first { seenByDiscovery.removeValue(forKey: oldest) }
             seenByDiscovery[key] = []
@@ -84,7 +84,7 @@ actor DramaAPI {
         let selected = selection(genre: genre, filters: filters)
         // A bounded continuation fills sparse pages without turning a single gesture into an unbounded crawl.
         for _ in 0..<(filterToday ? 4 : 3) {
-            let body: [String: Any] = ["filter_ids":seen.suffix(180).joined(separator: ","), "req_scene":genre == "short_play" ? "default" : genre,
+            let body: [String: Any] = ["filter_ids":((homeFilters ?? []) + seen).suffix(180).joined(separator: ","), "req_scene":genre == "short_play" ? "default" : genre,
                 "offset":cursor, "need_selector_panel":false, "limit":18 - dramas.count, "select_items":selected,
                 "session_id":"", "req_type":"only_content", "client_req_type":3]
             let response = try await api(path: "/reading/distribution/category/landpage/v", body: body)
@@ -154,6 +154,24 @@ actor DramaAPI {
         let label = releaseLabel(release.text, publishAtMs: release.publishAtMs)
         if !label.isEmpty { releaseCache[id] = label }
         return label
+    }
+
+    /// Always refresh the public schedule. A passed estimate alone never means a work is playable.
+    func checkDeviceReservation(_ saved: DeviceReservation) async -> DeviceReservation {
+        var next = saved
+        guard !saved.online, ProtocolJSON.identifier(saved.id) != nil else { return saved }
+        next.checkedAt = Date()
+        next.checkFailed = false
+        do {
+            let query = String(saved.drama.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+            let search = try await api(path: "/reading/bookapi/search/tab/v", extra: [["query",query],["tab_name","feed"],
+                ["search_source","1"],["offset","0"],["count","10"],["use_correct","true"]])
+            try Task.checkCancellation()
+            guard next.applySchedule(search), ProtocolJSON.identifier(next.drama.id) != nil else { return next }
+            let data = try await catalogue(ids: [next.drama.id])
+            next.applyCatalogue(data)
+        } catch { next.checkFailed = true }
+        return next
     }
 
     /// The reservation card with id `id` in a search response: its official text and its time in milliseconds (0 if absent).
@@ -1021,11 +1039,11 @@ actor DramaAPI {
         return ProtocolJSON.array(model["video_list"]).isEmpty ? nil : model
     }
 
-    private func rank(offset: Int) async throws -> DramaPage {
+    private func rank(offset: Int, recentIDs: [String]) async throws -> DramaPage {
         if offset == 0 || comicRankPager == nil {
             comicRankPager = ComicRankPager { [weak self] ids in
                 guard let self else { throw CancellationError() }
-                return try await self.comicRankBatch(filterIDs: ids)
+                return try await self.comicRankBatch(filterIDs: recentIDs + ids)
             }
         }
         guard let pager = comicRankPager else { throw CancellationError() }

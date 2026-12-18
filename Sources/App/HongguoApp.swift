@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 @main
 struct HongguoApp: App {
@@ -7,7 +8,10 @@ struct HongguoApp: App {
     @StateObject private var model = AppModel()
     @StateObject private var library = LibraryStore.shared
     /// The default cache is small; covers are preloaded into it, and are about 50 KB each.
-    init() { URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024) }
+    init() {
+        URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024)
+        UNUserNotificationCenter.current().delegate = LocalReservations.shared
+    }
     var body: some Scene { WindowGroup { RootView().environmentObject(model).environmentObject(library) } }
 }
 
@@ -19,10 +23,11 @@ struct RootView: View {
     @AppStorage("hasChosenTheme") private var hasChosenTheme = false
     @State private var welcomeVisible = false
     @State private var pendingTheme = AppTheme.immersive
+    @ObservedObject private var reservations = LocalReservations.shared
 
     var body: some View {
         RootTabView(selection: model.tabSelection)
-        .fullScreenCover(item: $model.playback) { request in PlayerScreen(request: request, model: model).environmentObject(library) }
+        .fullScreenCover(item: $model.playback) { request in PlayerScreen(request: request, model: model).id(request.id).environmentObject(library) }
         .overlay { openingOverlay }
         .alert("暂时无法播放", isPresented: openErrorVisible) { Button("好") { model.openError = nil } } message: { Text(model.openError ?? "") }
         .sheet(isPresented: $welcomeVisible, onDismiss: { hasChosenTheme = true }) { themeWelcome }
@@ -30,6 +35,7 @@ struct RootView: View {
         .onAppear { model.startAppearanceTracking(); if !hasChosenTheme { pendingTheme = model.theme; welcomeVisible = true } }
         .onChange(of: systemScheme) { _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { phase in
+            AccountService.shared.setAppActive(phase == .active)
             if phase != .active { model.recommendationPreloads.clear(); library.flush() }
             else { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
         }
@@ -37,14 +43,23 @@ struct RootView: View {
             model.recommendationPreloads.clear()
         }
         .modifier(LaunchUpdatePrompt(deferred: updatePromptDeferred))
-        .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }
+        .task {
+            AccountService.shared.setAppActive(scenePhase == .active)
+            await AccountService.shared.restoreAtLaunch()
+        }
+        .task(id: scenePhase) { if scenePhase == .active { await reservations.refresh() } }
+        .sheet(isPresented: Binding(get: { reservations.showReservations && !welcomeVisible && model.playback == nil },
+                                    set: { reservations.showReservations = $0 })) {
+            NavigationStack { NewDramaCalendarView(showReservations: true) }
+                .environmentObject(model).environmentObject(library)
+        }
     }
 
     @ViewBuilder private var openingOverlay: some View {
         if model.openingDramaID != nil { ZStack { Color.black.opacity(0.12).ignoresSafeArea(); ProgressView("正在获取选集…").padding(23).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19)) } }
     }
     private var openErrorVisible: Binding<Bool> { Binding(get: { model.openError != nil }, set: { if !$0 { model.openError = nil } }) }
-    private var updatePromptDeferred: Bool { welcomeVisible || model.playback != nil }
+    private var updatePromptDeferred: Bool { welcomeVisible || model.playback != nil || reservations.showReservations }
 
     private var themeWelcome: some View {
         NavigationStack {

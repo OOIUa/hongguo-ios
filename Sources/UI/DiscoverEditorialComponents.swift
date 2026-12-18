@@ -371,7 +371,7 @@ struct EditorialRankPosterStrip: View {
     var showEpisodeBadge: Bool = true
     var identifierPrefix: String = "rank.strip"
     var homeViewport: CGRect?
-    var onVisibility: ((String, Bool) -> Void)?
+    var onVisibility: ((String, CGPoint?) -> Void)?
     @EnvironmentObject private var model: AppModel
 
     private func numeralColor(at index: Int) -> Color {

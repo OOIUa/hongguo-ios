@@ -534,6 +534,9 @@ import JavaScriptCore
                               impressionsBySeriesID: [d.id: GuessImpression(groupID: "g701", recommendInfo: "r701")])
         })
         _ = try await firstRound.next()
+        precondition(impBox.delivered.isEmpty, "A prefetched page is not an impression")
+        await firstRound.visible(["missing", drama(701).id, drama(701).id])
+        await firstRound.visible([drama(701).id])
         let activeCP = await firstRound.activeCheckpoint()
         precondition(activeCP?.session == "sess-live" && activeCP?.offset == 6 && impBox.delivered.map(\.groupID) == ["g701"])
         let continuedOffsets = OffsetBox()
@@ -547,6 +550,7 @@ import JavaScriptCore
         precondition(continuedOffsets.values.first == 6 && recycledPage.dramas.map(\.id) == [drama(701).id])
 
         print("PASS: 猜你喜欢 requests, immediate first batch, pagination after partial failure, continuation, cancellation, impression reporting, home cache and history isolation.")
+        try await HomeChannelChecks.run()
         // Related works: playable types only, season numbering, and the next season after the gap.
         func relatedRow(_ id: String, _ type: Int, _ tag: String, episodes: Int = 80, extra: String = "") -> String {
             #"{"series_id":"\#(id)","title":"作品\#(id)","content_type":\#(type),"episode_cnt":\#(episodes),"cover":"https:\/\/p.example.invalid\/\#(id).jpg","video_desc":"简介","tag_info":{"text":"\#(tag)"}\#(extra)}"#
@@ -561,6 +565,23 @@ import JavaScriptCore
         precondition(RelatedWorks.nextSeason([season(2,false)])?.seasonNumber == 2)
         precondition(RelatedWorks.nextSeason([season(1,false),season(2,false),season(3,true),season(5,true)])?.seasonNumber == 5)
         precondition(RelatedWorks.nextSeason([season(1,false),season(2,false)]) == nil && RelatedWorks.nextSeason([season(1,false),season(4,false)]) == nil && RelatedWorks.nextSeason([]) == nil)
+        let choices = RelatedWorks.seasonChoices(currentID: "100", title: "作品", works: works)
+        precondition(choices.map(\.number) == [1, 2, 3, 4, 5])
+        precondition(choices[2].work == nil && choices[3].work?.upcoming == true)
+        func options(_ title: String, _ related: [RelatedWork]) -> [Int] {
+            RelatedWorks.seasonChoices(currentID: "100", title: title, works: related).map(\.number)
+        }
+        precondition(options("末季", [season(1, false), season(2, false)]) == [1, 2, 3])
+        precondition(options("缺季", [season(1, false), season(4, false)]).isEmpty)
+        precondition(options("第二季", [season(1, false), season(4, false)]) == [1, 2, 4])
+        precondition(options("第二部", [season(2, false)]).isEmpty)
+        precondition(options("第0季", [season(1, false)]).isEmpty)
+        precondition(options("单季", [season(1000, false)]).isEmpty)
+        precondition(options("冲突", [season(1, false), works[0]]).isEmpty)
+        precondition(options("第一季第二季", [season(3, false)]).isEmpty)
+        let sameIP = RelatedWork(drama: works[0].drama, season: "同 IP", upcoming: false, seasonNumber: 1)
+        precondition(options("单季", [sameIP]).isEmpty)
+        precondition(options("去重", [works[0], works[0]]) == [1, 2])
         let relatedQuery = RelatedWorks.query(id: "123", device: RelatedWorks.device())
         precondition(relatedQuery.contains(["book_id","123"]) && relatedQuery.contains(["scene","10"]) && RelatedWorks.path == "/reading/bookapi/plan/v:version/")
         // Chinese numerals, 部 suffix, season_index and title fallback (#33).

@@ -69,6 +69,7 @@ struct PlaybackRequest: Identifiable {
     let recordsLocalHistory: Bool
     var onClose: (@MainActor (LibraryEntry) -> Void)? = nil
     var feedHandoff: FeedPlaybackHandoff? = nil
+    var offlineOnly = false
 }
 
 @MainActor
@@ -270,10 +271,10 @@ final class AppModel: ObservableObject {
 
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil,
               feedPreview: FeedPreview? = nil,
-              useFavoriteProgress: Bool = true,
+              useFavoriteProgress: Bool = true, offlineOnly: Bool = false,
               onClose: (@MainActor (LibraryEntry) -> Void)? = nil) {
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
-        updateFollowingDetail(detail)
+        if !offlineOnly { updateFollowingDetail(detail) }
         let entry = resume ?? (useFavoriteProgress ? progress(for: detail.drama.id) : nil)
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
@@ -282,7 +283,7 @@ final class AppModel: ObservableObject {
         let handoff = feedPreview?.makeHandoff(for: detail, episodeID: detail.episodes[bounded].id, quality: playbackQuality)
         playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition,
                                    recordsLocalHistory: recordsLocalHistory ?? (resume == nil), onClose: onClose,
-                                   feedHandoff: handoff)
+                                   feedHandoff: handoff, offlineOnly: offlineOnly)
     }
 
     func play(_ drama: Drama, resume: LibraryEntry? = nil) {

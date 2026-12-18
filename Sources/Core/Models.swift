@@ -217,9 +217,23 @@ enum PlaybackSpeed {
 }
 
 enum PlayerAspectMode: String, CaseIterable, Sendable {
-    case fit, zoom
+    case fit, zoom, fill
 
-    var label: String { self == .fit ? "原始比例" : "等比铺满" }
+    var label: String {
+        switch self {
+        case .fit: return "原始比例"
+        case .zoom: return "等比铺满"
+        case .fill: return "拉伸填充"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .fit: return "完整显示，可能留边"
+        case .zoom: return "保持比例，可能裁切"
+        case .fill: return "不裁切，画面可能变形"
+        }
+    }
 
     static func load(from defaults: UserDefaults) -> Self {
         defaults.string(forKey: "playerAspectMode").flatMap(Self.init(rawValue:)) ?? .fit

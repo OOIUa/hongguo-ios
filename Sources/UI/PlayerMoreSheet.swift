@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+import AVKit
 
 /// Softly rounded, background-free play triangle matching the official short-drama paused style.
 struct RoundedPlayTriangleShape: Shape {
@@ -144,6 +145,12 @@ struct PlayerMoreSheet: View {
         }
     }
 
+    private var currentQualityHint: String {
+        if session.offlineOnly { return session.qualityLabel }
+        if session.downloadedDefinition != nil { return "\(session.qualityLabel) · 选择画质切回在线" }
+        return qualityHint(model.playbackQuality)
+    }
+
     private func qualityShortLabel(_ quality: String) -> String {
         let normalized = PlaybackQuality.normalize(quality)
         return normalized.isEmpty ? "自动" : normalized.uppercased()
@@ -264,6 +271,14 @@ struct PlayerMoreSheet: View {
                 }
             }
 
+            HStack(spacing: 8) {
+                PlayerTransferActions(session: session)
+                AirPlayPicker()
+                    .frame(width: 58, height: 44)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityIdentifier("player.more.airPlay")
+            }
+
             aspectModeCard
 
             // Quality Grouped Card
@@ -273,30 +288,33 @@ struct PlayerMoreSheet: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
-                    Text(qualityHint(model.playbackQuality))
+                    Text(currentQualityHint)
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.5))
                 }
-                HStack(spacing: 4) {
-                    ForEach(qualityOrder, id: \.self) { quality in
-                        let selected = PlaybackQuality.normalize(model.playbackQuality) == quality
-                        Button {
-                            session.setQuality(quality)
-                        } label: {
-                            Text(qualityShortLabel(quality))
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? .white : .white.opacity(0.72))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 32)
-                                .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
+                if !session.offlineOnly {
+                    HStack(spacing: 4) {
+                        ForEach(qualityOrder, id: \.self) { quality in
+                            let selected = session.downloadedDefinition == nil && PlaybackQuality.normalize(model.playbackQuality) == quality
+                            Button {
+                                session.setQuality(quality)
+                            } label: {
+                                Text(qualityShortLabel(quality))
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? .white : .white.opacity(0.72))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 32)
+                                    .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier("player.more.quality.\(quality.isEmpty ? "auto" : quality)")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("player.more.quality.\(quality.isEmpty ? "auto" : quality)")
                     }
+                    .padding(4)
+                    .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.06), lineWidth: 1))
                 }
-                .padding(4)
-                .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.06), lineWidth: 1))
             }
             .padding(12)
             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
@@ -317,10 +335,17 @@ struct PlayerMoreSheet: View {
     }
 
     private var aspectModeCard: some View {
-        HStack(spacing: 16) {
-            Text("画面比例")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.9))
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("画面比例")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer(minLength: 0)
+                Text(model.playerAspectMode.hint)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .multilineTextAlignment(.trailing)
+            }
             HStack(spacing: 4) {
                 ForEach(PlayerAspectMode.allCases, id: \.self) { mode in
                     let selected = model.playerAspectMode == mode
@@ -330,7 +355,7 @@ struct PlayerMoreSheet: View {
                         Text(mode.label)
                             .font(.caption.weight(selected ? .semibold : .regular))
                             .foregroundStyle(selected ? .white : .white.opacity(0.72))
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .background(segmentedFill(selected: selected), in: RoundedRectangle(cornerRadius: 9))
@@ -345,14 +370,13 @@ struct PlayerMoreSheet: View {
             .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.06), lineWidth: 1))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(12)
         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
     }
 
     private var headerSummary: String {
-        let base = "\(qualityShortLabel(model.playbackQuality)) · \(PlaybackSpeed.label(model.speed))"
+        let base = "\(session.qualityLabel) · \(PlaybackSpeed.label(model.speed))"
         if sleepTimer.isActive { return "\(base) · 定时" }
         return base
     }
@@ -730,4 +754,17 @@ struct PlayerMoreSheet: View {
             DanmakuSettingsPanel(model: model)
         }
     }
+}
+
+/// AVKit handles both discovery and the active external route.
+private struct AirPlayPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.prioritizesVideoDevices = true
+        picker.tintColor = .white
+        picker.activeTintColor = .systemOrange
+        picker.accessibilityLabel = "AirPlay 投屏"
+        return picker
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }

@@ -16,6 +16,15 @@ enum RecentFeedFramesSelfTest {
 
     static func main() async throws {
         let portraitVideo = CGSize(width: 720, height: 1280)
+        let portraitPage = CGSize(width: 390, height: 844)
+        let landscapePage = CGSize(width: 844, height: 390)
+        precondition(PortraitPicture.bandHeight(video: portraitVideo, page: portraitPage) == 75)
+        precondition(PortraitPicture.bandHeight(video: portraitVideo, page: landscapePage) == 0)
+        precondition(PortraitPicture.bandHeight(video: portraitVideo, page: portraitVideo) == 0)
+        precondition(PortraitPicture.bandHeight(video: portraitPage, page: portraitVideo) == 0)
+        precondition(PortraitPicture.bandHeight(video: landscapePage, page: portraitPage) == 0)
+        precondition(PortraitPicture.bandHeight(video: .zero, page: portraitPage) == 0)
+        print("PASS portrait backdrop geometry, unpainted display rect, rotated and unknown sizes")
         func mode(_ width: CGFloat, _ height: CGFloat, source: CGSize = portraitVideo,
                   comments: Bool = false) -> PlayerAspectMode {
             FeedPicture.aspectMode(video: source, viewport: CGSize(width: width, height: height), commentsOpen: comments)

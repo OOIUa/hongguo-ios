@@ -23,6 +23,7 @@ struct AccountView: View {
     @State private var showLogin = false
     @State private var showImport = false
     @State private var showLogout = false
+    @State private var showLocalReset = false
     var body: some View {
         Group {
             if account.authenticated { signedInPage } else { signedOutList }
@@ -40,6 +41,10 @@ struct AccountView: View {
             Button("退出", role: .destructive) { account.logout() }
             Button("取消", role: .cancel) { }
         } message: { Text("将清理本机登录态并停止云端同步，未登录时的记录会继续保留，不会操作官方账号的数据。") }
+        .alert("清除本机登录资料？", isPresented: $showLocalReset) {
+            Button("清除并重新登录", role: .destructive) { account.clearUnreadableAccount() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("此操作会删除这台设备的账号登录资料和该账号的片单缓存。本机收藏、历史与预约会保留。") }
         .task { if account.hasCredentials && !account.authenticated { await account.verify() } }
         .onDisappear { webLogin.cancel() }
         .refreshable { if account.authenticated { await account.refresh() } else { await account.verify() } }
@@ -100,7 +105,7 @@ struct AccountView: View {
     }
 
     private var accountFootnote: some View {
-        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”默认关闭，开启后只同步此后实际播放的集数和位置，未登录时的旧记录不会自动上传。退出账号不会操作官方账号的数据。")
+        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”按账号保存，默认关闭，开启后只同步此后实际播放的集数和位置，未登录时的旧记录不会自动上传。退出账号不会操作官方账号的数据。")
             .font(.caption2).lineSpacing(3).foregroundStyle(model.appearance.muted)
     }
 
@@ -109,7 +114,7 @@ struct AccountView: View {
             Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
             Toggle("同步此后观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
             Button("重新验证账号", systemImage: "checkmark.shield") { Task { await account.verify() } }.disabled(account.busy)
-            Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy)
+            Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy || account.localReadFailed)
             Button("退出账号", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { showLogout = true }
         } label: {
             Image(systemName: "ellipsis.circle").font(.title2).foregroundStyle(model.appearance.accent).frame(width: 44, height: 44).contentShape(Rectangle())
@@ -125,7 +130,14 @@ struct AccountView: View {
 
     private var signedOutList: some View {
         List {
-            if !account.hasCredentials && !account.authenticated {
+            if account.localReadFailed {
+                Section {
+                    Label("暂时无法读取本机账号", systemImage: "exclamationmark.triangle")
+                    if let message = account.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+                    Button("重新读取本机账号") { Task { await account.retrySavedAccount() } }
+                    Button("清除登录资料并重新登录", role: .destructive) { showLocalReset = true }
+                }
+            } else if !account.hasCredentials && !account.authenticated {
                 Section {
                     VStack(spacing: 8) {
                         Image("BrandLogo").resizable().scaledToFit().frame(width: 56, height: 56).accessibilityHidden(true)
@@ -155,7 +167,7 @@ struct AccountView: View {
                 Text("官网会话与手机云账号分别验证，只有云账号连接后才能同步收藏与观看历史。")
             }
             }
-            if !account.authenticated {
+            if !account.authenticated && !account.localReadFailed {
                 AccountLoginMethods(login: webLogin, disabled: account.busy, openWebsite: { webLogin.cancel(); showLogin = true },
                                     completedPhone: { credentials in Task { await account.importCredentials(credentials); webLogin.clearProgress() } }) { cookie in Task { await account.importCookie(cookie); webLogin.clearProgress() } }
             }
@@ -260,11 +272,15 @@ struct AccountPosterLists: View {
 }
 
 enum ReservationChange {
+    case local(RelatedWork)
+    case removeLocal(Drama)
     case reserve(RelatedWork, owner: UUID, source: AccountRules.ReservationSource = .standard)
     case cancel(Drama, owner: UUID, source: AccountRules.ReservationSource = .standard)
 
     var title: String {
         switch self {
+        case .local: return "在本机预约这部作品？"
+        case .removeLocal: return "取消本机预约？"
         case .reserve: return "预约这部作品？"
         case .cancel: return "取消这部作品的预约？"
         }
@@ -272,6 +288,10 @@ enum ReservationChange {
 
     var confirmationMessage: String {
         switch self {
+        case .local(let work):
+            return "《\(work.drama.title)》将保存在这台设备的「我的预约」中。登录后不会自动上传。"
+        case .removeLocal(let drama):
+            return "仅取消本机对《\(drama.title)》的预约，账号中的预约不受影响。"
         case .reserve(let work, _, _):
             let release = work.releaseText.isEmpty ? "" : "（\(work.releaseText)）"
             return "将在红果账号中预约《\(work.drama.title)》\(release)，可在我的预约查看。"
@@ -287,6 +307,12 @@ extension View {
         alert(change.wrappedValue?.title ?? "预约", isPresented: Binding(get: { change.wrappedValue != nil },
               set: { if !$0 { change.wrappedValue = nil } }), presenting: change.wrappedValue) { action in
             switch action {
+            case .local(let work):
+                Button("本机预约") { LocalReservations.shared.add(work) }
+                Button("取消", role: .cancel) { }
+            case .removeLocal(let drama):
+                Button("取消本机预约", role: .destructive) { LocalReservations.shared.remove(drama) }
+                Button("保留预约", role: .cancel) { }
             case .reserve(let work, let owner, let source):
                 Button("预约") { Task { await account.reserve(work, expectedOwner: owner, source: source) } }
                 Button("取消", role: .cancel) { }

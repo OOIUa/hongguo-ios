@@ -31,11 +31,13 @@ private struct CatalogColumns<Controls: View, Results: View>: View {
 
 extension View {
     /// Measure actual visibility, including the horizontal rankings. Lazy grids can create offscreen cells.
-    @ViewBuilder func homeCardVisibility(_ id: String, viewport: CGRect?, update: ((String, Bool) -> Void)?) -> some View {
+    @ViewBuilder func homeCardVisibility(_ id: String, viewport: CGRect?, update: ((String, CGPoint?) -> Void)?) -> some View {
         if let viewport, let update {
-            self.onGeometryChange(for: Bool.self) { $0.frame(in: .global).intersects(viewport) }
-                action: { update(id, $0) }
-                .onDisappear { update(id, false) }
+            self.onGeometryChange(for: CGPoint?.self) { geometry in
+                let frame = geometry.frame(in: .global)
+                return !frame.intersection(viewport).isEmpty ? frame.origin : nil
+            } action: { update(id, $0) }
+            .onDisappear { update(id, nil) }
         } else { self }
     }
 }
@@ -45,6 +47,41 @@ private extension AppModel {
         guard let entry = progress(for: drama.id),
               !entry.episodeID.isEmpty || entry.episodeIndex > 1 || entry.position > 0 || entry.completed else { return nil }
         return entry
+    }
+}
+
+/// Include positions so scrolling with the same cards on screen restarts the delay.
+private struct HomeExposureEffect: ViewModifier {
+    let pager: GuessPager?
+    let ids: [String]
+    var positions: [String: CGPoint] = [:]
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("hasChosenTheme") private var hasChosenTheme = false
+    @ObservedObject private var account = AccountService.shared
+
+    private struct Target: Equatable {
+        let pager: ObjectIdentifier
+        let ids: [String]
+        let positions: [String: CGPoint]
+    }
+
+    private var target: Target? {
+        guard let pager, !ids.isEmpty, scenePhase == .active, hasChosenTheme,
+              model.tabSelection.index == 0, model.playback == nil,
+              model.openingDramaID == nil, model.openError == nil,
+              account.guessOwner == pager.owner, account.guessHistoryKey == pager.historyKey else { return nil }
+        return Target(pager: ObjectIdentifier(pager), ids: ids, positions: positions)
+    }
+
+    func body(content: Content) -> some View {
+        let current = target
+        return content.task(id: current) {
+            guard let current, let pager else { return }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard !Task.isCancelled, current == target else { return }
+            await pager.visible(current.ids)
+        }
     }
 }
 
@@ -101,10 +138,10 @@ struct HomeView: View {
     @ObservedObject private var account = AccountService.shared
     @StateObject private var loader = CatalogLoader()
     @State private var feed = HomeChannel.preferred
-    @State private var guessPager: GuessPager?
+    @State private var pagers = [HomeChannel: GuessPager]()
     @State private var loadedRecommendationOwners = Set<String>()
     @State private var homeViewport = CGRect.zero
-    @State private var visibleCards = Set<String>()
+    @State private var visibleCards = [String: CGPoint]()
     @State private var lastViewedGuessID: String?
     @State private var startupTask: Task<Void, Never>?
     @Namespace private var homeTabNamespace
@@ -114,14 +151,14 @@ struct HomeView: View {
         return Array(loader.dramas.dropFirst(featuredCount))
     }
 
-    private var lastVisible: Int? { loader.dramas.lastIndex { visibleCards.contains($0.id) } }
+    private var lastVisible: Int? { loader.dramas.lastIndex { visibleCards[$0.id] != nil } }
     private var nextClassicCard: Drama? {
         guard feed == .recommendation, let lastVisible, loader.dramas.indices.contains(lastVisible + 1) else { return nil }
         return loader.dramas[lastVisible + 1]
     }
 
-    private func visibilityChanged(_ id: String, _ visible: Bool) {
-        if visible { visibleCards.insert(id) } else { visibleCards.remove(id) }
+    private func visibilityChanged(_ id: String, _ position: CGPoint?) {
+        visibleCards[id] = position
     }
 
     private func prefetchClassic() {
@@ -132,7 +169,7 @@ struct HomeView: View {
     var body: some View {
         Group {
             if model.appearance == .immersive {
-                ImmersiveFeed(loader: loader, feed: $feed,
+                ImmersiveFeed(loader: loader, feed: $feed, pager: pagers[feed],
                               load: { load(reset: $0) }, onViewed: { onGuessViewed($0) }).toolbar(.hidden, for: .navigationBar)
             } else {
                 classicHome.appBackground(model.appearance).tabRoot(model.appearance)
@@ -140,6 +177,9 @@ struct HomeView: View {
                     .onChange(of: lastVisible) { _ in prefetchClassic() }
                     .onChange(of: loader.isLoading) { if !$0 { prefetchClassic() } }
                     .modifier(RecommendationPreloadEffect(candidate: nextClassicCard))
+                    .modifier(HomeExposureEffect(pager: pagers[feed],
+                        ids: loader.dramas.compactMap { visibleCards[$0.id] != nil ? $0.id : nil },
+                        positions: visibleCards))
             }
         }
         .navigationTitle("")
@@ -151,10 +191,10 @@ struct HomeView: View {
         }
         .onChange(of: feed) { _ in load(reset: true) }
         .onChange(of: account.historyOwner) { _ in model.recommendationPreloads.clear() }
-        // Login, logout or switching account changes whose feed 猜你喜欢 shows.
-        .onChange(of: account.guessOwner) { _ in
-            guard feed == .recommendation else { return }
-            if guessPager != nil && guessPager?.owner != account.guessOwner { load(reset: true) }
+        .onChange(of: account.guessOwner) { owner in
+            let changed = pagers[feed].map { $0.owner != owner } ?? false
+            pagers = pagers.filter { $0.value.owner == owner && $0.value.historyKey == account.guessHistoryKey }
+            if changed { load(reset: true) }
         }
     }
 
@@ -287,28 +327,29 @@ struct HomeView: View {
 
     private func startInitialGuessLoad() {
         startupTask?.cancel()
+        let selected = feed
         loader.beginStartup()
         startupTask = Task {
             // A slow login must not start an anonymous feed that immediately gets replaced.
             if !(await account.waitForInitialVerificationIfNeeded(timeout: 4)) {
-                guard !Task.isCancelled, feed == .recommendation else { return }
+                guard !Task.isCancelled, feed == selected else { return }
                 loader.showStartupDelay()
                 await account.waitForInitialVerificationIfNeeded(timeout: nil)
             }
-            guard !Task.isCancelled, feed == .recommendation else { return }
+            guard !Task.isCancelled, feed == selected else { return }
             let owner = account.guessOwner
             let historyKey = account.guessHistoryKey
+            guard selected == .recommendation else { load(reset: true); return }
             let cached = await RecommendationHistory.shared.recentHomeDramas(for: historyKey)
-            guard !Task.isCancelled, feed == .recommendation else { return }
+            guard !Task.isCancelled, feed == selected else { return }
             guard account.guessOwner == owner, account.guessHistoryKey == historyKey else {
                 startInitialGuessLoad()
                 return
             }
             guard !cached.isEmpty else { load(reset: true); return }
             loader.hydrateStartupCache(cached)
-            let pager = makeGuessPager(owner: owner, historyKey: historyKey, previous: guessPager,
-                                       initialCheckpoint: nil, isFirstLoad: loadedRecommendationOwners.insert(historyKey).inserted)
-            guessPager = pager
+            let pager = makeGuessPager(channel: selected, owner: owner, historyKey: historyKey)
+            pagers[selected] = pager
             loader.loadBehindStartupCache(onComplete: { combined in
                 if let combined { persistUnviewedHomeCache(historyKey: historyKey, dramas: combined) }
             }) {
@@ -317,19 +358,20 @@ struct HomeView: View {
         }
     }
 
-    private func makeGuessPager(owner: UUID?, historyKey: String, previous: GuessPager?,
-                                initialCheckpoint: GuessCheckpoint?, isFirstLoad: Bool) -> GuessPager {
-        GuessPager(
-            owner: owner,
-            previous: previous,
-            history: .shared,
-            historyKey: historyKey,
-            restoreCheckpoint: isFirstLoad,
-            initialCheckpoint: initialCheckpoint,
-            pullRefresh: !isFirstLoad,
-            fallbackOldestOnEmpty: true,
+    private func makeGuessPager(channel: HomeChannel, owner: UUID?, historyKey: String) -> GuessPager {
+        let previous = pagers[channel]
+        let firstLoad = channel == .recommendation && loadedRecommendationOwners.insert(historyKey).inserted
+        return GuessPager(owner: owner, channel: channel, previous: previous,
+            history: .shared, historyKey: historyKey, restoreCheckpoint: firstLoad,
+            pullRefresh: previous != nil, fallbackOldestOnEmpty: true,
             onImpressions: { impressions in
-                Task { await AccountService.shared.reportRecommendationImpressions(owner: owner, impressions: impressions) }
+                Task { @MainActor in
+                    guard AccountService.shared.guessOwner == owner else { return }
+                    await AccountService.shared.reportRecommendationImpressions(owner: owner, impressions: impressions)
+                }
+            },
+            catalogue: { offset, hints in
+                try await DramaAPI.shared.home(feed: channel.rawValue, offset: offset, recentIDs: hints)
             },
             fetch: { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor) },
             direct: { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor, direct: true) }
@@ -361,41 +403,21 @@ struct HomeView: View {
             model.recommendationPreloads.clear()
             lastViewedGuessID = nil
             startupTask?.cancel()
-            if selected == .recommendation && account.awaitingInitialVerification {
+            if account.awaitingInitialVerification {
                 startInitialGuessLoad()
                 return
             }
         }
-        guard selected == .recommendation else {
-            loader.load(reset: reset) { try await DramaAPI.shared.home(feed: selected.rawValue, offset: $0) }
-            return
-        }
-        // Signed in: the account's own feed; otherwise the anonymous one. A changed owner restarts the round.
         let owner = account.guessOwner
         let historyKey = account.guessHistoryKey
-        let restart = reset || guessPager == nil || guessPager?.owner != owner
+        let restart = reset || pagers[selected]?.owner != owner || pagers[selected]?.historyKey != historyKey
         if restart {
-            let previous = guessPager
-            let firstLoad = loadedRecommendationOwners.insert(historyKey).inserted
-            if let previous, previous.owner == owner {
-                // Capture the active session checkpoint asynchronously so manual refresh continues the current server session.
-                let capturedOwner = owner
-                loader.load(reset: true, onSuccess: { dramas in
-                    persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas)
-                }) { _ in
-                    let activeCP = await previous.activeCheckpoint()
-                    try Task.checkCancellation()
-                    let pager = makeGuessPager(owner: capturedOwner, historyKey: historyKey, previous: previous, initialCheckpoint: activeCP, isFirstLoad: firstLoad)
-                    guessPager = pager
-                    return try await pager.next()
-                }
-                return
-            }
-            guessPager = makeGuessPager(owner: owner, historyKey: historyKey, previous: previous, initialCheckpoint: nil, isFirstLoad: firstLoad)
+            visibleCards.removeAll()
+            pagers[selected] = makeGuessPager(channel: selected, owner: owner, historyKey: historyKey)
         }
-        guard let pager = guessPager else { return }
+        guard let pager = pagers[selected] else { return }
         loader.load(reset: restart, onSuccess: { dramas in
-            persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas)
+            if selected == .recommendation { persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas) }
         }) { _ in try await pager.next() }
     }
 }
@@ -412,6 +434,7 @@ private struct ImmersiveFeed: View {
 
     @ObservedObject var loader: CatalogLoader
     @Binding var feed: HomeChannel
+    let pager: GuessPager?
     let load: (Bool) -> Void
     let onViewed: (String) -> Void
     @EnvironmentObject private var model: AppModel
@@ -487,6 +510,7 @@ private struct ImmersiveFeed: View {
         }
         .toolbar(discussion == nil ? .automatic : .hidden, for: .tabBar)
         .modifier(RecommendationPreloadEffect(candidate: nextRecommendation, recent: preview.recent))
+        .modifier(HomeExposureEffect(pager: pager, ids: settledCards))
         .task(id: nearbyIDs) { await preview.frames.warm(nearbyIDs) }
         .onChange(of: loader.isLoading) { if !$0 { prefetch() } }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -659,6 +683,12 @@ private struct ImmersiveFeed: View {
     private var currentHistory: FeedWatchPoint? {
         guard !preview.rendered, loader.dramas.indices.contains(index) else { return nil }
         return model.watchedEntry(for: loader.dramas[index]).map(FeedWatchPoint.init)
+    }
+
+    private var settledCards: [String] {
+        guard visible, !isPaging, !dragging, discussion == nil, legacyDetail == nil,
+              let current, loader.dramas.indices.contains(index), loader.dramas[index].id == current else { return [] }
+        return [current]
     }
 
     private func settlePreview() {

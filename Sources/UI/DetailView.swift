@@ -95,6 +95,7 @@ struct DetailView: View {
     @State private var showFullSummary = false
     @State private var related: [RelatedWork] = []
     @State private var reservationChange: ReservationChange?
+    @ObservedObject private var localReservations = LocalReservations.shared
     @State private var castIntroID: String?
     @State private var visibleEpisodeID: String?
     @State private var showReviews = false
@@ -134,15 +135,7 @@ struct DetailView: View {
             }
             .onChange(of: account.playbackToken) { _ in lastPlayback = nil }
             // Secondary content: a failure leaves the section out without affecting the drama itself.
-            .task(id: drama.id) {
-                related = (try? await DramaAPI.shared.related(id: drama.id)) ?? []
-                // The related plan carries no release date; look up the few upcoming works one by one.
-                for work in related.filter(\.upcoming).prefix(3) {
-                    guard let text = try? await DramaAPI.shared.upcomingRelease(id: work.id, title: work.drama.title), !text.isEmpty,
-                          !Task.isCancelled, let index = related.firstIndex(where: { $0.id == work.id }) else { continue }
-                    related[index].releaseText = text
-                }
-            }
+            .task(id: drama.id) { await loadRelatedWorks(for: drama.id, into: $related) }
             .reservationConfirmation($reservationChange, account: account)
             .fullScreenCover(isPresented: $showPosterPreview) {
                 PosterOriginalPreview(drama: detail?.drama ?? drama)
@@ -324,6 +317,7 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     SectionHeading(title: "选集", subtitle: detail.episodeCountLabel())
+                    if !detail.episodes.isEmpty { EpisodeDownloadButton(detail: detail) }
                     if detail.episodes.count > 1 {
                         Button { reverseEpisodes.toggle() } label: {
                             Label(reverseEpisodes ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
@@ -337,6 +331,10 @@ struct DetailView: View {
                         .accessibilityIdentifier("detail.episodes.sort")
                     }
                 }
+                SeasonSelector(model: model, detail: detail, works: related, colors: model.appearance) {
+                    model.play($0)
+                }
+                .id(detail.drama.id)
                 if let progress = resume ?? model.progress(for: drama.id), let label = progress.progressLabel {
                     let caption = detail.serializing == true && progress.completed
                         ? (progress.episodeIndex >= detail.latestEpisodeIndex
@@ -418,7 +416,7 @@ struct DetailView: View {
     }
 
     private func relatedCard(_ work: RelatedWork) -> some View {
-        let reserved = account.isReserved(work.id)
+        let reserved = account.authenticated ? account.isReserved(work.id) : localReservations.contains(work.id)
         return VStack(alignment: .leading, spacing: 6) {
             ZStack {
                 PosterView(drama: work.drama)
@@ -487,10 +485,13 @@ struct DetailView: View {
             .disabled(account.busy)
             .accessibilityLabel(reserved ? "取消《\(work.drama.title)》的预约" : "预约《\(work.drama.title)》")
         } else {
-            NavigationLink { AccountView() } label: {
-                reservePillLabel(symbol: "bookmark", text: "登录预约", reserved: false)
+            Button {
+                reservationChange = reserved ? .removeLocal(work.drama) : .local(work)
+            } label: {
+                reservePillLabel(symbol: reserved ? nil : "bookmark", text: reserved ? "取消预约" : "本机预约", reserved: reserved)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(reserved ? "取消《\(work.drama.title)》的本机预约" : "在本机预约《\(work.drama.title)》")
         }
     }
 

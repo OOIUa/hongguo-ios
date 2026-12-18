@@ -53,7 +53,9 @@ actor RecommendationHistory {
         }
     }
 
-    func recent(for owner: String) -> [String] { Self.normalized(records[key(owner)]?.ids ?? []) }
+    func recent(for owner: String, channel: HomeChannel = .recommendation) -> [String] {
+        Self.normalized(records[key(owner, channel: channel)]?.ids ?? [])
+    }
 
     func recentCheckpoint(for owner: String) -> GuessCheckpoint? {
         guard let record = records[key(owner)], let checkpoint = Self.validated(record.checkpoint) else { return nil }
@@ -62,16 +64,19 @@ actor RecommendationHistory {
         return checkpoint
     }
 
-    func remember(_ ids: [String], checkpoint: GuessCheckpoint? = nil, for owner: String) {
-        let ownerKey = key(owner)
+    func remember(_ ids: [String], checkpoint: GuessCheckpoint? = nil, for owner: String, channel: HomeChannel = .recommendation) {
+        guard !Task.isCancelled else { return }
+        let ownerKey = key(owner, channel: channel)
         records[ownerKey] = Record(
             ids: Self.normalized((records[ownerKey]?.ids ?? []) + ids),
             updatedAt: now(),
-            checkpoint: Self.validated(checkpoint)
+            checkpoint: channel == .recommendation ? Self.validated(checkpoint) : nil
         )
-        if records.count > 8 {
-            let keep = Set(records.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(8).map(\.key))
-            records = records.filter { keep.contains($0.key) }
+        // Old unprefixed hashes remain the recommendation channel. One busy channel cannot
+        // evict the other channels' owner records or continuation checkpoints.
+        let owners = records.filter { channel == .recommendation ? !$0.key.contains(":") : $0.key.hasPrefix(channel.rawValue + ":") }
+        for victim in owners.sorted(by: { $0.value.updatedAt > $1.value.updatedAt }).dropFirst(8) {
+            records.removeValue(forKey: victim.key)
         }
         guard writable else { return }
         writeAtomically(records, to: file)
@@ -106,7 +111,10 @@ actor RecommendationHistory {
         } catch { } // Recommendations still work when optional cache files cannot be saved.
     }
 
-    private func key(_ owner: String) -> String { HGCrypto.sha256(Data(owner.utf8)).hexString }
+    private func key(_ owner: String, channel: HomeChannel = .recommendation) -> String {
+        let digest = HGCrypto.sha256(Data(owner.utf8)).hexString
+        return channel == .recommendation ? digest : channel.rawValue + ":" + digest
+    }
 
     static func normalized(_ ids: [String]) -> [String] {
         var seen = Set<String>()
