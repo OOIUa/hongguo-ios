@@ -172,7 +172,7 @@ final class AppModel: ObservableObject {
         backgroundPlayback = defaults.bool(forKey: "backgroundPlayback")
         portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
         preloadRecommend = defaults.object(forKey: "preloadRecommend") as? Bool ?? true
-        preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
+        preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? true
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)
         speedPopupStyle = defaults.string(forKey: "speedPopupStyle").flatMap(SpeedPopupStyle.init(rawValue:)) ?? .glass

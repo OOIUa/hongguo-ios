@@ -79,10 +79,13 @@ enum PublicEpisodeSource { struct Failure: Error {} }
 @MainActor final class ProgressivePlayback {
     let asset: AVURLAsset
     static var openStreams = 0
+    static var initialProgress: Double = 1
+    static var openedEpisodeIDs: [String] = []
     var source: Self { self }
     private init(url: URL) { asset = AVURLAsset(url: url); Self.openStreams += 1 }
     static func open(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void = { _, _ in }) -> ProgressivePlayback {
-        progress("", 1)
+        Self.openedEpisodeIDs.append(episodeID)
+        progress("", Self.initialProgress)
         return ProgressivePlayback(url: track.url)
     }
     static var warmPositions: [Double] = []
@@ -92,7 +95,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     func trimForFeed() async -> Int { 512 }
     func resume() {}
     func pause() {}
-    func metrics() -> (length: Int, availableBytes: Int) { (1, 1) }
+    func metrics() -> (length: Int, availableBytes: Int) { (100, Int(Self.initialProgress * 100)) }
     func close() { Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
 }
 
@@ -336,6 +339,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await verifyFeedAutoAdvance(detail: detail, root: root.appendingPathComponent("feed-auto"))
         print("PASS feed episode 2 advances once to episode 3 and stops on the finale after returning")
 
+        try await verifyEarlyNextEpisodePreload(detail: detail, root: root.appendingPathComponent("early-next"))
+        print("PASS early progressive next-episode preload, manual handoff, queue advance and toggle cleanup")
         try await verifyRecommendationPreload(detail: detail, root: root.appendingPathComponent("recommendation"))
         print("PASS preloading, duplicate/in-flight handoff, quality, account and episode isolation")
         try await verifyRecentPreviews(detail: detail, root: root.appendingPathComponent("recent"))
@@ -401,6 +406,87 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await Task.sleep(for: .milliseconds(150))
         session.stop()
         precondition(store.total == paused)
+    }
+
+    private static func verifyEarlyNextEpisodePreload(detail: DramaDetail, root: URL) async throws {
+        let api = DramaAPI.shared
+        let app = AppModel(root: root)
+        let downloadsBefore = MediaPreparer.shared.downloads
+        ProgressivePlayback.initialProgress = 0.2
+        ProgressivePlayback.openedEpisodeIDs = []
+        ProgressivePlayback.warmPositions = []
+        api.requests = []
+        defer {
+            ProgressivePlayback.initialProgress = 1
+            ProgressivePlayback.openedEpisodeIDs = []
+            ProgressivePlayback.warmPositions = []
+        }
+
+        // 1. Progressive playback with autoNext disabled still warms episode 2 early without full-file download or auto-queueing.
+        app.autoNext = false
+        app.preloadNext = true
+        let manual = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        manual.start()
+        try await until("manual session player") { manual.player?.currentItem != nil }
+        let manualQueue = manual.player as! AVQueuePlayer
+        manual.surfaceDisplayChanged(true)
+        try await until("episode 2 progressively warmed") {
+            manual.rendered && manual.isPlaying && ProgressivePlayback.openedEpisodeIDs == ["1", "2"]
+                && ProgressivePlayback.warmPositions == [0]
+        }
+        precondition(manualQueue.items().count == 1, "Must not enqueue into AVQueuePlayer when autoNext is off")
+        precondition(api.requests == ["1", "2"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+        precondition(ProgressivePlayback.openStreams == 2)
+
+        // Manual swipe reuses the warmed stream directly without refetching or reopening episode 2.
+        manual.load(index: 1)
+        try await until("episode 2 playing and episode 3 warming") {
+            manual.index == 1 && manual.rendered && manual.isPlaying && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"]
+        }
+        precondition(api.requests == ["1", "2", "3"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+
+        // Turning off preloadNext cancels and releases the pre-warmed next stream immediately.
+        app.preloadNext = false
+        manual.preferencesChanged()
+        try await until("disabled preload closes warm stream") { ProgressivePlayback.openStreams == 1 }
+        manual.stop()
+        try await until("manual streams released") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
+
+        // 2. With autoNext enabled during progressive playback, episode 2 enqueues near the end,
+        //    transfers cleanly on manual load even after enqueueing, and advances seamlessly to episode 3.
+        ProgressivePlayback.openedEpisodeIDs = []
+        ProgressivePlayback.warmPositions = []
+        api.requests = []
+        app.autoNext = true
+        app.preloadNext = true
+        let auto = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        auto.start()
+        try await until("auto session player") { auto.player?.currentItem != nil }
+        let autoQueue = auto.player as! AVQueuePlayer
+        auto.surfaceDisplayChanged(true)
+        try await until("progressive next item queued") { auto.rendered && auto.isPlaying && autoQueue.items().count == 2 }
+        precondition(audioTap(autoQueue.currentItem) !== audioTap(autoQueue.items()[1]))
+        precondition(api.requests == ["1", "2"] && ProgressivePlayback.openedEpisodeIDs == ["1", "2"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+
+        // Manual switch to an already-queued progressive episode transfers the stream without duplicate lookup.
+        auto.load(index: 1)
+        try await until("episode 2 active and episode 3 queued") {
+            auto.index == 1 && auto.rendered && auto.isPlaying && autoQueue.items().count == 2
+        }
+        precondition(api.requests == ["1", "2", "3"] && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+
+        await autoQueue.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("seamless progressive advance to episode 3") {
+            auto.index == 2 && auto.rendered && auto.isPlaying && autoQueue.currentTime().seconds > 0.1
+        }
+        precondition(api.requests == ["1", "2", "3"] && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+        auto.stop()
+        try await until("auto streams released") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
     }
 
     private static func verifyRecommendationPreload(detail: DramaDetail, root: URL) async throws {
