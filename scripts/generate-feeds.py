@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_ID = "com.ooiua.hongguo.ios"
 MIRRORS = {"gh-proxy": "https://gh-proxy.com/", "ghfast": "https://ghfast.top/"}
 GENERATED = ("update.json", "source.json")
-SOURCE_NAME = "红果独立版"
+SOURCE_NAME = "有个果"
 
 
 def announcement(repository: str) -> str:

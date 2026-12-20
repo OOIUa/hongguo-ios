@@ -74,7 +74,7 @@ class FeedTests(unittest.TestCase):
         direct = "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.1/Hongguo-iOS-0.1.1-unsigned.ipa"
         self.assertEqual({file.name for file in self.output.glob("*.json")}, {"source.json", "update.json"})
         source = json.loads((self.output / "source.json").read_text())
-        self.assertEqual(source["name"], "红果独立版")
+        self.assertEqual(source["name"], "有个果")
         self.assertEqual(source["message"], "软件开源地址：https://github.com/OOIUa/hongguo-ios，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装")
         app = source["apps"][0]
         self.assertEqual(app["downloadURL"], direct)
@@ -112,7 +112,7 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(update["mirrors"], {key: prefix + update["downloadURL"] for key, prefix in feeds.MIRRORS.items()})
             source = json.loads((staging / "source.json").read_text())
             app, = source["apps"]
-            self.assertEqual(source["name"], "红果独立版")
+            self.assertEqual(source["name"], "有个果")
             self.assertEqual(source["message"], feeds.announcement(self.config["repository"]))
             self.assertNotEqual(source["identifier"], json.loads(stable_bytes["source.json"])["identifier"])
             self.assertIn(tag, app["name"])

@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="distribution/icon.png" width="112" alt="红果独立版 logo">
+<img src="distribution/icon.png" width="112" alt="有个果 logo">
 
-# 红果独立版 iOS
+# 有个果 iOS
 
 **在 iPhone 上发现好剧，随时接着看。**
 

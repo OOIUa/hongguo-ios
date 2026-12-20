@@ -206,7 +206,7 @@ struct HomeView: View {
         CatalogColumns(spacing: 22) {
             HStack(spacing: 10) {
                 Image("BrandLogo").resizable().scaledToFit().frame(width: 40, height: 40).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) { Text("红果剧场").font(.title2.bold()).foregroundStyle(model.appearance.ink); Text("好故事，随时接着看").font(.caption).foregroundStyle(model.appearance.muted) }
+                VStack(alignment: .leading, spacing: 2) { Text("有个果").font(.title2.bold()).foregroundStyle(model.appearance.ink); Text("好故事，随时接着看").font(.caption).foregroundStyle(model.appearance.muted) }
                 Spacer()
                 refreshButton
             }

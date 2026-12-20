@@ -299,7 +299,7 @@ struct MyView: View {
         if updates.hasPendingUpdate, let manifest = updates.manifest {
             return "发现新版本 v\(manifest.version) · 版本与许可"
         }
-        return "红果独立版 v\(appShortVersion) · 检查更新"
+        return "有个果 v\(appShortVersion) · 检查更新"
     }
 
     @ViewBuilder
@@ -517,7 +517,7 @@ struct AboutView: View {
                         .background(Color(hex: 0xFFF9F6), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("红果独立版")
+                        Text("有个果")
                             .font(.title3.bold())
                         Text("iOS \(appVersionText)")
                             .font(.subheadline)
@@ -625,7 +625,7 @@ struct AboutView: View {
             } header: {
                 Text("开源与许可")
             } footer: {
-                Text("本项目基于红果独立版 Android 移植，分发版本须保留开源许可与对应源码。离线剧集独立于播放缓存，卸载会移除下载，未登录时的本地记录在卸载后移除。")
+                Text("本项目基于有个果 Android 移植，分发版本须保留开源许可与对应源码。离线剧集独立于播放缓存，卸载会移除下载，未登录时的本地记录在卸载后移除。")
             }
         }
         .scrollContentBackground(.hidden)

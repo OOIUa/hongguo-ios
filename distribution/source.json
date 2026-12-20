@@ -1,12 +1,12 @@
 {
-  "name": "红果独立版",
+  "name": "有个果",
   "message": "软件开源地址：https://github.com/OOIUa/hongguo-ios，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装",
   "identifier": "ooiua.hongguo-ios.source",
   "sourceURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json",
   "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2/distribution/icon.png",
   "apps": [
     {
-      "name": "红果独立版（测试版 v0.2.3-beta.1）",
+      "name": "有个果（测试版 v0.2.3-beta.1）",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
       "version": "0.2.3-beta.1",
@@ -23,7 +23,7 @@
       "sha256": "f0f100a9225128295ef25a4f5918b2f90e80196b05890a2592b97a1b30e1e818"
     },
     {
-      "name": "红果独立版",
+      "name": "有个果",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
       "version": "0.2.2",
