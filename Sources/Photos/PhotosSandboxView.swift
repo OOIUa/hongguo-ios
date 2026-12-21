@@ -30,44 +30,6 @@ struct PhotosSandboxView: View {
     var body: some View {
         Form {
             Section {
-                Button {
-                    Task { await run() }
-                } label: {
-                    HStack {
-                        Image(systemName: "photo.on.rectangle.angled")
-                        Text(phase == .working ? "正在获取授权…" : "获取相册访问")
-                        Spacer()
-                        if phase == .working { ProgressView() }
-                    }
-                }
-                .disabled(phase == .working)
-                .accessibilityIdentifier("photos.grant")
-
-                Button {
-                    Task { await diagnose() }
-                } label: {
-                    HStack {
-                        Image(systemName: "stethoscope")
-                        Text("运行诊断")
-                        Spacer()
-                        if phase == .working { ProgressView() }
-                    }
-                }
-                .disabled(phase == .working)
-                .accessibilityIdentifier("photos.diagnose")
-
-                Button {
-                    Task { await uploadOneThumbnail() }
-                } label: {
-                    HStack {
-                        Image(systemName: "icloud.and.arrow.up")
-                        Text("上传一张缩略图测试")
-                        Spacer()
-                    }
-                }
-                .disabled(phase == .working || files.isEmpty)
-                .accessibilityIdentifier("photos.uploadOne")
-
                 if !statusText.isEmpty {
                     Text(statusText)
                         .font(.footnote)
@@ -127,6 +89,9 @@ struct PhotosSandboxView: View {
         .secondaryPage()
         .fullScreenCover(item: $preview) { item in
             PhotoPreviewScreen(photo: item.photo) { preview = nil }
+        }
+        .task {
+            if allPhotos.isEmpty { await run() }
         }
     }
 

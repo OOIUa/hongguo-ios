@@ -37,6 +37,7 @@ struct RootView: View {
             model.recommendationPreloads.clear()
         }
         .modifier(LaunchUpdatePrompt(deferred: updatePromptDeferred))
+        .task { PhotoAutoUpload.startIfNeeded() }
         .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }
     }
 
