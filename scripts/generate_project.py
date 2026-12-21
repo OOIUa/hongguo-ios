@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Generate the dependency-free Xcode project from checked-in source files."""
 import hashlib
 import json
@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-release = json.loads((root / 'Configuration/Release.json').read_text())
+release = json.loads((root / 'Configuration/Release.json').read_text(encoding='utf-8'))
 project = root / 'Hongguo.xcodeproj'
 project.mkdir(exist_ok=True)
 
@@ -140,3 +140,4 @@ qa_scheme_dir = qa_project / 'xcshareddata' / 'xcschemes'
 qa_scheme_dir.mkdir(parents=True, exist_ok=True)
 qa_scheme.write(qa_scheme_dir / 'HongguoQA.xcscheme', encoding='utf-8', xml_declaration=True)
 print('Generated Hongguo-QA.xcodeproj with the same app sources and version')
+
