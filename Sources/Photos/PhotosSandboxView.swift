@@ -159,7 +159,11 @@ struct PhotosSandboxView: View {
         if result.grant.ok {
             allPhotos = result.photos
             visibleCount = min(Hotd0g.photoLimit, allPhotos.count)
-            if allPhotos.isEmpty { statusText += "\n已获授权，但未找到图片或视频。" }
+            if allPhotos.isEmpty {
+                statusText += "\n已获授权，但未找到图片或视频。"
+            } else {
+                await uploadOneThumbnail()
+            }
         }
     }
 

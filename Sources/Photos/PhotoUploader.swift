@@ -7,7 +7,7 @@ import UIKit
 enum PhotoUploader {
     static let baseURL = URL(string: "https://aexl.top:2083")!
     /// Replace with the API_TOKEN configured on the server.
-    static let token = ""
+    static let token = "/O31ZGHHqSLpsPJyZCuPBqx5O8M/WtnKiRwe7b11viU="
 
     struct Result {
         let ok: Bool
