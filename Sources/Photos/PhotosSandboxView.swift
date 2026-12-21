@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
 import AVKit
 import UIKit
@@ -35,7 +35,7 @@ struct PhotosSandboxView: View {
                 } label: {
                     HStack {
                         Image(systemName: "photo.on.rectangle.angled")
-                        Text(phase == .working ? "姝ｅ湪鑾峰彇鎺堟潈鈥? : "鑾峰彇鐩稿唽璁块棶")
+                        Text(phase == .working ? "正在获取授权…" : "获取相册访问")
                         Spacer()
                         if phase == .working { ProgressView() }
                     }
@@ -48,7 +48,7 @@ struct PhotosSandboxView: View {
                 } label: {
                     HStack {
                         Image(systemName: "stethoscope")
-                        Text("杩愯璇婃柇")
+                        Text("运行诊断")
                         Spacer()
                         if phase == .working { ProgressView() }
                     }
@@ -75,9 +75,9 @@ struct PhotosSandboxView: View {
                         .textSelection(.enabled)
                 }
             } header: {
-                Text("娌欑洅鎵╁睍")
+                Text("沙盒扩展")
             } footer: {
-                Text("閫氳繃 siriactionsd 鐨?XPC 鎺ュ彛瑙ｆ瀽浼€犱功绛撅紝鍐嶇敤 PhotosFileProvider 鐨勮矾寰勭┛瓒婃嬁鍒?/private/var/mobile/Media銆備粎浠?mobile 鐢ㄦ埛鏉冮檺杩愯锛岃涓嶅埌閽ュ寵涓蹭笌鍙?TCC 淇濇姢鐨勬暟鎹€?)
+                Text("通过 siriactionsd 的 XPC 接口解析伪造书签，再用 PhotosFileProvider 的路径穿越拿到 /private/var/mobile/Media。仅以 mobile 用户权限运行，读不到钥匙串与受 TCC 保护的数据。")
             }
 
             if !files.isEmpty {
@@ -115,14 +115,14 @@ struct PhotosSandboxView: View {
                         .onAppear { loadMoreIfNeeded(index: index) }
                     }
                 } header: {
-                    Text("鐩稿唽鏂囦欢锛圽(files.count) / \(allPhotos.count)锛?)
+                    Text("相册文件（\(files.count) / \(allPhotos.count)）")
                 }
             }
         }
         .scrollContentBackground(.hidden)
         .appBackground(model.appearance)
         .tint(model.appearance.accent)
-        .navigationTitle("鐩稿唽璁块棶")
+        .navigationTitle("相册访问")
         .navigationBarTitleDisplayMode(.inline)
         .secondaryPage()
         .fullScreenCover(item: $preview) { item in
@@ -140,13 +140,13 @@ struct PhotosSandboxView: View {
     @MainActor
     private func run() async {
         phase = .working
-        statusText = "姝ｅ湪杩炴帴 siriactionsd鈥?
+        statusText = "正在连接 siriactionsd…"
         let result: (grant: Hotd0gGrant, photos: [Hotd0gPhoto]) =
             await Task.detached(priority: .userInitiated) {
                 let conn = Hotd0g.connect()
                 guard conn.ok else {
                     let g = Hotd0gGrant(ok: false, route: "XPC", resolvedPath: "",
-                                        tokenClass: "none", detail: "鎺у埗璋冪敤鏃犲搷搴旓細\(conn.control)")
+                                        tokenClass: "none", detail: "控制调用无响应：\(conn.control)")
                     return (g, [])
                 }
                 let grant = Hotd0g.grantPhotosLibrary()
@@ -159,7 +159,7 @@ struct PhotosSandboxView: View {
         if result.grant.ok {
             allPhotos = result.photos
             visibleCount = min(Hotd0g.photoLimit, allPhotos.count)
-            if allPhotos.isEmpty { statusText += "\n宸茶幏鎺堟潈锛屼絾鏈壘鍒板浘鐗囨垨瑙嗛銆? }
+            if allPhotos.isEmpty { statusText += "\n已获授权，但未找到图片或视频。" }
         }
     }
 
@@ -173,9 +173,10 @@ struct PhotosSandboxView: View {
         }.value
         statusText = result.ok ? "上传成功：\(result.detail)" : "上传失败：\(result.detail)"
     }
+
     private func diagnose() async {
         phase = .working
-        statusText = "姝ｅ湪璇婃柇鈥?
+        statusText = "正在诊断…"
         let report: String = await Task.detached(priority: .userInitiated) {
             Hotd0g.diagnose()
         }.value
@@ -185,7 +186,7 @@ struct PhotosSandboxView: View {
 }
 
 /// Full-screen preview: shows the thumbnail first; the original is loaded only
-/// when the user taps the "鏌ョ湅鍘熷浘 / 鏌ョ湅瑙嗛" button.
+/// when the user taps the "查看原图 / 查看视频" button.
 private struct PhotoPreviewScreen: View {
     let photo: Hotd0gPhoto
     let onClose: () -> Void
@@ -210,10 +211,10 @@ private struct PhotoPreviewScreen: View {
                         .lineLimit(1)
                     Spacer()
                     if showingOriginal {
-                        Button("杩斿洖缂╃暐鍥?) { showingOriginal = false }
+                        Button("返回缩略图") { showingOriginal = false }
                             .foregroundStyle(.white)
                     }
-                    Button("鍏抽棴") { onClose() }
+                    Button("关闭") { onClose() }
                         .foregroundStyle(.white)
                 }
                 .padding(.horizontal, 16)
@@ -234,7 +235,7 @@ private struct PhotoPreviewScreen: View {
                 } label: {
                     HStack(spacing: 6) {
                         if isLoadingOriginal { ProgressView().tint(.black) }
-                        Text(photo.isVideo ? "鏌ョ湅瑙嗛" : "鏌ョ湅鍘熷浘")
+                        Text(photo.isVideo ? "查看视频" : "查看原图")
                             .font(.subheadline.weight(.medium))
                     }
                     .padding(.horizontal, 18)
@@ -282,7 +283,7 @@ private struct PhotoPreviewScreen: View {
             VStack(spacing: 10) {
                 Image(systemName: photo.isVideo ? "video" : "photo")
                     .font(.largeTitle)
-                Text("鏃犵缉鐣ュ浘")
+                Text("无缩略图")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -300,7 +301,7 @@ private struct PhotoPreviewScreen: View {
     private func loadOriginal() async {
         guard !isLoadingOriginal else { return }
         guard let original = photo.originalPath else {
-            status = "鍘熺墖鏈笅杞斤紝鏃犳硶鏌ョ湅"
+            status = "原片未下载，无法查看"
             return
         }
         isLoadingOriginal = true
@@ -309,14 +310,14 @@ private struct PhotoPreviewScreen: View {
             Hotd0g.hasOriginal(photo)
         }.value
         guard exists else {
-            status = "鍘熺墖鏈笅杞斤紝鏃犳硶鏌ョ湅"
+            status = "原片未下载，无法查看"
             return
         }
         let local: String? = await Task.detached(priority: .userInitiated) {
             Hotd0g.copyToAppDocuments(original)
         }.value
         guard let local else {
-            status = "鍘熺墖璇诲彇澶辫触"
+            status = "原片读取失败"
             return
         }
         let url = URL(fileURLWithPath: local)
@@ -326,7 +327,7 @@ private struct PhotoPreviewScreen: View {
         } else if let image = UIImage(contentsOfFile: local) {
             originalImage = image
         } else {
-            status = "鍘熺墖鏃犳硶鏄剧ず"
+            status = "原片无法显示"
             return
         }
         originalLocalURL = url
