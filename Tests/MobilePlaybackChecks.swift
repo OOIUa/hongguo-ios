@@ -7,6 +7,7 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     try await checkBatchVideoTab(resources: root.appendingPathComponent("Sources/Networking"))
     context.evaluateScript(try String(contentsOf: root.appendingPathComponent("Sources/Networking/PlayerSignV5.js"), encoding: .utf8))
     precondition(context.exception == nil, "v5 runtime initialization")
+    precondition(context.evaluateScript("CLEAN_DEVICE_FLAGS.toString('hex')")?.toString() == "0000000000000000", "v5 medusa flags must be zeroed")
     for kind in ["carrier", "f13"] {
         let rows = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/signing-v5-\(kind).json"))) as! [[String: Any]]
         for row in rows {

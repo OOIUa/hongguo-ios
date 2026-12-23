@@ -42,10 +42,12 @@ function heliosV5(khronos) {
 
 
 // medusa 信封按官方 v04.10.03 形态补全（2026-11-24，同步自 hongguo-android c0821c6）。
-// 此前 deviceInfo 只有 16 个字段、env 只有 4 个字段、flags 全零、缺 f16 secToken；
+// 此前 deviceInfo 只有 16 个字段、env 只有 4 个字段、缺 f16 secToken；
 // 上游把这种「设备画像不完整」的信封当作低质量设备，回 HTTP 200 + 0 字节。
 // 官方形态：38 个 deviceInfo 字段（含进程启动/当前时间戳、机型与品牌重复分量、6 个 0 值 float）
 // + 9 个 env 字段 + f16 设备令牌 + f15 嵌套常量。
+// 2026-12-16 起上游严格拦截非零 flags（原 4480000000000000 静默回 0 字节），改为全零干净设备标记（对齐 lvguo-core CLEAN_DEVICE_FLAGS）。
+const CLEAN_DEVICE_FLAGS = Buffer.alloc(8);
 function secDeviceToken() {
     // 25 字符设备令牌：前缀 A + 24 字符进程 nonce（18 随机字节的 base64url 恰为 24 字符）。
     const nonce=String(PROCESS_NONCE);
@@ -53,7 +55,7 @@ function secDeviceToken() {
 }
 function medusaV5(url, body, ts, who) {
     const query=sm3(url.split('?')[1]), f13=hashF13V5(query,crypto.createHash('md5').update(body).digest(),le32(ts),ts);
-    const flags=Buffer.from('4480000000000000','hex'), magic=Buffer.from('2d4b4fca49750d433fb5ae2c226dcc56','hex');
+    const flags=CLEAN_DEVICE_FLAGS, magic=Buffer.from('2d4b4fca49750d433fb5ae2c226dcc56','hex');
     const secToken=secDeviceToken(), brand=(who.device_brand||'').trim()||'HONOR', devType=who.device_type||'PGT-AN10';
     const info=proto([[1,1,'sint'],[2,2,'sint'],[3,'8662'],[4,who.device_id],[5,secToken],[6,'!noperm!'],
         [7,-888888,'sint'],[8,-888888,'sint'],[9,3,'sint'],[10,-888888,'sint'],[11,'!notset!'],[12,'Asia/Shanghai,8'],[13,'zh_CN'],[14,4,'sint'],
