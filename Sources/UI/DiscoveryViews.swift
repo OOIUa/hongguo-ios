@@ -153,7 +153,7 @@ struct HomeView: View {
 
     private var lastVisible: Int? { loader.dramas.lastIndex { visibleCards[$0.id] != nil } }
     private var nextClassicCard: Drama? {
-        guard feed == .recommendation, let lastVisible, loader.dramas.indices.contains(lastVisible + 1) else { return nil }
+        guard let lastVisible, loader.dramas.indices.contains(lastVisible + 1) else { return nil }
         return loader.dramas[lastVisible + 1]
     }
 
@@ -537,7 +537,7 @@ private struct ImmersiveFeed: View {
             if let first { onViewed(first) }
             syncPreview()
         }
-        .onChange(of: feed) { _ in closeComments(); preview.resetFeed() }
+        .onChange(of: feed) { _ in closeComments(); preview.resetFeed(); model.recommendationPreloads.clear() }
         .onChange(of: account.historyOwner) { _ in closeComments(); preview.resetFeed(); syncPreview() }
         .onChange(of: model.playbackQuality) { _ in preview.resetFeed(); syncPreview() }
         .onAppear { visible = true; model.feedOnScreen = true; syncPreview(); prefetch() }
@@ -608,7 +608,7 @@ private struct ImmersiveFeed: View {
                                                    height: max(0, size.height - insets.bottom))
         let gestureTopInset = insets.top + Self.topBarControlHeight + Self.topBarTopPadding
         return ImmersivePage(drama: drama, index: index, insets: insets, roomy: size.height >= 640, wide: size.width >= 600,
-                             preview: preview, frames: preview.frames, recommendation: feed == .recommendation,
+                             preview: preview, frames: preview.frames, preloadEnabled: true,
                              gestureTopInset: gestureTopInset, openDetail: openDetail, commentsOpen: commentsOpen, pictureSize: picture,
                              isCurrent: { isCurrentPage(drama) }, openComments: { showComments(drama) })
             .frame(width: size.width, height: size.height)
@@ -708,7 +708,7 @@ private struct ImmersiveFeed: View {
         } else if loader.dramas.indices.contains(index) {
             let drama = loader.dramas[index]
             preview.play(drama, resume: model.watchedEntry(for: drama),
-                         recommendations: feed == .recommendation ? model.recommendationPreloads : nil)
+                         recommendations: model.recommendationPreloads)
         } else {
             preview.stop()
         }
@@ -718,14 +718,14 @@ private struct ImmersiveFeed: View {
     private var isLast: Bool { index >= loader.dramas.count - 1 }
 
     private var nextRecommendation: Drama? {
-        guard feed == .recommendation, visible, !isPaging, !dragging, discussion == nil,
+        guard visible, !isPaging, !dragging, discussion == nil,
               preview.rendered, !preview.failed, loader.dramas.indices.contains(index + 1),
               loader.dramas[index].id == preview.dramaID else { return nil }
         return loader.dramas[index + 1]
     }
 
     private var nearbyIDs: [String] {
-        guard feed == .recommendation, visible, scenePhase == .active, model.playback == nil else { return [] }
+        guard visible, scenePhase == .active, model.playback == nil else { return [] }
         let center = index
         return [center, center - 1, center + 1, center - 2, center + 2].compactMap {
             loader.dramas.indices.contains($0) ? loader.dramas[$0].id : nil
@@ -969,7 +969,7 @@ private struct ImmersivePage: View {
     let wide: Bool
     @ObservedObject var preview: FeedPreview
     @ObservedObject var frames: RecentFeedFrames
-    let recommendation: Bool
+    let preloadEnabled: Bool
     let gestureTopInset: CGFloat
     let openDetail: (() -> Void)?
     let commentsOpen: Bool
@@ -985,7 +985,7 @@ private struct ImmersivePage: View {
     private var picture: some View {
         Color.black.overlay {
             if !active || !preview.rendered {
-                if recommendation, let still = frames.find(drama, history: watchedEntry,
+                if preloadEnabled, let still = frames.find(drama, history: watchedEntry,
                                                              playingEpisodeID: active ? preview.episodeID : nil,
                                                              owner: account.historyOwner, quality: model.playbackQuality) {
                     let size = still.presentationSize
@@ -1035,7 +1035,7 @@ private struct ImmersivePage: View {
                 // Leave the channel bar above the preview's UIKit tap and hold recognizers.
                 if preview.failed {
                     FeedGestureView(tap: {
-                        preview.play(drama, resume: watchedEntry, recommendations: recommendation ? model.recommendationPreloads : nil)
+                        preview.play(drama, resume: watchedEntry, recommendations: preloadEnabled ? model.recommendationPreloads : nil)
                     }, holdBegan: {}, holdEnded: {})
                         .padding(.top, gestureTopInset)
                 } else if preview.player != nil {
