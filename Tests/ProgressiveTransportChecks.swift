@@ -91,6 +91,15 @@ private func mirrorTransportChecks() async throws {
         let denied = session()
         MirrorProbe.status = status; MirrorProbe.backoff = status == 503
         do { _ = try await denied.read(0..<16); throw NSError(domain: "IgnoredRefusal", code: status) }
+        catch MediaError.requestRefused {}
+        do { _ = try await denied.read(0..<16); throw NSError(domain: "ForgotRefusal", code: status) }
+        catch MediaError.requestRefused {}
+        precondition(MirrorProbe.hosts == [primary.host!])
+    }
+    for status in [404, 408, 410] {
+        let stale = session()
+        MirrorProbe.status = status
+        do { _ = try await stale.read(0..<16); throw NSError(domain: "StaleMedia", code: status) }
         catch MediaError.unavailable {}
         precondition(MirrorProbe.hosts == [primary.host!])
     }

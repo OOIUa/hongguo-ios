@@ -898,7 +898,18 @@ struct PlayerScreen: View {
     }
 
     private func errorPanel(_ message: String) -> some View {
-        VStack(spacing: 16) { Image(systemName: "exclamationmark.circle").font(.largeTitle); Text(message).font(.subheadline).multilineTextAlignment(.center).lineLimit(5); HStack(spacing: 15) { Button("重试", action: session.retry).buttonStyle(.borderedProminent).tint(Color(hex: 0xC94426)); Button("选择其他集") { episodesVisible = true }.buttonStyle(.bordered) } }.padding(25).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.circle").font(.largeTitle)
+            Text(message).font(.subheadline).multilineTextAlignment(.center).lineLimit(5)
+            HStack(spacing: 15) {
+                Button(session.retrySeconds.map { "重试（\($0) 秒）" } ?? "重试", action: session.retry)
+                    .monospacedDigit().buttonStyle(.borderedProminent).tint(Color(hex: 0xC94426))
+                Button("选择其他集") { session.pause(); episodesVisible = true }.buttonStyle(.bordered)
+            }
+            if session.retrySeconds != nil {
+                Button("取消自动重试", action: session.pause).font(.footnote)
+            }
+        }.padding(25).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
     }
 
     private var portraitBottomBar: some View {

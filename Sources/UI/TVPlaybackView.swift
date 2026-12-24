@@ -23,6 +23,7 @@ import SwiftUI
     @Published var status = ""
     @Published var scanning = false
     @Published var busy = false
+    @Published private(set) var retrying = false
     @Published var playing = false
     @Published var seconds: Double
     @Published var length: Double
@@ -99,6 +100,28 @@ import SwiftUI
         }
     }
 
+    // Only retry source preparation, before any receiver command has been sent.
+    private func prepareServer(for target: DLNADevice, detail: DramaDetail, episode: Int) async throws -> TVMediaServer {
+        var attempt = 0
+        let owner = AccountService.shared.playbackToken
+        while true {
+            session.sleepTimer.refresh()
+            try Task.checkCancellation()
+            guard owner == AccountService.shared.playbackToken else { throw CancellationError() }
+            status = "正在准备投屏…"
+            do {
+                return try await TVMediaServer.make(for: target, drama: detail.drama, episode: detail.episodes[episode],
+                                                    quality: session.app.playbackQuality, offline: session.offlineOnly)
+            } catch {
+                guard !session.offlineOnly, let delay = PlaybackRetry.delay(for: error, attempt: attempt) else { throw error }
+                retrying = true
+                defer { retrying = false }
+                try await PlaybackRetry.countdown(delay) { status = "视频暂时不可用，\($0) 秒后自动重试" }
+                attempt += 1
+            }
+        }
+    }
+
     func connect(_ target: DLNADevice, episode: Int) {
         guard !busy, session.detail.episodes.indices.contains(episode),
               let local = DLNADevice.route(to: target.ip) else { status = "请将手机和电视连接到同一局域网。"; return }
@@ -118,8 +141,7 @@ import SwiftUI
         command = Task {
             var pending: TVMediaServer?
             do {
-                let next = try await TVMediaServer.make(for: target, drama: detail.drama, episode: detail.episodes[episode],
-                                                        quality: session.app.playbackQuality, offline: session.offlineOnly)
+                let next = try await prepareServer(for: target, detail: detail, episode: episode)
                 pending = next
                 let uri = try await next.start(local: local)
                 try Task.checkCancellation()
@@ -187,6 +209,7 @@ import SwiftUI
                         let ended = length > 0 && max(seconds, reported ?? 0) >= length - 3
                         let timedOut = ended && session.sleepTimer.consumeEpisodeEnded()
                         if !timedOut, session.app.autoNext, ended, index + 1 < session.detail.episodes.count {
+                            playing = false
                             connect(device, episode: index + 1)
                         } else {
                             finish(resume: false)
@@ -284,6 +307,9 @@ struct TVPlaybackView: View {
                     HStack {
                         if control.busy || control.scanning { ProgressView() }
                         Text(control.status).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    if control.retrying {
+                        Button("取消自动重试") { control.finish(resume: false); dismiss() }
                     }
                 }
                 if let tv = control.selected {

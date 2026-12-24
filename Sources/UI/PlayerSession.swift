@@ -10,6 +10,35 @@ extension Notification.Name {
     static let hongguoPlaybackSeekCompleted = Notification.Name("HongguoPlaybackSeekCompleted")
 }
 
+/// Refresh the source only for transient failures. Never repeat a refusal, a cancelled request,
+/// a local file error or an unsupported format.
+enum PlaybackRetry {
+    static func delay(for error: Error?, attempt: Int) -> Int? {
+        let delays = [3, 6, 12]
+        guard delays.indices.contains(attempt), let error else { return nil }
+        switch error {
+        case MediaError.transport, MediaError.temporaryCDNFailure, MediaError.unavailable:
+            return delays[attempt]
+        case let url as URLError where [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                                      .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(url.code):
+            return delays[attempt]
+        case let av as AVError where [.airPlayReceiverTemporarilyUnavailable, .decoderTemporarilyUnavailable].contains(av.code):
+            return delays[attempt]
+        default:
+            return nil
+        }
+    }
+
+    @MainActor static func countdown(_ seconds: Int, tick: (Int) -> Void) async throws {
+        for left in stride(from: seconds, through: 1, by: -1) {
+            try Task.checkCancellation()
+            tick(left)
+            try await Task.sleep(for: .seconds(1))
+        }
+        try Task.checkCancellation()
+    }
+}
+
 @MainActor
 struct FeedPlaybackMedia {
     let player: AVQueuePlayer
@@ -78,6 +107,9 @@ final class PlayerSession: ObservableObject {
     @Published private(set) var stage = ""
     @Published private(set) var progress: Double = 0
     @Published private(set) var error: String?
+    @Published private(set) var retrySeconds: Int?
+    private var retryAttempt = 0
+    private var retryTask: Task<Void, Never>?
     @Published private(set) var isPlaying = false
     @Published private(set) var buffering = false
     @Published private(set) var position: Double = 0
@@ -222,8 +254,11 @@ final class PlayerSession: ObservableObject {
         }
     }
 
-    func load(index target: Int, startAt: Double? = nil, autoPlay: Bool = true, seamless: Bool = false, checkQualityFallback: String? = nil) {
+    func load(index target: Int, startAt: Double? = nil, autoPlay: Bool = true, seamless: Bool = false,
+              checkQualityFallback: String? = nil, retryAttempt: Int = 0) {
         guard detail.episodes.indices.contains(target), !stopped else { return }
+        cancelAutomaticRetry()
+        self.retryAttempt = retryAttempt
         WatchTimeTracker.shared.update(watchToken, playing: false)
         saveProgress(flush: true)
         requestTask?.cancel()
@@ -386,6 +421,7 @@ final class PlayerSession: ObservableObject {
                 self.seamlessTransition = false; self.buffering = false
                 self.preparing = false; self.stage = "准备失败"
                 self.error = error is CancellationError ? "播放准备已中断，请重试。" : friendlyError(error)
+                self.scheduleRetry(for: error)
             }
         }
     }
@@ -415,7 +451,7 @@ final class PlayerSession: ObservableObject {
         periodic = next.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let item = self.activeItem, item === self.queuePlayer?.currentItem,
-                      !self.preparing, !self.initialSeekPending else { return }
+                      !self.preparing, !self.initialSeekPending, !self.finished, self.error == nil else { return }
                 let now = item.currentTime().seconds
                 if now.isFinite, self.latestSeekTicket == nil { self.position = max(0, now) }
                 let total = self.queuePlayer?.currentItem?.duration.seconds ?? 0
@@ -533,9 +569,7 @@ final class PlayerSession: ObservableObject {
                     guard let self, self.playID == ticket else { return }
                     defer { self.refreshWatchTime() }
                     if status == .failed {
-                        self.seamlessTransition = false
-                        self.error = "视频播放失败，请重试或选择其他集。"
-                        self.buffering = false; self.isPlaying = false
+                        self.itemFailed("视频播放失败，请重试或选择其他集。", failure: item.error)
                         return
                     }
                     if length.isFinite && length > 0 { self.duration = length }
@@ -559,12 +593,11 @@ final class PlayerSession: ObservableObject {
                     self.ended()
                 }
             },
-            NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
+                let failure = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 Task { @MainActor in
                     guard let self, self.playID == ticket else { return }
-                    self.seamlessTransition = false
-                    self.error = "视频播放中断，请重试或选择其他集。"
-                    self.pause()
+                    self.itemFailed("视频播放中断，请重试或选择其他集。", failure: failure ?? self.activeItem?.error)
                 }
             },
         ]
@@ -586,11 +619,14 @@ final class PlayerSession: ObservableObject {
     }
 
     func toggle() {
-        if finished { load(index: index, startAt: 0, autoPlay: true, seamless: true) }
+        if error != nil { retry() }
+        else if finished { load(index: index, startAt: 0, autoPlay: true, seamless: true) }
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
         else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: playbackRate) }
     }
     func pause() {
+        cancelAutomaticRetry()
+        resumeAfterGesture = false
         endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false
         WatchTimeTracker.shared.update(watchToken, playing: false)
         saveProgress(flush: true); updateNowPlayingInfo()
@@ -703,10 +739,13 @@ final class PlayerSession: ObservableObject {
     /// Manual buttons, swipe and the episode sheet switch through here, sliding like a user swipe when a screen is attached.
     func go(to target: Int) {
         guard detail.episodes.indices.contains(target), target != index, !stopped else { return }
+        cancelAutomaticRetry()
         if let onSlide { onSlide(target) } else { load(index: target, startAt: 0) }
     }
     /// A page drag or slide pauses the picture without changing the user's pause intent; coming back to the same episode resumes it.
     func holdForGesture() {
+        if finished { requestTask?.cancel() }
+        cancelAutomaticRetry()
         endHold()
         if !resumeAfterGesture { resumeAfterGesture = isPlaying || (player?.rate ?? 0) > 0 }
         player?.pause()
@@ -718,6 +757,47 @@ final class PlayerSession: ObservableObject {
         endMessage = nil; player.playImmediately(atRate: playbackRate)
         refreshWatchTime()
     }
+    private func itemFailed(_ message: String, failure: Error?) {
+        guard !stopped, !finished, retryTask == nil else { return }
+        // The system PiP controls can pause AVPlayer directly, without calling pause() here.
+        let pausedInPiP = pictureInPicture && rendered && !isPlaying && !buffering && player?.timeControlStatus == .paused
+        seamlessTransition = false
+        error = message
+        buffering = false
+        if currentStream != nil, !pausedInPiP { scheduleRetry(for: failure) }
+        if retryTask == nil { pause() }
+    }
+
+    private func cancelAutomaticRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        if retrySeconds != nil { retrySeconds = nil }
+    }
+
+    private func scheduleRetry(for failure: Error?) {
+        guard desiredAutoPlay, !stopped, !finished, !offlineOnly, retryTask == nil,
+              let delay = PlaybackRetry.delay(for: failure, attempt: retryAttempt) else { return }
+        let ticket = playID
+        player?.pause()
+        isPlaying = false
+        refreshWatchTime()
+        updateNowPlayingInfo()
+        retryTask = Task { [weak self] in
+            do {
+                try await PlaybackRetry.countdown(delay) { self?.retrySeconds = $0 }
+            } catch { return }
+            guard let self, self.playID == ticket else { return }
+            self.retryTask = nil
+            self.retrySeconds = nil
+            self.sleepTimer.refresh()
+            guard self.desiredAutoPlay, !self.stopped, !self.finished, self.error != nil,
+                  self.accountToken == AccountService.shared.playbackToken,
+                  self.historyOwner == AccountService.shared.historyOwner else { return }
+            self.load(index: self.index, startAt: self.position, seamless: self.pictureInPicture,
+                      retryAttempt: self.retryAttempt + 1)
+        }
+    }
+
     func retry() { load(index: index, startAt: finished ? 0 : position, autoPlay: true, seamless: false) }
     func suspend() {
         // AVQueuePlayer may advance before the observation arrives on the main actor.
@@ -778,6 +858,8 @@ final class PlayerSession: ObservableObject {
         guard !stopped, let qp = queuePlayer, let nextItem = queuedItem, qp.currentItem === nextItem,
               index + 1 < detail.episodes.count,
               warmEpisodeID == detail.episodes[index + 1].id else { return }
+        cancelAutomaticRetry()
+        retryAttempt = 0
         recordEpisodeCompletion()
         endHold()
         let nextURL = warmDownload ?? warmURL, stream = warmStream, ticket = warmStreamTicket ?? UUID(), quality = warmQuality
@@ -1167,6 +1249,7 @@ final class PlayerSession: ObservableObject {
 
     func stop() {
         guard !stopped else { return }
+        cancelAutomaticRetry()
         WatchTimeTracker.shared.close(watchToken)
         watchToken = nil
         endHold()

@@ -16,7 +16,7 @@ actor MediaRangeSession {
     private var total: Int?
     private var origin = 0
     private var digests: [String: Data] = [:]
-    private var stopped = false
+    private var terminalError: MediaError?
 
     init(url: URL, backups: [URL] = [], configuration: URLSessionConfiguration? = nil) {
         self.urls = [url] + backups.filter(MediaRangeHTTP.allowed).prefix(2)
@@ -28,14 +28,15 @@ actor MediaRangeSession {
         var delay: UInt64 = 400_000_000
         for attempt in 1...max(1, attempts) {
             try Task.checkCancellation()
-            guard !stopped else { throw MediaError.unavailable }
+            if let terminalError { throw terminalError }
             let reply: MediaRangeReply
             do {
                 reply = try await MediaRangeHTTP.fetch(urls[index], range: range, configuration: configuration)
-            } catch MediaError.unavailable {
-                stopped = true
-                throw MediaError.unavailable
             } catch let error as MediaError {
+                if error == .unavailable || error == .requestRefused {
+                    terminalError = error
+                    throw error
+                }
                 guard attempt < attempts, [.transport, .invalidMedia, .temporaryCDNFailure].contains(error) else { throw error }
                 if error == .temporaryCDNFailure && urls.count > 1 && (total == nil || !digests.isEmpty) {
                     index = (index + 1) % urls.count
@@ -45,7 +46,7 @@ actor MediaRangeSession {
                 continue
             }
             try Task.checkCancellation()
-            guard !stopped else { throw MediaError.unavailable }
+            if let terminalError { throw terminalError }
             if let total {
                 guard reply.total == total else { throw MediaError.invalidMedia }
                 if urls.count > 1 && (index != origin || (!digests.isEmpty && !reply.representationDigests.isEmpty)) {
@@ -133,7 +134,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         guard response.value(forHTTPHeaderField: "Retry-After") == nil,
               let url = request.url, Self.allowedAfterRedirect(url) else {
-            failure = MediaError.unavailable; completionHandler(nil); return
+            failure = MediaError.requestRefused; completionHandler(nil); return
         }
         var safe = request; safe.httpShouldHandleCookies = false
         safe.setValue(nil, forHTTPHeaderField: "Cookie"); safe.setValue(nil, forHTTPHeaderField: "Authorization")
@@ -144,9 +145,14 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard failure == nil else { completionHandler(.cancel); return }
         guard let http = response as? HTTPURLResponse, let address = http.url, Self.allowedAfterRedirect(address) else {
-            failure = MediaError.unavailable; completionHandler(.cancel); return
+            failure = MediaError.requestRefused; completionHandler(.cancel); return
         }
-        if http.value(forHTTPHeaderField: "Retry-After") != nil || (400..<500).contains(http.statusCode) {
+        // A stale link can be refreshed by the player. Never retry a refusal or rate limit.
+        if http.value(forHTTPHeaderField: "Retry-After") != nil ||
+            ((400..<500).contains(http.statusCode) && ![404, 408, 410].contains(http.statusCode)) {
+            failure = MediaError.requestRefused; completionHandler(.cancel); return
+        }
+        if [404, 408, 410].contains(http.statusCode) {
             failure = MediaError.unavailable; completionHandler(.cancel); return
         }
         if [500, 502, 503, 504].contains(http.statusCode) {

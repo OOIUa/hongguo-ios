@@ -49,6 +49,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     var previewDetail: DramaDetail?
     var requests = [String]()
     var cancelledID: String?
+    var failures = [Error]()
     var trackDelay: Duration?
     func detail(drama: Drama) throws -> DramaDetail {
         guard let previewDetail, previewDetail.drama.id == drama.id else { throw HGError.message("Missing test drama") }
@@ -56,6 +57,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     }
     func track(episodeID: String, seriesID: String, quality: String) async throws -> VideoTrack {
         requests.append(episodeID)
+        if !failures.isEmpty { throw failures.removeFirst() }
         if let trackDelay { try await Task.sleep(for: trackDelay) }
         if episodeID == cancelledID { throw CancellationError() }
         return VideoTrack(url: movie, spadeA: "", encrypted: false, definition: quality)
@@ -336,6 +338,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         print("PASS missing queue advancement, disabling preloading and cancelled source request")
 
         DramaAPI.shared.cancelledID = nil
+        try await verifyPlaybackRetryAndTimer(detail: detail, root: root.appendingPathComponent("retry-timer"))
+        print("PASS timed retry, denial and cancellation, persistent timer and sleep priority over a queued next item")
         try await verifyWatchTime(detail: detail, root: root.appendingPathComponent("watch-time"))
         print("PASS timed preview at 2x, full player handoff, scrubbing, background audio and PiP")
         try await verifyFeedPlaybackHandoff(detail: detail, root: root.appendingPathComponent("feed"), movie: movie)
@@ -358,6 +362,93 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         print("PASS landscape gesture rules, settings persistence and system status helpers")
         verifyPortraitEpisodeDirection()
         print("PASS portrait episode swipe distance, direction and flick thresholds")
+    }
+
+    private static func verifyPlaybackRetryAndTimer(detail: DramaDetail, root: URL) async throws {
+        let api = DramaAPI.shared
+        let app = AppModel(root: root)
+        app.preloadNext = false
+        let transient: [Error] = [MediaError.unavailable, MediaError.transport, MediaError.temporaryCDNFailure,
+                                  URLError(.timedOut), URLError(.networkConnectionLost)]
+        for failure in transient {
+            precondition((0...3).map { PlaybackRetry.delay(for: failure, attempt: $0) } == [3, 6, 12, nil])
+        }
+        let terminal: [Error] = [MediaError.requestRefused, MediaError.invalidMedia, MediaError.unsupported,
+                                 CancellationError(), URLError(.cancelled), DramaAPI.PlaybackRefusal(), PublicEpisodeSource.Failure()]
+        for failure in terminal { precondition(PlaybackRetry.delay(for: failure, attempt: 0) == nil) }
+
+        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        defer { session.stop(); api.failures = [] }
+        api.requests = []
+        session.start()
+        session.surfaceDisplayChanged(true)
+        try await until("timer playback") { session.rendered && session.isPlaying }
+        let player = session.player as! AVQueuePlayer
+        player.isMuted = true
+        session.sleepTimer.setPresetMinutes(15)
+        let deadline = session.sleepTimer.mode
+        api.failures = [MediaError.unavailable]
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("next source temporarily unavailable") { session.index == 1 && session.retrySeconds == 3 }
+        precondition(session.error != nil && api.requests == ["1", "2"])
+        try await until("automatic recovery") { session.isPlaying && session.rendered && session.error == nil }
+        precondition(session.retrySeconds == nil && api.requests == ["1", "2", "2"])
+        precondition(session.player === player && player.isMuted, "Recovery must preserve audio preferences")
+        precondition(session.sleepTimer.mode == deadline && session.sleepTimer.remainingSeconds < 900)
+
+        app.preloadNext = true
+        session.preferencesChanged()
+        try await until("prequeued finale") { player.items().count == 2 }
+        session.sleepTimer.setEndOfEpisode()
+        precondition(player.items().count == 1 && player.actionAtItemEnd == .pause)
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("timer at boundary") { !session.sleepTimer.isActive && session.endMessage?.contains("定时") == true }
+        precondition(session.index == 1 && player.rate == 0 && player.items().count == 1)
+
+        app.preloadNext = false
+        api.failures = [URLError(.timedOut), MediaError.requestRefused]
+        session.load(index: 0, startAt: 1)
+        try await until("retry pending before pause") { session.retrySeconds == 3 }
+        session.pause()
+        precondition(session.retrySeconds == nil && session.error != nil)
+        session.retry()
+        try await until("manual rejection") { session.error != nil && !session.preparing }
+        precondition(session.retrySeconds == nil)
+        api.failures = [MediaError.transport]
+        session.retry()
+        try await until("retry pending before switching") { session.retrySeconds == 3 }
+        session.load(index: 1)
+        try await until("new selection") { session.index == 1 && session.isPlaying && session.rendered }
+        precondition(session.retrySeconds == nil)
+
+        app.autoNext = false
+        session.setPictureInPicture(true)
+        session.surfaceDisplayChanged(false)
+        func interrupt() {
+            NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: player.currentItem,
+                                            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.timedOut)])
+        }
+        player.pause()
+        try await until("system PiP pause") { !session.isPlaying && !session.buffering }
+        interrupt()
+        try await until("failure while PiP is paused") { session.error != nil }
+        precondition(session.retrySeconds == nil && player.rate == 0)
+        session.retry()
+        try await until("explicit PiP recovery") { session.isPlaying && session.rendered }
+        session.sleepTimer.setPresetMinutes(15)
+        interrupt()
+        try await until("retry while PiP is playing") { session.retrySeconds == 3 }
+        session.sleepTimer.refresh(now: Date().addingTimeInterval(901))
+        precondition(!session.sleepTimer.isActive && session.retrySeconds == nil && player.rate == 0)
+        precondition(session.endMessage?.contains("定时") == true)
+        session.setPictureInPicture(false)
+        let beforeStop = api.requests.count
+        api.failures = [MediaError.transport]
+        session.load(index: 0)
+        try await until("retry pending before closing") { session.retrySeconds == 3 }
+        session.stop()
+        precondition(session.retrySeconds == nil && api.requests.count == beforeStop + 1)
+        try await until("all retry resources released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
     }
 
     private static func verifyWatchTime(detail: DramaDetail, root: URL) async throws {
