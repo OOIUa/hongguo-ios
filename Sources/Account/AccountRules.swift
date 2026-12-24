@@ -166,6 +166,32 @@ enum AccountRules {
         return result.enumerated().sorted { $0.element.at != $1.element.at ? $0.element.at > $1.element.at : $0.offset < $1.offset }.map(\.element.id)
     }
 
+    /// Check membership against the complete response, even when the UI only
+    /// keeps 200 recent rows. Otherwise an older favorite may be submitted twice.
+    static func favoriteWindow(_ ids: [String], checking target: String?) -> [String] {
+        let visible = ids.prefix(200)
+        guard let target, !visible.contains(target), ids.contains(target) else { return Array(visible) }
+        return [target] + visible.prefix(199)
+    }
+
+    /// A POST is never retried. Only an acknowledged write with a stale read
+    /// needs a second read. Both closures verify the account before accessing it.
+    @MainActor static func updateFavorite(
+        id: String, add: Bool, read: () async throws -> [Drama],
+        submit: (WriteRequest) async throws -> Void
+    ) async throws -> [Drama] {
+        guard ProtocolJSON.identifier(id) != nil else { throw HGError.message("作品编号无效") }
+        func matches(_ shelf: [Drama]) -> Bool { shelf.contains { $0.id == id } == add }
+        let before = try await read()
+        if matches(before) { return before }
+        try Task.checkCancellation()
+        try await submit(favoriteWrite(id: id, add: add, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000)))
+        let confirmed = try await read()
+        if matches(confirmed) { return confirmed }
+        try await Task.sleep(for: .milliseconds(600))
+        return try await read()
+    }
+
     struct WriteRequest {
         let path: String
         let body: Data

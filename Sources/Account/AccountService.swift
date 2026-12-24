@@ -128,6 +128,7 @@ final class AccountService: ObservableObject {
     private var credentials: AccountCredentials?
     private(set) var profileID = ""
     private var generation = UUID()
+    private var favoriteRevision = UUID()
     private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
     private var pendingProgress = [String:CloudProgressUpload]() {
         didSet { pendingProgressCount = pendingProgress.count }
@@ -370,9 +371,15 @@ final class AccountService: ObservableObject {
         busy = true; let ticket = generation; listErrors = []; message = nil
         defer { if ticket == generation { busy = false } }
         do {
+            let revision = favoriteRevision
+            let checking = pendingFavorites.subtracting(favoriteBusyIDs)
             let result = try await fetchFavorites(candidate)
             guard ticket == generation else { return }
-            favorites = mergingOptimisticFavorites(result); pendingFavorites.removeAll()
+            // A background refresh can finish after a newer write or its readback.
+            if revision == favoriteRevision {
+                favorites = mergingOptimisticFavorites(result)
+                pendingFavorites.subtract(checking)
+            }
         } catch {
             guard ticket == generation else { return }
             if handleExpired(error) { return }
@@ -659,6 +666,7 @@ final class AccountService: ObservableObject {
         guard !pendingFavorites.contains(drama.id) else { await refresh(); return }
         let ticket = generation
         let wasPresent = favorites.contains { $0.id == drama.id }
+        favoriteRevision = UUID()
         favoriteBusyIDs.insert(drama.id)
         favoriteOptimistic[drama.id] = (drama, add)
         favorites = mergingOptimisticFavorites(favorites)
@@ -667,39 +675,31 @@ final class AccountService: ObservableObject {
         var acknowledged = false
         defer {
             if ticket == generation {
+                favoriteRevision = UUID()
                 favoriteBusyIDs.remove(drama.id)
                 favoriteOptimistic.removeValue(forKey: drama.id)
             }
         }
         do {
-            let before = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
-            guard ticket == generation else { return }
-            if before.contains(where: { $0.id == drama.id }) == add {
-                favoriteOptimistic.removeValue(forKey: drama.id)
-                favorites = mergingOptimisticFavorites(before)
-                try persist()
-                message = add ? "已收藏" : "已取消收藏"
-                return
+            let confirmed = try await AccountRules.updateFavorite(id: drama.id, add: add) {
+                guard ticket == generation else { throw CancellationError() }
+                return try await fetchFavoriteShelf(candidate, extraKnown: [drama])
+            } submit: { write in
+                guard ticket == generation else { throw CancellationError() }
+                submitted = true
+                pendingFavorites.insert(drama.id)
+                _ = try await appJSON(candidate, write: write)
+                acknowledged = true
             }
-            let write = try AccountRules.favoriteWrite(id: drama.id, add: add, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000))
-            submitted = true
-            pendingFavorites.insert(drama.id)
-            _ = try await appJSON(candidate, write: write)
-            acknowledged = true
-            var confirmed = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
             guard ticket == generation else { return }
-            if confirmed.contains(where: { $0.id == drama.id }) != add {
-                try? await Task.sleep(for: .milliseconds(600))
-                guard ticket == generation else { return }
-                confirmed = (try? await fetchFavoriteShelf(candidate, extraKnown: [drama])) ?? confirmed
-                guard ticket == generation else { return }
-            }
             favoriteOptimistic.removeValue(forKey: drama.id)
             favorites = mergingOptimisticFavorites(confirmed)
             guard confirmed.contains(where: { $0.id == drama.id }) == add else {
                 throw HGError.message("收藏请求已提交，云端尚未确认。请刷新核对，不要重复提交。")
             }
-            pendingFavorites.remove(drama.id); try persist(); message = add ? "已收藏" : "已取消收藏"
+            pendingFavorites.remove(drama.id)
+            message = add ? "已收藏" : "已取消收藏"
+            do { try persist() } catch { message = "云端已确认，保存本机缓存失败，请刷新片单。" }
         } catch {
             guard ticket == generation else { return }
             favoriteOptimistic.removeValue(forKey: drama.id)
@@ -720,7 +720,10 @@ final class AccountService: ObservableObject {
                     favorites.removeAll { $0.id == drama.id }
                 }
             }
-            if !handleExpired(error) { message = safeMessage(error) }
+            if !handleExpired(error) {
+                message = pendingFavorites.contains(drama.id)
+                    ? "收藏结果尚未确认，请刷新核对，不要重复提交。" : safeMessage(error)
+            }
         }
     }
 
@@ -815,7 +818,7 @@ final class AccountService: ObservableObject {
                 catch is CancellationError { throw CancellationError() }
                 catch { rawRows = [] }
             } else {
-                rawRows = Array(ids.prefix(200)).map { Drama(id: $0, title: "剧集 \($0)", coverURL: "", summary: "", episodeCount: 0) }
+                rawRows = AccountRules.favoriteWindow(ids, checking: extraKnown.first?.id).map { Drama(id: $0, title: "剧集 \($0)", coverURL: "", summary: "", episodeCount: 0) }
             }
         } else {
             rawRows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket)

@@ -2,7 +2,7 @@ import Foundation
 
 @main
 struct AccountRulesSelfTest {
-    static func main() throws {
+    @MainActor static func main() async throws {
         func check(_ value: @autoclosure () -> Bool, _ name: String) throws {
             guard value() else { throw HGError.message("FAIL " + name) }
         }
@@ -34,6 +34,40 @@ struct AccountRulesSelfTest {
                 try check(entry["group_name"] as? String == "" && body["shark_extra"] == nil, "favorite-remove-no-context")
             }
         }
+        let oldFavorite = Drama(id: reservationID, title: "已收藏", coverURL: "", summary: "", episodeCount: 1)
+        let ids = (1...200).map { String($0) } + [reservationID]
+        let window = AccountRules.favoriteWindow(ids, checking: reservationID)
+        try check(window.count == 200 && window.contains(reservationID), "favorite-check-beyond-200")
+        try check(AccountRules.favoriteWindow(ids, checking: nil) == Array(ids.prefix(200)), "favorite-normal-window")
+        for add in [true, false] {
+            let original = add ? [] : [oldFavorite]
+            let expected = add ? [oldFavorite] : []
+            var posts = 0, reads = 0
+            let result = try await AccountRules.updateFavorite(id: reservationID, add: add) {
+                reads += 1
+                return reads < 3 ? original : expected
+            } submit: { write in
+                posts += 1
+                try check(write.gzip && write.path == "/reading/bookapi/bookshelf/video/update/v", "verified-favorite-route")
+            }
+            try check(result == expected && posts == 1 && reads == 3, "stale-read-never-reposts")
+            _ = try await AccountRules.updateFavorite(id: reservationID, add: add, read: { expected }, submit: { _ in posts += 1 })
+            try check(posts == 1, "consistent-shelf-skips-post")
+        }
+        enum MockFailure: Error { case refused101144, lostResponse }
+        for failure in [MockFailure.refused101144, .lostResponse] {
+            var posts = 0
+            do {
+                _ = try await AccountRules.updateFavorite(id: reservationID, add: true, read: { [] }) { _ in
+                    posts += 1
+                    throw failure
+                }
+                throw HGError.message("Unexpected favorite success")
+            } catch let actual as MockFailure {
+                try check(posts == 1 && actual == failure, "refusal-or-network-loss-never-reposts")
+            }
+        }
+        print("PASS favorite preflight, one POST, delayed readback, 101144, network loss and long shelves")
         let calendar = AccountRules.ReservationSource.calendar(tags: ["真人剧", "都市", "甜宠"])
         let cardDrama = Drama(id: reservationID, title: "待播", coverURL: "", summary: "", episodeCount: 0)
         func cancellation(_ source: AccountRules.ReservationSource, itemID: String = reservationID,
