@@ -888,10 +888,16 @@ actor GuessPager {
         try Task.checkCancellation()
 
         if dramas.isEmpty, let catalogue {
-            let reserve = firstPage ? nextSeen.compactMap { fallbackDramas[$0] } : []
-            let page = try await fallbackPage(catalogue, offset: 0, reserve: Array(reserve.prefix(6)))
+            // If the catalogue is empty or offline too, a first-page retry must continue
+            // after these batches instead of starting the same empty round again.
+            if firstPage {
+                cursor = nextCursor
+                if cursor.offset > GuessFeed.maxOffset { cursor.restartServer() }
+            }
             groups = nextGroups
             refreshRecords = nextRecords
+            let reserve = firstPage ? fallbackOrder.compactMap { fallbackDramas[$0] } : []
+            let page = try await fallbackPage(catalogue, offset: 0, reserve: reserve)
             for drama in page.dramas {
                 if let impression = fallbackImpressions[drama.id] { unexposed[drama.id] = impression }
             }
@@ -964,14 +970,19 @@ actor GuessPager {
             offset = page.nextOffset
             if !fresh.isEmpty || !more { break }
         }
-        if fresh.isEmpty { fresh = Array(seen.compactMap { repeats[$0] }.prefix(6)) }
+        if fresh.isEmpty {
+            let oldest = seen.compactMap { repeats[$0] }
+            // A known group can also arrive under a previously unseen series ID.
+            let groupRepeats = reserve.filter { !remembered.contains($0.id) }
+            fresh = Array((oldest + groupRepeats).prefix(6))
+        }
         let ids = fresh.map(\.id)
         if !ids.isEmpty, let history { await history.remember(ids, for: historyKey, channel: channel) }
         try Task.checkCancellation()
         delivered.formUnion(ids)
         seen = RecommendationHistory.normalized(seen + ids)
         batches += 1
-        catalogueOffset = offset
+        if !ids.isEmpty { catalogueOffset = offset }
         return DramaPage(dramas: fresh, hasMore: more && !fresh.isEmpty, nextOffset: batches)
     }
 }

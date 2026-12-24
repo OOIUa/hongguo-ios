@@ -6,6 +6,7 @@ enum HomeChannelChecks {
         try await checkProtocol()
         try await checkHistory()
         try await checkCatalogue()
+        try await checkChannelRefresh()
         print("PASS home feeds: channel requests and cursors, group and series dedupe, visible impressions, cross-launch history, catalogue fallback")
     }
 
@@ -146,5 +147,65 @@ enum HomeChannelChecks {
         }, fetch: { cursor in GuessBatch(dramas:[drama("1")], session:"", cursor:cursor) })
         let fresh = try await redrawn.next()
         precondition(fresh.dramas.map(\.id) == ["3"], "Catalogue freshness beats recycled recommendation cards")
+    }
+
+    private static func checkChannelRefresh() async throws {
+        for channel in [HomeChannel.liveAction, .comic] {
+            // An empty catalogue must not trap every retry in that catalogue.
+            let retry = GuessPager(owner: nil, channel: channel, fallbackOldestOnEmpty: true, catalogue: { _, _ in
+                DramaPage(dramas: [], hasMore: false, nextOffset: 0)
+            }, fetch: { cursor in
+                var next = cursor
+                next.offset += 1
+                next.session = "continuation"
+                return GuessBatch(dramas: cursor.offset >= 3 ? [drama("8")] : [], session: next.session, cursor: next)
+            })
+            let empty = try await retry.next()
+            precondition(empty.dramas.isEmpty && !empty.hasMore)
+            let recovered = try await retry.next()
+            precondition(recovered.dramas.map(\.id) == ["8"], "Empty catalogue swallowed the primary cursor")
+
+            let previous = GuessPager(owner: nil, channel: channel) { cursor in
+                GuessBatch(dramas: [drama("1"), drama("2")], session: "", cursor: cursor,
+                           impressionsBySeriesID: ["1": GuessImpression(groupID: "100", recommendInfo: "")])
+            }
+            _ = try await previous.next()
+            let recycled = GuessPager(owner: nil, channel: channel, previous: previous, pullRefresh: true,
+                                      fallbackOldestOnEmpty: true, catalogue: { _, _ in
+                throw URLError(.timedOut)
+            }, fetch: { cursor in
+                GuessBatch(dramas: [drama("2"), drama("1"), drama("2")], session: "", cursor: cursor)
+            })
+            let replacement = try await recycled.next()
+            precondition(replacement.dramas.map(\.id) == ["1", "2"])
+            precondition(!replacement.hasMore)
+            let grouped = GuessPager(owner: nil, channel: channel, previous: previous, pullRefresh: true,
+                                     fallbackOldestOnEmpty: true, catalogue: { _, _ in
+                DramaPage(dramas: [], hasMore: false, nextOffset: 0)
+            }, fetch: { cursor in
+                GuessBatch(dramas: [drama("3")], session: "", cursor: cursor,
+                           impressionsBySeriesID: ["3": GuessImpression(groupID: "100", recommendInfo: "")])
+            })
+            let sameGroup = try await grouped.next()
+            precondition(sameGroup.dramas.map(\.id) == ["3"], "Group-only duplicates must not empty the first page")
+
+            let rolling = GuessPager(owner: nil, channel: channel, fallbackOldestOnEmpty: true, catalogue: { _, _ in
+                DramaPage(dramas: [], hasMore: false, nextOffset: 0)
+            }, fetch: { cursor in
+                GuessBatch(dramas: (1...9).map { drama(String($0)) }, session: "", cursor: cursor)
+            })
+            _ = try await rolling.next()
+            let more = try await rolling.next()
+            precondition(more.dramas.isEmpty && !more.hasMore, "Never recycle while scrolling")
+            let limited = GuessPager(owner: nil, channel: channel, previous: rolling, pullRefresh: true,
+                                     fallbackOldestOnEmpty: true, catalogue: { _, _ in
+                DramaPage(dramas: [], hasMore: false, nextOffset: 0)
+            }, fetch: { cursor in
+                GuessBatch(dramas: (1...9).reversed().map { drama(String($0)) }, session: "", cursor: cursor)
+            })
+            let oldest = try await limited.next()
+            precondition(oldest.dramas.map(\.id) == ["1", "2", "3", "4", "5", "6"])
+        }
+        print("PASS live-action and comic empty-page recovery, stale candidates and group-only repeats")
     }
 }

@@ -191,11 +191,14 @@ struct HomeView: View {
         }
         .onChange(of: feed) { _ in load(reset: true) }
         .onChange(of: account.historyOwner) { _ in model.recommendationPreloads.clear() }
-        .onChange(of: account.guessOwner) { owner in
-            let changed = pagers[feed].map { $0.owner != owner } ?? false
-            pagers = pagers.filter { $0.value.owner == owner && $0.value.historyKey == account.guessHistoryKey }
-            if changed { load(reset: true) }
-        }
+        .onChange(of: account.guessOwner) { _ in accountDidChange() }
+        .onChange(of: account.guessHistoryKey) { _ in accountDidChange() }
+    }
+
+    private func accountDidChange() {
+        let hadPager = pagers[feed] != nil
+        pagers = pagers.filter { $0.value.owner == account.guessOwner && $0.value.historyKey == account.guessHistoryKey }
+        if hadPager && pagers[feed] == nil { load(reset: true) }
     }
 
     private var refreshButton: some View {
@@ -410,13 +413,18 @@ struct HomeView: View {
         }
         let owner = account.guessOwner
         let historyKey = account.guessHistoryKey
-        let restart = reset || pagers[selected]?.owner != owner || pagers[selected]?.historyKey != historyKey
+        let scope = selected == .recommendation ? nil : HomeFeedScope(channel: selected, owner: owner, historyKey: historyKey)
+        let sameChannel = scope != nil && scope == loader.homeScope
+        let restart = reset || loader.homeScope != scope || pagers[selected]?.owner != owner || pagers[selected]?.historyKey != historyKey
         if restart {
-            visibleCards.removeAll()
-            pagers[selected] = makeGuessPager(channel: selected, owner: owner, historyKey: historyKey)
+            if !sameChannel { visibleCards.removeAll() }
+            // The pager from an empty first page still owns the continuation for retry.
+            if !sameChannel || !loader.canRetryChannel || pagers[selected] == nil {
+                pagers[selected] = makeGuessPager(channel: selected, owner: owner, historyKey: historyKey)
+            }
         }
         guard let pager = pagers[selected] else { return }
-        loader.load(reset: restart, onSuccess: { dramas in
+        loader.load(reset: restart, scope: scope, onSuccess: { dramas in
             if selected == .recommendation { persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas) }
         }) { _ in try await pager.next() }
     }
@@ -476,7 +484,9 @@ private struct ImmersiveFeed: View {
                             .accessibilityIdentifier("immersive_feed")
                     }
                     .clipped()
-                    if discussion == nil, isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
+                    if discussion == nil, isLast || loader.canRetryChannel, let banner {
+                        endBanner(banner).padding(.top, insets.top + 64)
+                    }
                 }
             }
             .ignoresSafeArea(.container)
@@ -512,7 +522,14 @@ private struct ImmersiveFeed: View {
         .modifier(RecommendationPreloadEffect(candidate: nextRecommendation, recent: preview.recent))
         .modifier(HomeExposureEffect(pager: pager, ids: settledCards))
         .task(id: nearbyIDs) { await preview.frames.warm(nearbyIDs) }
-        .onChange(of: loader.isLoading) { if !$0 { prefetch() } }
+        .onChange(of: loader.isLoading) { loading in
+            guard !loading else { return }
+            // A replacement can keep the first card and drop the one currently playing.
+            if let current, !loader.dramas.contains(where: { $0.id == current }) {
+                self.current = loader.dramas.first?.id
+            }
+            prefetch()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             preview.recent.clearMedia()
         }

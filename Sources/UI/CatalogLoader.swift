@@ -2,6 +2,12 @@
 import Foundation
 import Combine
 
+struct HomeFeedScope: Equatable {
+    let channel: HomeChannel
+    let owner: UUID?
+    let historyKey: String
+}
+
 @MainActor
 final class CatalogLoader: ObservableObject {
     @Published private(set) var dramas: [Drama] = []
@@ -10,6 +16,8 @@ final class CatalogLoader: ObservableObject {
     @Published private(set) var error: String?
     /// A completed empty page and a failed attempt both wait for an explicit refresh or retry.
     var hasLoaded: Bool { offset != nil || (!isLoading && error != nil) }
+    private(set) var homeScope: HomeFeedScope?
+    var canRetryChannel: Bool { homeScope != nil && offset == nil && error != nil && !isLoading }
 
     // Only a network response establishes a cursor. A cached first card is playable while we wait.
     private var offset: Int?
@@ -19,6 +27,7 @@ final class CatalogLoader: ObservableObject {
 
     func beginStartup() {
         cancel()
+        homeScope = nil
         offset = nil
         hasMore = false
         dramas = []
@@ -44,10 +53,14 @@ final class CatalogLoader: ObservableObject {
         request(onComplete: onComplete) { _ in try await fetch() }
     }
 
-    func load(reset: Bool = false, onSuccess: (([Drama]) -> Void)? = nil, fetch: @escaping (Int) async throws -> DramaPage) {
-        if reset {
+    func load(reset: Bool = false, scope: HomeFeedScope? = nil, onSuccess: (([Drama]) -> Void)? = nil,
+              fetch: @escaping (Int) async throws -> DramaPage) {
+        let restart = reset || scope != homeScope || canRetryChannel
+        let replacing = restart && scope != nil && scope == homeScope && !dramas.isEmpty
+        if restart {
             task?.cancel()
-            dramas = []
+            if !replacing { dramas = [] }
+            homeScope = scope
             offset = nil
             hasMore = false
             preloadedCovers.removeAll()
@@ -55,14 +68,14 @@ final class CatalogLoader: ObservableObject {
             // A failed initial request can still have one cached card. Retry it at offset zero.
             guard !isLoading, offset == nil || hasMore else { return }
         }
-        request(onComplete: { if let dramas = $0 { onSuccess?(dramas) } }, fetch: fetch)
+        request(replacing: replacing, onComplete: { if let dramas = $0 { onSuccess?(dramas) } }, fetch: fetch)
     }
 
-    private func request(onComplete: (([Drama]?) -> Void)?, fetch: @escaping (Int) async throws -> DramaPage) {
+    private func request(replacing: Bool = false, onComplete: (([Drama]?) -> Void)?, fetch: @escaping (Int) async throws -> DramaPage) {
         let ticket = UUID()
         generation = ticket
         let start = offset ?? 0
-        let cachedID = offset == nil ? dramas.first?.id : nil
+        let cachedID = offset == nil && !replacing ? dramas.first?.id : nil
         isLoading = true
         error = nil
         task = Task { [weak self] in
@@ -80,9 +93,17 @@ final class CatalogLoader: ObservableObject {
                     try Task.checkCancellation()
                 }
                 guard let self, self.generation == ticket else { return }
-                var existing = Set(self.dramas.map(\.id))
+                if self.homeScope != nil && self.offset == nil && page.dramas.isEmpty {
+                    self.error = replacing ? "暂时没有新剧集，已保留当前内容。" : "这一页暂时没有剧集，请重试。"
+                    self.task = nil
+                    self.isLoading = false
+                    onComplete?(nil)
+                    return
+                }
+                var existing = replacing ? Set<String>() : Set(self.dramas.map(\.id))
                 let fresh = page.dramas.filter { existing.insert($0.id).inserted }
-                self.dramas += fresh
+                if replacing { self.dramas = fresh }
+                else { self.dramas += fresh }
                 self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requested
                 self.offset = page.nextOffset
                 self.task = nil

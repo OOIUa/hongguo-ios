@@ -99,6 +99,66 @@ struct CatalogLoaderSelfTest {
         precondition(duplicate.dramas.isEmpty && duplicate.hasLoaded && !duplicate.hasMore)
         duplicate.load(fetch: failIfRequested)
 
+        let refresh = CatalogLoader()
+        let live = HomeFeedScope(channel: .liveAction, owner: nil, historyKey: "anonymous")
+        let comic = HomeFeedScope(channel: .comic, owner: nil, historyKey: "anonymous")
+        let account = HomeFeedScope(channel: .comic, owner: UUID(), historyKey: "account:a")
+        refresh.load(reset: true, scope: live) { _ in DramaPage(dramas: [first, second], hasMore: true, nextOffset: 5) }
+        await wait { !refresh.isLoading }
+        refresh.load(reset: true, scope: live) { offset in
+            precondition(offset == 0)
+            throw URLError(.timedOut)
+        }
+        precondition(refresh.dramas == [first, second], "Refreshing a channel erased the visible cards")
+        await wait { !refresh.isLoading }
+        precondition(refresh.dramas == [first, second] && refresh.canRetryChannel && !refresh.hasMore)
+        refresh.itemAppeared(second) { preconditionFailure("Retried a failed refresh automatically") }
+        refresh.load(scope: live) { offset in
+            precondition(offset == 0)
+            return DramaPage(dramas: [], hasMore: true, nextOffset: 7)
+        }
+        await wait { !refresh.isLoading }
+        precondition(refresh.dramas == [first, second] && refresh.canRetryChannel && !refresh.hasMore)
+        refresh.load(scope: live) { offset in
+            precondition(offset == 0)
+            return DramaPage(dramas: [first, first, third], hasMore: true, nextOffset: 11)
+        }
+        await wait { !refresh.isLoading }
+        precondition(refresh.dramas == [first, third] && refresh.hasMore && refresh.error == nil)
+        refresh.load(scope: live) { offset in
+            precondition(offset == 11)
+            throw URLError(.timedOut)
+        }
+        await wait { !refresh.isLoading }
+        precondition(refresh.hasMore && !refresh.canRetryChannel)
+        refresh.load(scope: live) { offset in
+            precondition(offset == 11)
+            return DramaPage(dramas: [third, second], hasMore: false, nextOffset: 12)
+        }
+        await wait { !refresh.isLoading }
+        precondition(refresh.dramas == [first, third, second])
+        refresh.load(reset: true, scope: comic) { _ in DramaPage(dramas: [], hasMore: false, nextOffset: 0) }
+        precondition(refresh.dramas.isEmpty)
+        await wait { !refresh.isLoading }
+        precondition(refresh.canRetryChannel && refresh.hasLoaded)
+        refresh.load(scope: comic) { _ in DramaPage(dramas: [second], hasMore: false, nextOffset: 1) }
+        await wait { !refresh.isLoading }
+        precondition(refresh.dramas == [second] && !refresh.canRetryChannel)
+        var stale: CheckedContinuation<DramaPage, Never>?
+        refresh.load(reset: true, scope: comic, onSuccess: { _ in preconditionFailure("Published stale cards") }) { _ in
+            await withCheckedContinuation { stale = $0 }
+        }
+        await wait { stale != nil }
+        refresh.load(reset: true, scope: account) { _ in DramaPage(dramas: [third], hasMore: false, nextOffset: 1) }
+        precondition(refresh.dramas.isEmpty)
+        stale?.resume(returning: DramaPage(dramas: [first], hasMore: true, nextOffset: 3))
+        await wait { !refresh.isLoading }
+        precondition(refresh.dramas == [third] && refresh.homeScope == account)
+        refresh.load(reset: true) { _ in DramaPage(dramas: [second], hasMore: false, nextOffset: 1) }
+        precondition(refresh.dramas.isEmpty && refresh.homeScope == nil)
+        await wait { !refresh.isLoading }
+        print("PASS channel refresh retention, replacement, explicit retry and account isolation")
+
         // Simulate an old owner completing after the user switched feeds.
         let changed = CatalogLoader()
         changed.hydrateStartupCache([first])
