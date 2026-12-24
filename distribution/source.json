@@ -6,6 +6,23 @@
   "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2/distribution/icon.png",
   "apps": [
     {
+      "name": "有个果（测试版 v0.2.3-beta.2）",
+      "type": "1",
+      "bundleIdentifier": "com.ooiua.hongguo.ios",
+      "version": "0.2.3-beta.2",
+      "build": 45,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-24T10:48:48Z",
+      "versionDescription": "测试版 v0.2.3-beta.2，供手动安装验证。\n支持搜索和播放创作者合集，详情页可查看剧评分、标签和同制作方作品。\n片单新增「预约已上线」，首页画幅可单独设置，支持合并相同弹幕。\n支持自动跨季续播和播放失败倒计时重试，优化首页及下一集预加载。\n修复部分剧集无法起播、首页刷新空白、定时关闭和收藏状态异常的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "lock": "0",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.3-beta.2/Hongguo-iOS-0.2.3-beta.2-unsigned.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.3-beta.2/distribution/icon.png",
+      "tintColor": "E8463F",
+      "size": "5112965",
+      "sha256": "89099797278f9d7fa02a2bcf5c935302132a940c25c666a3508ab37a392259fb"
+    },
+    {
       "name": "有个果（测试版 v0.2.3-beta.1）",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
