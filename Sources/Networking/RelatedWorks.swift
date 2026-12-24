@@ -223,13 +223,14 @@ enum RelatedWorks {
         return valid.first { !numbers.contains($0) }
     }
 
-    static func seasonChoices(currentID: String, title: String, works: [RelatedWork]) -> [SeasonChoice] {
+    static func seasonChoices(currentID: String, title: String, works: [RelatedWork],
+                              validateRelatedTitles: Bool = true) -> [SeasonChoice] {
         var byID = [String: Int]()
         var seasons = [Int: RelatedWork]()
         for work in works {
             let number = work.seasonNumber
             guard work.id != currentID, !work.id.isEmpty, (1...999).contains(number), !isSameIP(work.season) else { continue }
-            for text in [work.season, work.drama.title] {
+            for text in validateRelatedTitles ? [work.season, work.drama.title] : [work.season] {
                 guard let label = labelledSeason(text), label == 0 || label == number else { return [] }
             }
             if let previous = byID[work.id] {
@@ -245,10 +246,14 @@ enum RelatedWorks {
         return (Array(seasons.keys) + [current]).sorted().map { SeasonChoice(number: $0, work: seasons[$0]) }
     }
 
-    /// Autoplay requires the immediate successor of a single gap.
-    static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? {
-        let seasons = Dictionary(works.filter { $0.seasonNumber > 0 }.map { ($0.seasonNumber, $0) }) { first, _ in first }
-        guard let current = inferredSeason(Set(seasons.keys)) else { return nil }
-        return seasons[current + 1]
+    /// Use the same evidence as the picker. A labelled season may have a partial
+    /// list of related works. Never jump over a missing season or choose a spin-off.
+    static func nextSeason(_ works: [RelatedWork], currentID: String = "", title: String = "") -> RelatedWork? {
+        // Preserve the existing unlabelled-series rule: the server's season_index
+        // takes precedence over a related title when inferring one gap in the list.
+        let choices = seasonChoices(currentID: currentID, title: title, works: works,
+                                    validateRelatedTitles: labelledSeason(title) != 0)
+        guard let current = choices.first(where: { $0.work == nil }) else { return nil }
+        return choices.first { $0.number == current.number + 1 }?.work
     }
 }

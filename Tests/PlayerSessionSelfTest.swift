@@ -20,7 +20,16 @@ struct PlaybackRequest {
     var playbackQuality = "auto"
     let library: LibraryStore
     init(root: URL) { library = LibraryStore(directory: root) }
-    func play(_ drama: Drama) {}
+    var loadingSeason = false
+    var seasonDelay: Duration?
+    func libraryDetail(_ drama: Drama) async throws -> DramaDetail {
+        loadingSeason = true
+        defer { loadingSeason = false }
+        if let seasonDelay { try await Task.sleep(for: seasonDelay) }
+        return try DramaAPI.shared.detail(drama: drama)
+    }
+    func progress(for id: String) -> LibraryEntry? { library.progress(for: id) }
+    func updateFollowingDetail(_ detail: DramaDetail) {}
 }
 struct AVAudioSession {
     enum Category { case playback }
@@ -39,8 +48,7 @@ struct AVAudioSession {
 }
 enum Haptics { static func holdSpeedBegan() {} }
 func friendlyError(_ error: Error) -> String { error.localizedDescription }
-struct RelatedWork { let id: String, drama: Drama, season: String, upcoming: Bool }
-enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? { nil } }
+enum PlaybackRegistration { static let deviceProfile: [String: String] = [:] }
 enum PublicEpisodeSource { struct Failure: Error {} }
 @MainActor final class DramaAPI {
     struct PlaybackRefusal: Error {}
@@ -62,7 +70,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         if episodeID == cancelledID { throw CancellationError() }
         return VideoTrack(url: movie, spadeA: "", encrypted: false, definition: quality)
     }
-    func related(id: String) -> [RelatedWork] { [] }
+    var relatedWorks: [String: [RelatedWork]] = [:]
+    func related(id: String) -> [RelatedWork] { relatedWorks[id] ?? [] }
     func upcomingRelease(id: String, title: String) -> String { "" }
 }
 @MainActor final class MediaPreparer {
@@ -358,10 +367,113 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await verifyPreviewNavigation(detail: detail, root: root.appendingPathComponent("navigation"))
         print("PASS feed navigation, media release, history removal and non-recommendation resume")
 
+        try await verifySeasonAdvance(root: root.appendingPathComponent("seasons"))
+        print("PASS sequential seasons, progress isolation, timer/PiP continuity, disabled autoplay and stale results")
+
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
         verifyPortraitEpisodeDirection()
         print("PASS portrait episode swipe distance, direction and flick thresholds")
+    }
+
+    private static func verifySeasonAdvance(root: URL) async throws {
+        let app = AppModel(root: root)
+        app.preloadNext = false
+        let current = DramaDetail(drama: Drama(id: "82", title: "测试第二季", coverURL: "", summary: "", episodeCount: 2),
+                                  episodes: [Episode(id: "821", index: 1, title: ""), Episode(id: "822", index: 2, title: "")])
+        let next = DramaDetail(drama: Drama(id: "83", title: "测试第三季", coverURL: "", summary: "", episodeCount: 1),
+                               episodes: [Episode(id: "831", index: 1, title: "")])
+        let api = DramaAPI.shared
+        defer { api.relatedWorks = [:]; api.previewDetail = nil }
+        api.previewDetail = next
+        api.relatedWorks["82"] = [RelatedWork(drama: next.drama, season: "第三季", upcoming: false, seasonNumber: 3)]
+        app.library.record(drama: next.drama, episode: next.episodes[0], position: 2)
+        var returns: [LibraryEntry] = []
+        let request = PlaybackRequest(detail: current, index: 1, onClose: { returns.append($0) })
+        func startFinale() async throws -> PlayerSession {
+            let session = PlayerSession(request: request, app: app)
+            session.start()
+            try await until("season finale item") { session.player?.currentItem != nil }
+            session.surfaceDisplayChanged(true)
+            try await until("season finale playing") { session.rendered && session.isPlaying }
+            return session
+        }
+        let session = try await startFinale()
+        let player = session.player!
+        session.sleepTimer.setPresetMinutes(15)
+        let deadline = session.sleepTimer.mode
+        session.setPictureInPicture(true)
+        session.surfaceDisplayChanged(false)
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("third season starting") { session.detail.drama.id == "83" && session.isPlaying && session.rendered }
+        precondition(session.player === player && session.episode.id == "831" && player.currentTime().seconds >= 1.9)
+        precondition(session.sleepTimer.mode == deadline && app.progress(for: "82")?.completed == true)
+        precondition(app.progress(for: "83")?.episodeID == "831")
+        session.stop()
+        precondition(returns.count == 1 && returns.first?.id == "82" && returns.first?.completed == true)
+
+        app.autoNext = false
+        let disabled = try await startFinale()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: disabled.player!.currentItem)
+        try await until("disabled autoplay") { disabled.endMessage?.contains("详情页") == true }
+        precondition(disabled.detail.drama.id == "82")
+        disabled.stop()
+        app.autoNext = true
+        let timer = try await startFinale()
+        timer.sleepTimer.setEndOfEpisode()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: timer.player!.currentItem)
+        try await until("sleep timer wins") { timer.endMessage?.contains("定时") == true }
+        precondition(timer.detail.drama.id == "82" && !timer.sleepTimer.isActive)
+        timer.stop()
+
+        app.seasonDelay = .milliseconds(350)
+        let stale = try await startFinale()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: stale.player!.currentItem)
+        try await until("pending season detail") { app.loadingSeason }
+        stale.go(to: 0)
+        try await until("manual selection overrides autoplay") { !app.loadingSeason && stale.rendered }
+        precondition(stale.episode.id == "821")
+        stale.stop()
+        let expired = try await startFinale()
+        expired.sleepTimer.setPresetMinutes(15)
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: expired.player!.currentItem)
+        try await until("timer expires during season lookup") { app.loadingSeason }
+        expired.sleepTimer.refresh(now: Date().addingTimeInterval(901))
+        try await until("season lookup finishes after expiry") { !app.loadingSeason }
+        precondition(expired.detail.drama.id == "82" && expired.endMessage?.contains("定时") == true)
+        expired.stop()
+
+        let preview = FeedPreview(library: app.library)
+        var advanced = [String]()
+        let subscription = preview.seasonEnded.sink { finale in
+            api.previewDetail = next
+            preview.prepareNextSeason(after: finale, app: app) { advanced.append($0.drama.id) }
+        }
+        defer { subscription.cancel(); preview.stop() }
+        let resume = LibraryEntry(drama: current.drama, episodeID: "822", episodeIndex: 2, position: 7, updatedAt: Date())
+        for swipeAway in [true, false] {
+            api.previewDetail = current
+            preview.play(current.drama, resume: resume)
+            try await until("preview on season finale") { preview.player?.currentItem?.status == .readyToPlay }
+            preview.markRendered(for: preview.player!)
+            try await until("preview requests third season") { app.loadingSeason }
+            if swipeAway {
+                preview.resetFeed()
+                try await until("swipe cancels preview season switch") { !app.loadingSeason }
+                precondition(advanced.isEmpty)
+            } else {
+                try await until("preview advances to next season") { !advanced.isEmpty }
+                precondition(advanced == ["83"])
+                preview.stop()
+            }
+        }
+        api.relatedWorks["82"] = [RelatedWork(drama: next.drama, season: "第三季", upcoming: true, seasonNumber: 3)]
+        let upcoming = try await startFinale()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: upcoming.player!.currentItem)
+        try await until("upcoming season") { upcoming.endMessage?.contains("待上线") == true }
+        precondition(upcoming.detail.drama.id == "82")
+        upcoming.stop()
+        try await until("season media released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
     }
 
     private static func verifyPlaybackRetryAndTimer(detail: DramaDetail, root: URL) async throws {

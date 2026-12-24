@@ -559,9 +559,16 @@ private struct ImmersiveFeed: View {
             syncPreview(phase: phase)
             if phase == .background { preview.frames.clear(); preview.recent.clearMedia() }
         }
+        .onReceive(preview.seasonEnded) { finale in
+            guard canContinuePreview(finale.drama) else { return }
+            preview.prepareNextSeason(after: finale, app: model) { next in
+                guard canContinuePreview(finale.drama) else { return }
+                preview.leavePage()
+                model.play(next)
+            }
+        }
         .onReceive(preview.autoAdvance) { event in
-            guard model.autoNext, model.openingDramaID == nil, discussion == nil, !isPaging, !dragging,
-                  isCurrentPage(event.detail.drama) else { return }
+            guard canContinuePreview(event.detail.drama) else { return }
             model.play(event.detail, resume: event.completed, recordsLocalHistory: true, feedPreview: preview)
         }
         .navigationDestination(isPresented: Binding(get: { legacyDetail != nil }, set: { if !$0 { legacyDetail = nil } })) {
@@ -628,6 +635,11 @@ private struct ImmersiveFeed: View {
     private func closeComments() {
         guard discussion != nil else { return }
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { discussion = nil }
+    }
+
+    private func canContinuePreview(_ drama: Drama) -> Bool {
+        model.autoNext && model.openingDramaID == nil && discussion == nil && !isPaging && !dragging
+            && isCurrentPage(drama)
     }
 
     private func isCurrentPage(_ drama: Drama) -> Bool {

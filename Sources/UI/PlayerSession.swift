@@ -94,10 +94,10 @@ final class FeedPlaybackHandoff {
 
 @MainActor
 final class PlayerSession: ObservableObject {
-    let detail: DramaDetail
+    @Published private(set) var detail: DramaDetail
     let app: AppModel
     let offlineOnly: Bool
-    let recordsLocalHistory: Bool
+    private(set) var recordsLocalHistory: Bool
     let sleepTimer = SleepTimerController()
     @Published private(set) var index: Int
     @Published private(set) var playID = UUID()
@@ -137,6 +137,7 @@ final class PlayerSession: ObservableObject {
     /// The picture's display size; zero until the first video format is known.
     @Published private(set) var videoSize: CGSize = .zero
     private var finished = false
+    private var completedSeasons = Set<String>()
     @Published var scrubbing = false
     @Published var previewPosition: Double = 0
     private var queuePlayer: AVQueuePlayer?
@@ -183,8 +184,8 @@ final class PlayerSession: ObservableObject {
     /// Set by the player screen: manual episode changes slide like a page instead of cutting. Cleared on stop to break the cycle.
     var onSlide: (@MainActor (Int) -> Void)?
     private let initialPosition: Double
-    private let onClose: (@MainActor (LibraryEntry) -> Void)?
-    private let feedHandoff: FeedPlaybackHandoff?
+    private var onClose: (@MainActor (LibraryEntry) -> Void)?
+    private var feedHandoff: FeedPlaybackHandoff?
     private let accountToken: UUID
     private let historyOwner: String?
     private var historyStore: LibraryStore? {
@@ -970,7 +971,10 @@ final class PlayerSession: ObservableObject {
             }
         } else {
             endMessage = "已播完最后一集"
-            if !offlineOnly { Task { await advanceSeason() } }
+            if !offlineOnly, detail.serializing != true {
+                let ticket = playID
+                requestTask = Task { [weak self] in await self?.advanceSeason(ticket: ticket) }
+            }
         }
         updateNowPlayingInfo()
     }
@@ -983,16 +987,62 @@ final class PlayerSession: ObservableObject {
         #endif
     }
 
-    /// After the last episode, continues with the next season when it is on line and autoplay is on.
-    private func advanceSeason() async {
-        guard let works = try? await DramaAPI.shared.related(id: detail.drama.id), let next = RelatedWorks.nextSeason(works), !stopped, finished else { return }
+    /// Keep the existing player, PiP surface and sleep timer. The old detail screen
+    /// and feed handoff must only ever receive progress belonging to their season.
+    private func advanceSeason(ticket: UUID) async {
+        func current() -> Bool {
+            !Task.isCancelled && !stopped && finished && playID == ticket && !scrubbing
+                && accountToken == AccountService.shared.playbackToken && historyOwner == AccountService.shared.historyOwner
+        }
+        func canStart() -> Bool {
+            current() && app.autoNext && desiredAutoPlay && !sleepTimer.blocksAutoAdvance
+                && (!isAppBackgrounded || app.backgroundPlayback || pictureInPicture)
+        }
+        let drama = detail.drama
+        guard current(), let works = try? await DramaAPI.shared.related(id: drama.id), current(),
+              let next = RelatedWorks.nextSeason(works, currentID: drama.id, title: drama.title),
+              !completedSeasons.contains(next.id) else { return }
         if next.upcoming {
             let release = (try? await DramaAPI.shared.upcomingRelease(id: next.id, title: next.drama.title)) ?? ""
-            guard !stopped, finished else { return }
+            guard current() else { return }
             endMessage = "已播完最后一集，\(next.season)\(release.isEmpty ? "待上线" : release)，可在详情页预约"
+            return
         }
-        else if app.autoNext && (!isAppBackgrounded || !app.backgroundPlayback) { app.play(next.drama) }
-        else { endMessage = "已播完最后一集，\(next.season)可在详情页观看" }
+        guard canStart() else {
+            if !app.autoNext { endMessage = "已播完最后一集，\(next.season)可在详情页观看" }
+            return
+        }
+        let loading = "正在加载\(next.season)…"
+        endMessage = loading
+        let loaded = try? await app.libraryDetail(next.drama)
+        if playID == ticket, finished, endMessage == loading { endMessage = "已播完最后一集" }
+        guard current() else { return }
+        sleepTimer.refresh()
+        guard canStart(), let loaded, loaded.drama.id == next.id, !loaded.episodes.isEmpty else {
+            if desiredAutoPlay { endMessage = "已播完最后一集，\(next.season)可在详情页观看" }
+            return
+        }
+        completedSeasons.insert(drama.id)
+        onClose?(LibraryEntry(drama: drama, episodeID: episode.id, episodeIndex: episode.index,
+                              position: 0, updatedAt: Date(), completed: true))
+        onClose = nil
+        feedHandoff?.discard()
+        feedHandoff = nil
+        app.updateFollowingDetail(loaded)
+        let entry = app.progress(for: next.id)
+        let target = entry?.resumeIndex(in: loaded.episodes) ?? 0
+        let resume = entry.flatMap { !$0.completed && ($0.episodeID == loaded.episodes[target].id ||
+            $0.episodeIndex == loaded.episodes[target].index) ? $0.position : nil } ?? 0
+        recordsLocalHistory = true
+        index = 0
+        duration = 0
+        detail = loaded
+        #if os(iOS)
+        MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = loaded.episodes.count > 1
+        MPRemoteCommandCenter.shared().previousTrackCommand.isEnabled = loaded.episodes.count > 1
+        #endif
+        load(index: target, startAt: resume, seamless: true)
+        showNotice("正在续播\(next.season)")
     }
 
     private func shouldStreamNext() -> Bool {

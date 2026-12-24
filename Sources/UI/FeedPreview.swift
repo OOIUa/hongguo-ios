@@ -34,6 +34,7 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var detail: DramaDetail?
     // Only a new playback completion can open the full player. Restoring a finished item must not reopen it.
     let autoAdvance = PassthroughSubject<(detail: DramaDetail, completed: LibraryEntry), Never>()
+    let seasonEnded = PassthroughSubject<DramaDetail, Never>()
     let frames = RecentFeedFrames()
     let recent = RecentFeedPreviews()
     private weak var recommendations: RecommendationPreloads?
@@ -379,8 +380,11 @@ final class FeedPreview: ObservableObject {
                 guard played else { return }
                 if self.detail == nil { await self.detailTask?.value }
                 guard self.ticket == ticket, !self.failed, let detail = self.detail, detail.drama.id == self.dramaID,
-                      let index = detail.episodes.firstIndex(where: { $0.id == self.episodeID }),
-                      detail.episodes.indices.contains(index + 1) else { return }
+                      let index = detail.episodes.firstIndex(where: { $0.id == self.episodeID }) else { return }
+                guard detail.episodes.indices.contains(index + 1) else {
+                    if detail.serializing != true { self.seasonEnded.send(detail) }
+                    return
+                }
                 let episode = detail.episodes[index]
                 let completed = LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
                                              position: 0, updatedAt: Date(), completed: true)
@@ -458,6 +462,25 @@ final class FeedPreview: ObservableObject {
         if paused { stream?.resume(); player.play() } else { player.pause(); stream?.pause() }
         paused.toggle()
         refreshWatchTime()
+    }
+
+    /// Only a newly finished preview can advance. Swiping away or opening
+    /// another player cancels this lookup along with the preview's media task.
+    func prepareNextSeason(after finale: DramaDetail, app: AppModel,
+                           play: @escaping @MainActor (DramaDetail) -> Void) {
+        guard ended, app.autoNext, finale.drama.id == dramaID, !failed else { return }
+        let ticket = ticket
+        let owner = AccountService.shared.playbackToken
+        let drama = finale.drama
+        task = Task { [weak self] in
+            guard let works = try? await DramaAPI.shared.related(id: drama.id), !Task.isCancelled,
+                  let next = RelatedWorks.nextSeason(works, currentID: drama.id, title: drama.title), !next.upcoming,
+                  app.autoNext, owner == AccountService.shared.playbackToken,
+                  let loaded = try? await app.libraryDetail(next.drama), loaded.drama.id == next.id,
+                  !loaded.episodes.isEmpty, !Task.isCancelled, app.autoNext, owner == AccountService.shared.playbackToken,
+                  let self, self.ticket == ticket, self.ended, !self.failed else { return }
+            play(loaded)
+        }
     }
 
     func resetFeed() {

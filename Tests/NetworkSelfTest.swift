@@ -561,6 +561,11 @@ import JavaScriptCore
         precondition(works[0].drama.coverURL == "https://p.example.invalid/1.jpg" && works[0].drama.episodeCount == 80)
         precondition((try? RelatedWorks.parse(["code":1], currentID: "1")) == nil && (try? RelatedWorks.parse(["code":0], currentID: "1")) == nil)
         let season = { (n: Int, upcoming: Bool) in RelatedWork(drama: Drama(id: "7\(n)", title: "第\(n)", coverURL: "", summary: "", episodeCount: 1), season: "第\(n)季", upcoming: upcoming, seasonNumber: n) }
+        precondition(RelatedWorks.nextSeason([season(3,false)], title: "作品第二季")?.seasonNumber == 3)
+        precondition(RelatedWorks.nextSeason([season(4,false)], title: "作品第二季") == nil)
+        precondition(RelatedWorks.nextSeason([season(2,false)], title: "作品第二季") == nil)
+        precondition(RelatedWorks.nextSeason([season(1,false), season(3,false)], title: "作品第四季") == nil)
+        precondition(RelatedWorks.nextSeason([season(2,false), works[1]], title: "作品第一季") == nil)
         precondition(RelatedWorks.nextSeason([season(1,false),season(3,false),season(4,false)])?.seasonNumber == 3)
         precondition(RelatedWorks.nextSeason([season(2,false)])?.seasonNumber == 2)
         precondition(RelatedWorks.nextSeason([season(1,false),season(2,false),season(3,true),season(5,true)])?.seasonNumber == 5)
