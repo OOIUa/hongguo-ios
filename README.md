@@ -34,7 +34,7 @@
 
 ### 手动下载
 
-[v0.2.3-beta.1](https://github.com/OOIUa/hongguo-ios/releases/tag/v0.2.3-beta.1) 为测试版，包含下文的三频道首页、多季选集、本机预约、投屏和下载管理。全能签订阅中可按版本选择，默认应用内更新仍指向正式版。
+[v0.2.3-beta.2](https://github.com/OOIUa/hongguo-ios/releases/tag/v0.2.3-beta.2) 为最新测试版，支持创作者合集、查看制作方作品、合并相同弹幕和跨季续播。全能签订阅中可按版本选择，默认应用内更新仍指向正式版。
 
 在 [GitHub Releases](https://github.com/OOIUa/hongguo-ios/releases/latest) 下载 `Hongguo-iOS-<版本>-unsigned.ipa`，同页附有 SHA-256 校验文件和对应源码。
 
