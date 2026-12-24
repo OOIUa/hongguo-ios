@@ -250,6 +250,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         pip.surfaceDisplayChanged(true)
         try await until("initial playback") { pip.rendered && pip.isPlaying }
         precondition(inline.items().count == 1)
+        precondition(inline.audiovisualBackgroundPlaybackPolicy == .automatic)
+        app.backgroundPlayback = true
+        pip.preferencesChanged()
+        precondition(inline.audiovisualBackgroundPlaybackPolicy == .continuesIfPossible)
         pip.setPictureInPicture(true)
         pip.surfaceDisplayChanged(false)
         try await until("PiP next stream") { inline.items().count == 2 }
@@ -264,6 +268,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(inline.items().count == 1 && inline.actionAtItemEnd == .pause)
         pip.setPictureInPicture(false)
         pip.stop()
+        precondition(inline.audiovisualBackgroundPlaybackPolicy == .automatic)
+        app.backgroundPlayback = false
         try await until("stream releases") { ProgressivePlayback.openStreams == 0 }
         print("PASS PiP queue with inline surface detached, no full-file preload, autoplay disabled")
 

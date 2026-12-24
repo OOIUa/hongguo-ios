@@ -131,9 +131,6 @@ struct PlayerScreen: View {
             .task {
                 session.setSceneActive(scenePhase == .active)
                 surface.bind(session)
-                surface.closedInBackground = {
-                    if !model.backgroundPlayback { session.suspend() }
-                }
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
             .onDisappear {
@@ -151,26 +148,8 @@ struct PlayerScreen: View {
             .onChange(of: scenePhase) { phase in
                 if phase != .active { speedsVisible = false }
                 session.setSceneActive(phase == .active)
-                if phase == .active {
-                    surface.setVideoLayerAttached(true)
-                    if !dragging && !sliding { session.releaseGesture() }
-                    return
-                }
-                guard phase == .background, !surface.pipActive, !surface.pipStarting else { return }
-                if model.backgroundPlayback {
-                    // Keep audio playing in background by detaching the video layer while offscreen.
-                    surface.setVideoLayerAttached(false)
-                    return
-                }
-                if !model.automaticPictureInPicture {
-                    session.suspend()
-                    return
-                }
-                // Give AVKit time to start automatic PiP before pausing background playback.
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(700))
-                    if UIApplication.shared.applicationState == .background, !surface.pipActive, !surface.pipStarting, !model.backgroundPlayback { session.suspend() }
-                }
+                surface.setBackgrounded(phase == .background)
+                if phase == .active, !dragging && !sliding { session.releaseGesture() }
             }
             .onChange(of: landscape) { _ in
                 speedsVisible = false

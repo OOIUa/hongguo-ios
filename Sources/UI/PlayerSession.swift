@@ -395,6 +395,7 @@ final class PlayerSession: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let next = existing ?? AVQueuePlayer()
+        next.audiovisualBackgroundPlaybackPolicy = app.backgroundPlayback ? .continuesIfPossible : .automatic
         next.actionAtItemEnd = .pause
         queuePlayer = next
         player = next
@@ -735,6 +736,8 @@ final class PlayerSession: ObservableObject {
     }
 
     func preferencesChanged() {
+        queuePlayer?.audiovisualBackgroundPlaybackPolicy = app.backgroundPlayback ? .continuesIfPossible : .automatic
+        guard !finished, !stopped else { return }
         if let queuedItem, queuePlayer?.currentItem === queuedItem { adoptQueuedNext() }
         let allowAutoNext = app.autoNext && !sleepTimer.blocksAutoAdvance
         let nearEnd = duration > 0 && duration - position <= 15 * Double(playbackRate)
@@ -1138,6 +1141,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func detachPlayer() {
+        queuePlayer?.audiovisualBackgroundPlaybackPolicy = .automatic
         if let periodic, let queuePlayer { queuePlayer.removeTimeObserver(periodic) }; periodic = nil
         playerObservations.removeAll()
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }; interruptionObserver = nil

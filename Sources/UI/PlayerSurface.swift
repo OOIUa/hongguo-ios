@@ -12,13 +12,12 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     @Published private(set) var pipActive = false
     /// Keep playback running while a manual or system request is opening the small window.
     @Published private(set) var pipStarting = false
-    /// Pause playback if PiP stops or fails to open while the app is in the background.
-    var closedInBackground: (() -> Void)?
+    private var backgrounded = false
+    private var backgroundFallback: Task<Void, Never>?
     private var pip: AVPictureInPictureController?
     private var layerObservation: NSKeyValueObservation?
     private var pipObservation: NSKeyValueObservation?
     private var automaticPiPSubscription: AnyCancellable?
-    private var backgroundPlaybackSubscription: AnyCancellable?
     private var playerSubscription: AnyCancellable?
     private var automaticPiPEnabled = false
     private var videoLayerAttached = true
@@ -52,31 +51,53 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
                 self.updatePiPAvailability()
             }
         }
-        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak self] _ in
-            self?.refreshAutomaticPiP()
-        }
-        backgroundPlaybackSubscription = session.app.$backgroundPlayback.sink { [weak self] _ in
-            self?.refreshAutomaticPiP()
+        // @Published emits before the stored preference is updated. Use the emitted value.
+        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak self] enabled in
+            self?.setAutomaticPiP(enabled)
         }
     }
 
     func unbind() {
+        backgroundFallback?.cancel()
+        backgroundFallback = nil
+        backgrounded = false
         clearManualPiPRequest()
         pip?.stopPictureInPicture()
         releasePiPController()
         layerObservation = nil
         playerSubscription = nil
         automaticPiPSubscription = nil
-        backgroundPlaybackSubscription = nil
         view.playerLayer.player = nil
         videoLayerAttached = true
         automaticPiPEnabled = false
         pipActive = false; pipStarting = false; pipPossible = false; session = nil
-        closedInBackground = nil
     }
 
-    /// Detaches AVPlayerLayer in background audio mode so iOS keeps AVPlayer audio running when locked or backgrounded.
-    func setVideoLayerAttached(_ attached: Bool) {
+    func setBackgrounded(_ backgrounded: Bool) {
+        self.backgrounded = backgrounded
+        backgroundFallback?.cancel()
+        backgroundFallback = nil
+        guard backgrounded else {
+            setVideoLayerAttached(true)
+            return
+        }
+        guard !pipActive, !pipStarting else { return }
+        guard automaticPiPEnabled, pip != nil else { return applyBackgroundFallback() }
+        // Keep the inline layer attached while AVKit takes over, even when background audio is enabled.
+        backgroundFallback = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            self?.applyBackgroundFallback()
+        }
+    }
+
+    private func applyBackgroundFallback() {
+        guard backgrounded, !pipActive, !pipStarting, let session else { return }
+        if session.app.backgroundPlayback { setVideoLayerAttached(false) }
+        else { session.suspend() }
+    }
+
+    private func setVideoLayerAttached(_ attached: Bool) {
         guard videoLayerAttached != attached else { return }
         videoLayerAttached = attached
         view.playerLayer.player = attached ? session?.player : nil
@@ -85,11 +106,6 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
             session.surfaceDisplayChanged(ready)
         }
         updatePiPAvailability()
-    }
-
-    private func refreshAutomaticPiP() {
-        guard let app = session?.app else { return }
-        setAutomaticPiP(app.automaticPictureInPicture && !app.backgroundPlayback)
     }
 
     private func setAutomaticPiP(_ enabled: Bool) {
@@ -170,13 +186,14 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         }
         if !automaticPiPEnabled { releasePiPController() }
         updatePiPAvailability()
-        if UIApplication.shared.applicationState == .background { closedInBackground?() }
+        applyBackgroundFallback()
     }
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor [weak self, weak controller] in
             guard let self, let controller, self.pip === controller else { return }
             self.clearManualPiPRequest()
+            self.setVideoLayerAttached(true)
             self.pipStarting = true
         }
     }
