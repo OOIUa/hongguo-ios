@@ -88,8 +88,11 @@ final class DanmakuLoader: @unchecked Sendable {
     }
 
     /// Reads a frame interval plus newly downloaded comments that should still be on screen.
-    func read(fromMs: Int64, toMs: Int64, lateFromMs: Int64, previousCount: Int) -> (comments: [Danmaku], count: Int) {
-        lock.withLock { buffer.read(fromMs: fromMs, toMs: toMs, lateFromMs: lateFromMs, previousCount: previousCount) }
+    func read(fromMs: Int64, toMs: Int64, lateFromMs: Int64, previousCount: Int, mergeDuplicates: Bool) -> DanmakuFrame {
+        lock.withLock {
+            buffer.read(fromMs: fromMs, toMs: toMs, lateFromMs: lateFromMs, previousCount: previousCount,
+                        mergeDuplicates: mergeDuplicates)
+        }
     }
 
     private static let maxFailures = 10
@@ -99,37 +102,88 @@ final class DanmakuLoader: @unchecked Sendable {
     }
 }
 
+/// The suffix belongs to the presentation only. Filters and like badges use the original comment.
+struct DanmakuDisplay {
+    let source: Danmaku
+    let repetitions: Int
+    var text: String {
+        guard repetitions > 1 else { return source.text }
+        return source.text.trimmingCharacters(in: .whitespacesAndNewlines) + " ×\(repetitions)"
+    }
+}
+
+struct DanmakuFrame {
+    let comments: [DanmakuDisplay]
+    let count: Int
+    let replaceVisible: Bool
+}
+
 /// Rows are sorted by playback time. Their insertion index distinguishes a late arrival from one
 /// the renderer already saw, even when the two rows have the same time.
 struct DanmakuBuffer {
-    private var rows: [(comment: Danmaku, insertion: Int)] = []
+    private struct Row {
+        let comment: Danmaku
+        let insertion: Int
+        // Zero identifies a continuation that should only be shown in unmerged mode.
+        var repetitions = 1
+        var changedAt: Int
+    }
+    private var rows: [Row] = []
     private var seen = Set<String>()
+    private var groupHeads: [String: Int] = [:]
 
     mutating func append(_ comments: [Danmaku]) {
+        let oldCount = rows.count
         var needsSort = false
         for comment in comments {
             let key = comment.id.isEmpty ? "anonymous:\(comment.offsetMs):\(comment.text)" : "id:\(comment.id)"
             guard seen.insert(key).inserted else { continue }
             if let last = rows.last, last.comment.offsetMs > comment.offsetMs { needsSort = true }
-            rows.append((comment, rows.count))
+            rows.append(Row(comment: comment, insertion: rows.count, changedAt: rows.count))
         }
-        if needsSort { rows.sort { ($0.comment.offsetMs, $0.insertion) < ($1.comment.offsetMs, $1.insertion) } }
+        guard rows.count > oldCount else { return }
+        if needsSort {
+            rows.sort { ($0.comment.offsetMs, $0.insertion) < ($1.comment.offsetMs, $1.insertion) }
+            groupHeads.removeAll(keepingCapacity: true)
+        }
+        // Group across page boundaries on arrival, never in the display-link loop. All official
+        // comments supported here scroll; the first one determines the anchor and the like badge.
+        for index in (needsSort ? 0 : oldCount)..<rows.count {
+            let comment = rows[index].comment
+            let key = comment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            rows[index].changedAt = oldCount
+            if let head = groupHeads[key], comment.offsetMs - rows[head].comment.offsetMs <= 3_000 {
+                rows[head].repetitions += 1
+                rows[head].changedAt = oldCount
+                rows[index].repetitions = 0
+            } else {
+                groupHeads[key] = index
+                rows[index].repetitions = 1
+            }
+        }
     }
 
-    func read(fromMs: Int64, toMs: Int64, lateFromMs: Int64, previousCount: Int) -> (comments: [Danmaku], count: Int) {
+    func read(fromMs: Int64, toMs: Int64, lateFromMs: Int64, previousCount: Int, mergeDuplicates: Bool = true) -> DanmakuFrame {
         let start = rows.count == previousCount ? fromMs : min(fromMs, lateFromMs)
-        guard start < toMs, !rows.isEmpty else { return ([], rows.count) }
+        guard start < toMs, !rows.isEmpty else { return DanmakuFrame(comments: [], count: rows.count, replaceVisible: false) }
         var lower = 0, upper = rows.count
         while lower < upper {
             let middle = lower + (upper - lower) / 2
             if rows[middle].comment.offsetMs < start { lower = middle + 1 }
             else { upper = middle }
         }
-        var visible: [Danmaku] = []
+        // A late page can grow or move a group already on screen. Replace that visible interval
+        // at its original playback anchors instead of emitting another copy of its first comment.
+        let replace = mergeDuplicates && previousCount > 0 && previousCount != rows.count &&
+            rows[lower...].prefix(while: { $0.comment.offsetMs < fromMs }).contains { $0.changedAt >= previousCount }
+        var visible: [DanmakuDisplay] = []
         for row in rows[lower...] {
             guard row.comment.offsetMs < toMs else { break }
-            if row.comment.offsetMs >= fromMs || row.insertion >= previousCount { visible.append(row.comment) }
+            if mergeDuplicates && row.repetitions == 0 { continue }
+            if replace || row.comment.offsetMs >= fromMs || row.insertion >= previousCount {
+                visible.append(DanmakuDisplay(source: row.comment, repetitions: mergeDuplicates ? row.repetitions : 1))
+            }
         }
-        return (visible, rows.count)
+        return DanmakuFrame(comments: visible, count: rows.count, replaceVisible: replace)
     }
 }

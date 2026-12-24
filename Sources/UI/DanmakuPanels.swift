@@ -99,7 +99,8 @@ struct DanmakuSettingsPanel: View {
             HStack(spacing: 6) {
                 Button {
                     // 只重置显示参数，开关状态和屏蔽词列表保持用户当前的选择。
-                    model.setDanmaku(DanmakuSettings(enabled: settings.enabled, blockedWords: settings.blockedWords))
+                    model.setDanmaku(DanmakuSettings(enabled: settings.enabled, mergeDuplicates: settings.mergeDuplicates,
+                                                    blockedWords: settings.blockedWords))
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 13, weight: .semibold))
@@ -150,6 +151,12 @@ struct DanmakuSettingsPanel: View {
     private var styleTab: some View {
         let enabled = settings.enabled
         return VStack(alignment: .leading, spacing: 12) {
+            Toggle("合并相同弹幕", isOn: $model.danmaku.mergeDuplicates)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .tint(danmakuAccent)
+                .accessibilityHint("3 秒内相同的弹幕只显示一次，并标注条数")
+                .accessibilityIdentifier("player.danmakuMerge")
             DanmakuCoveragePicker(selected: settings.coverage, enabled: enabled) {
                 model.setDanmaku(settings.copy(coverage: $0))
             }
@@ -613,7 +620,8 @@ private struct DanmakuInlineSegment: View {
 
 private extension DanmakuSettings {
     func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil, density: Int? = nil, blockedWords: [String]? = nil) -> DanmakuSettings {
-        DanmakuSettings(enabled: enabled ?? self.enabled, coverage: coverage ?? self.coverage, font: font ?? self.font,
+        DanmakuSettings(enabled: enabled ?? self.enabled, mergeDuplicates: mergeDuplicates,
+                        coverage: coverage ?? self.coverage, font: font ?? self.font,
                         opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed,
                         density: density ?? self.density, blockedWords: blockedWords ?? self.blockedWords)
     }

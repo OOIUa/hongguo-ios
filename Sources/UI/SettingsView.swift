@@ -484,10 +484,12 @@ struct PlaybackSettingsView: View {
             Section {
                 Toggle("默认开启官方弹幕", isOn: danmakuEnabledBinding)
                     .accessibilityIdentifier("settings.danmaku")
+                Toggle("合并相同弹幕", isOn: $model.danmaku.mergeDuplicates)
+                    .accessibilityIdentifier("settings.danmakuMerge")
             } header: {
                 Text("弹幕")
             } footer: {
-                Text("播放页仍可随时微调显示区域、字号、透明度、速度与密度。")
+                Text("合并后，3 秒内相同的弹幕只显示一次，并标注条数。播放时也可在弹幕面板调整。")
             }
 
             Section {

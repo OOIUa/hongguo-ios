@@ -4,7 +4,7 @@ import UIKit
 
 final class DanmakuView: UIView {
     private struct Active {
-        let rawText: String
+        let display: DanmakuDisplay
         var text: NSAttributedString
         var textImage: UIImage?
         let badge: String?
@@ -92,9 +92,15 @@ final class DanmakuView: UIView {
         let styleChanged = previous.font != settings.font || previous.effect != settings.effect || previous.opacity != settings.opacity
         if styleChanged { updateTextStyle() }
         if previous.blockedWords != settings.blockedWords && !settings.blockedWords.isEmpty {
-            active.removeAll { DanmakuPrefs.isBlocked($0.rawText, words: settings.blockedWords) }
+            active.removeAll { DanmakuPrefs.isBlocked($0.display.source.text, words: settings.blockedWords) }
         }
         layoutTracks(at: now, restyle: styleChanged)
+        if previous.mergeDuplicates != settings.mergeDuplicates, let loader {
+            // Reuse the same episode buffer even while paused. Do not seek or reload the network.
+            active.removeAll(keepingCapacity: true)
+            bufferedCount = 0
+            showFrame(loader, from: max(earliestAnchorMs, now - Int64(crossMs)), to: now)
+        }
         setNeedsDisplay()
     }
 
@@ -193,7 +199,7 @@ final class DanmakuView: UIView {
         active.removeAll(keepingCapacity: true)
         for var item in carried {
             if restyle {
-                item.text = styled(item.rawText)
+                item.text = styled(item.display.text)
                 let size = item.text.size()
                 item.textWidth = size.width
                 item.textImage = rasterized(item.text, size: size)
@@ -309,11 +315,7 @@ final class DanmakuView: UIView {
         if now > lastEmitMs {
             let wasVisible = !active.isEmpty
             active.removeAll { x($0, now) + $0.width < 0 }
-            let earliest = max(earliestAnchorMs, now - Int64(crossMs))
-            let frame = loader.read(fromMs: lastEmitMs, toMs: now, lateFromMs: earliest, previousCount: bufferedCount)
-            bufferedCount = frame.count
-            for comment in frame.comments { emit(comment, at: now) }
-            lastEmitMs = now
+            showFrame(loader, from: lastEmitMs, to: now)
             if wasVisible || !active.isEmpty { setNeedsDisplay() }
         }
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -323,9 +325,20 @@ final class DanmakuView: UIView {
         }
     }
 
-    private func emit(_ comment: Danmaku, at now: Int64) {
+    private func showFrame(_ loader: DanmakuLoader, from: Int64, to now: Int64) {
+        let earliest = max(earliestAnchorMs, now - Int64(crossMs))
+        let frame = loader.read(fromMs: from, toMs: now, lateFromMs: earliest, previousCount: bufferedCount,
+                                mergeDuplicates: settings.mergeDuplicates)
+        bufferedCount = frame.count
+        if frame.replaceVisible { active.removeAll(keepingCapacity: true) }
+        for display in frame.comments { emit(display, at: now) }
+        lastEmitMs = now
+    }
+
+    private func emit(_ display: DanmakuDisplay, at now: Int64) {
+        let comment = display.source
         guard !DanmakuPrefs.isBlocked(comment.text, words: settings.blockedWords) else { return }
-        let text = styled(comment.text)
+        let text = styled(display.text)
         let size = text.size()
         let textWidth = size.width
         let badge = DanmakuBadge.label(comment.diggCount)
@@ -339,7 +352,7 @@ final class DanmakuView: UIView {
                 return otherLeft < left + width + minimumGap && left < otherLeft + item.width + minimumGap
             }
             guard !collides else { continue }
-            active.append(Active(rawText: comment.text, text: text, textImage: rasterized(text, size: size),
+            active.append(Active(display: display, text: text, textImage: rasterized(text, size: size),
                                  badge: badge, textWidth: textWidth,
                                  width: width, track: track, anchorMs: comment.offsetMs))
             nextTrack = (track + 1) % tracks

@@ -110,6 +110,7 @@ enum DanmakuPrefs {
 /// 一次完整的弹幕参数快照，随 AppModel 在进程内流转并落盘。
 struct DanmakuSettings: Equatable, Sendable {
     var enabled: Bool = true
+    var mergeDuplicates: Bool = true
     var coverage: Int = DanmakuPrefs.coverageDefault
     var font: Int = DanmakuPrefs.fontDefault
     var opacity: Int = DanmakuPrefs.opacityDefault
@@ -120,7 +121,8 @@ struct DanmakuSettings: Equatable, Sendable {
 
     /// 把每一项夹回支持的档位；持久化里可能有旧版本写入的任意整数。
     func normalized() -> DanmakuSettings {
-        DanmakuSettings(enabled: enabled, coverage: DanmakuPrefs.coverage(coverage), font: DanmakuPrefs.font(font),
+        DanmakuSettings(enabled: enabled, mergeDuplicates: mergeDuplicates,
+                        coverage: DanmakuPrefs.coverage(coverage), font: DanmakuPrefs.font(font),
                         opacity: DanmakuPrefs.opacity(opacity), effect: DanmakuPrefs.effect(effect), speed: DanmakuPrefs.speed(speed),
                         density: DanmakuPrefs.density(density), blockedWords: DanmakuPrefs.normalizeBlockedWords(blockedWords))
     }
@@ -132,6 +134,7 @@ extension DanmakuSettings {
         let blocked = defaults.stringArray(forKey: "danmaku_blocked_words") ?? []
         return Self(
             enabled: defaults.object(forKey: "danmaku_enabled") as? Bool ?? true,
+            mergeDuplicates: defaults.object(forKey: "danmaku_merge_duplicates") as? Bool ?? true,
             coverage: permille > 0 ? DanmakuPrefs.coverageFromPermille(permille) : DanmakuPrefs.coverageDefault,
             font: defaults.object(forKey: "danmaku_font") as? Int ?? DanmakuPrefs.fontDefault,
             opacity: defaults.object(forKey: "danmaku_opacity") as? Int ?? DanmakuPrefs.opacityDefault,
@@ -145,6 +148,7 @@ extension DanmakuSettings {
     func store(in defaults: UserDefaults) {
         let settings = normalized()
         defaults.set(settings.enabled, forKey: "danmaku_enabled")
+        defaults.set(settings.mergeDuplicates, forKey: "danmaku_merge_duplicates")
         defaults.set(DanmakuPrefs.coveragePermille(settings.coverage), forKey: "danmaku_coverage_permille")
         defaults.set(settings.font, forKey: "danmaku_font")
         defaults.set(settings.opacity, forKey: "danmaku_opacity")
