@@ -7,6 +7,7 @@ struct LibraryView: View {
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var account = AccountService.shared
+    @ObservedObject private var localReservations = LocalReservations.shared
     @AppStorage("libraryChannelOrder") private var savedOrder = ""
     @State private var section = LibraryChannel.order(UserDefaults.standard.string(forKey: "libraryChannelOrder") ?? "")[0]
     @State private var page: CGFloat?
@@ -126,6 +127,7 @@ struct LibraryView: View {
         switch channel {
         case .overview:
             LibraryOverviewSection(history: model.visibleHistory, favorites: model.visibleFavorites, following: model.following,
+                                   released: ReservationListing.playable(localReservations.entries, cloud: account.reservations, owner: owner),
                                    onChannel: { channelBinding.wrappedValue = $0 }, onEpisodes: { episodes = $0 })
         case .following:
             FollowingSection(history: model.visibleHistory, following: model.following, editing: $editing,

@@ -39,6 +39,8 @@ struct ReservationRecoverySelfTest {
             ["201":["video_data":["series_id":id,"video_list":rows]]]
         }
         let episode: [String:Any] = ["vid_index":1, "vid":"801", "title":"第1集"]
+        item.applyCatalogue(["201": ["video_data": ["series_id": "201", "content_type": 1003, "video_list": [episode]]]])
+        precondition(!item.online)
         item.applyCatalogue(episodes("101", [episode]))
         precondition(!item.online)
         item.applyCatalogue(episodes("201", [["vid":"901", "vid_index":0],["vid":"902","vid_index":1,"title":"预告片"]]))
@@ -62,6 +64,18 @@ struct ReservationRecoverySelfTest {
         precondition(rows.count == 1 && rows[0].item.canOpen && rows[0].cloud?.id == "reservation:103" && rows[0].local?.id == "101")
         precondition(ReservationListing.merge([], cloud: [cloud]).first?.item.id == cloud.id)
         precondition(ReservationListing.merge(stored, cloud: []).first?.item.id == "201")
+        let released = CloudReservation(drama: Drama(id:"301", title:"云预约", coverURL:"", summary:"", episodeCount:5),
+                                        online:true, publishText:"已上线", itemID:"104")
+        let placeholder = CloudReservation(drama: cloud.drama, online:true, publishText:"已上线", itemID:"103")
+        precondition(ReservationListing.playable([], cloud: [cloud, placeholder], owner: "first").isEmpty)
+        precondition(ReservationListing.playable(stored, cloud: [cloud, released], owner: "first").map(\.id) == ["201", "301"])
+        precondition(ReservationListing.playable(stored, cloud: [released], owner: nil).map(\.id) == ["201"])
+        precondition(ReservationListing.playable([], cloud: [released], owner: "").isEmpty)
+        precondition(ReservationListing.playable([], cloud: [], owner: "second").isEmpty)
+        let pending = DeviceReservation(drama: Drama(id:"104", title:"待上线", coverURL:"", summary:"", episodeCount:0), text:"")
+        precondition(ReservationListing.playable([pending], cloud: [released], owner: nil).isEmpty)
+        precondition(ReservationListing.playable([pending], cloud: [released], owner: "first").map(\.id) == ["301"])
+        print("PASS reservation overview, verified cloud visibility, playable IDs and local/cloud aliases")
         try Data("invalid".utf8).write(to: disk.url)
         do { _ = try disk.read(); fatalError("Malformed local reservation data must not be discarded") } catch {}
         let intact = try Data(contentsOf: disk.url)

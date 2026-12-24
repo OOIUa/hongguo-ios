@@ -252,6 +252,17 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
         try expect(items.watching.map(\.id) == [1, 4].map { fixtureDrama($0).id }, "Resume unfinished episodes and skip finished series")
         try expect(items.updates.map(\.id) == [2, 5].map { fixtureDrama($0).id }, "Show at most two updates not already in progress")
         try expect(items.favorites.map(\.id) == [3, 6].map { fixtureDrama($0).id }, "Fill favorite slots after cross-section deduplication")
+        let withReservations = LibraryOverviewItems(history: history, following: following,
+            favorites: (1...8).map { watched($0, 1) }, released: [1, 2, 3, 3, 4, 5, 6, 7].map { fixtureDrama($0) }, columns: 2)
+        try expect(withReservations.released.map(\.id) == [3, 6].map { fixtureDrama($0).id },
+                   "One row of released reservations, skipping duplicates and visible watch/update cards")
+        try expect(withReservations.favorites.map(\.id) == [7, 8].map { fixtureDrama($0).id },
+                   "Only displayed reservations should displace a favorite")
+        let hidden = LibraryOverviewItems(history: history, following: following, favorites: [],
+                                          released: [1, 2].map { fixtureDrama($0) }, columns: 2)
+        try expect(hidden.released.isEmpty, "Hide the reservation row when no new card remains")
+        let onlyReservations = LibraryOverviewItems(history: [], following: [], favorites: [], released: [fixtureDrama(3)], columns: 3)
+        try expect(onlyReservations.released.count == 1, "Reservations can be the only section on the overview")
 
         try expect(LibraryChannel.allCases == [.overview, .following, .favorites, .history], "Unexpected default channel order")
         let custom: [LibraryChannel] = [.history, .favorites, .overview, .following]

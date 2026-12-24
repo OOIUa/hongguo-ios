@@ -65,6 +65,7 @@ struct LibraryOverviewSection: View {
     let history: [LibraryEntry]
     let favorites: [LibraryEntry]
     let following: [FollowingEntry]
+    let released: [Drama]
     let onChannel: (LibraryChannel) -> Void
     let onEpisodes: (Drama) -> Void
     @EnvironmentObject private var model: AppModel
@@ -73,7 +74,7 @@ struct LibraryOverviewSection: View {
     var body: some View {
         GeometryReader { geometry in
             let columns = min(6, max(3, Int((geometry.size.width - 22) / 107)))
-            let items = LibraryOverviewItems(history: history, following: following, favorites: favorites, columns: columns)
+            let items = LibraryOverviewItems(history: history, following: following, favorites: favorites, released: released, columns: columns)
             let watched = indexedByDrama(history)
             let followed = indexedByDrama(following)
             ScrollView {
@@ -84,10 +85,13 @@ struct LibraryOverviewSection: View {
                     if !following.isEmpty {
                         updates(items.updates, watched: watched)
                     }
+                    if !items.released.isEmpty {
+                        reservations(items.released, columns: columns)
+                    }
                     if !items.favorites.isEmpty {
                         posters(items.favorites, columns: columns, followed: followed, watching: false)
                     }
-                    if items.watching.isEmpty && items.favorites.isEmpty && following.isEmpty {
+                    if items.watching.isEmpty && items.released.isEmpty && items.favorites.isEmpty && following.isEmpty {
                         if !history.isEmpty { heading("观看历史", channel: .history) }
                         EmptyStateView(symbol: "rectangle.stack", title: history.isEmpty ? "片单还是空的" : "最近看的剧都看完了",
                                        message: "看过的剧、收藏和追更会在这里汇总。")
@@ -101,21 +105,51 @@ struct LibraryOverviewSection: View {
 
     private func heading(_ title: String, channel: LibraryChannel, note: String? = nil, highlight: Bool = false) -> some View {
         Button { onChannel(channel) } label: {
-            HStack(spacing: 7) {
-                Text(title).font(.headline).foregroundStyle(theme.ink)
-                if let note {
-                    Text(note).font(.caption.weight(.medium)).foregroundStyle(highlight ? theme.accent : theme.muted)
-                }
-                Spacer(minLength: 0)
-                Text("全部\(channel.title)").font(.caption).foregroundStyle(theme.muted)
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(theme.muted)
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            headingLabel(title, link: "全部\(channel.title)", note: note, highlight: highlight)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(.isHeader)
         .accessibilityIdentifier("library.overview.all.\(channel.rawValue)")
+    }
+
+    private func headingLabel(_ title: String, link: String, note: String? = nil, highlight: Bool = false) -> some View {
+        HStack(spacing: 7) {
+            Text(title).font(.headline).foregroundStyle(theme.ink)
+            if let note {
+                Text(note).font(.caption.weight(.medium)).foregroundStyle(highlight ? theme.accent : theme.muted)
+            }
+            Spacer(minLength: 0)
+            Text(link).font(.caption).foregroundStyle(theme.muted)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(theme.muted)
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func reservations(_ dramas: [Drama], columns: Int) -> some View {
+        VStack(spacing: 0) {
+            NavigationLink { NewDramaCalendarView(showReservations: true) } label: {
+                headingLabel("预约已上线", link: "全部预约")
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("library.overview.all.reservations")
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: columns)) {
+                ForEach(dramas) { drama in
+                    NavigationLink { DetailView(drama: drama) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterView(drama: drama, ratio: 0.82)
+                                .clipShape(RoundedRectangle(cornerRadius: 13))
+                            Text(drama.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(theme.ink)
+                                .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("library.overview.reservation.\(drama.id)")
+                }
+            }
+        }
     }
 
     private func posters(_ entries: [LibraryEntry], columns: Int, followed: [String: FollowingEntry], watching: Bool) -> some View {

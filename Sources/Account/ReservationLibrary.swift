@@ -8,6 +8,12 @@ struct ReservationListing: Identifiable {
     let item: CloudReservation
     var id: String { local.map { "device:\($0.id)" } ?? "cloud:\(item.id)" }
 
+    /// Cached cloud rows may already be in memory before the account is verified.
+    static func playable(_ entries: [DeviceReservation], cloud: [CloudReservation], owner: String?) -> [Drama] {
+        let visible = owner?.isEmpty == false ? cloud : []
+        return merge(entries, cloud: visible).compactMap { $0.item.canOpen ? $0.item.drama : nil }
+    }
+
     static func merge(_ entries: [DeviceReservation], cloud: [CloudReservation]) -> [Self] {
         var remaining = cloud
         var rows = [Self]()

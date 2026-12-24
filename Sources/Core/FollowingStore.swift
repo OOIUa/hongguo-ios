@@ -73,9 +73,10 @@ struct FollowingEntry: Codable, Identifiable, Equatable, Sendable {
 struct LibraryOverviewItems {
     let watching: [LibraryEntry]
     let updates: [FollowingEntry]
+    let released: [Drama]
     let favorites: [LibraryEntry]
 
-    init(history: [LibraryEntry], following: [FollowingEntry], favorites: [LibraryEntry], columns: Int) {
+    init(history: [LibraryEntry], following: [FollowingEntry], favorites: [LibraryEntry], released: [Drama] = [], columns: Int) {
         let byID = Dictionary(uniqueKeysWithValues: following.map { ($0.id, $0) })
         var shown = Set<String>()
         var recent: [LibraryEntry] = []
@@ -91,6 +92,12 @@ struct LibraryOverviewItems {
         watching = recent
         updates = Array(following.lazy.filter { $0.newEpisodeCount > 0 && !shown.contains($0.id) }.prefix(2))
         shown.formUnion(updates.map(\.id))
+        var newlyAvailable: [Drama] = []
+        for drama in released {
+            if newlyAvailable.count >= columns { break }
+            if shown.insert(drama.id).inserted { newlyAvailable.append(drama) }
+        }
+        self.released = newlyAvailable
         self.favorites = Array(favorites.lazy.filter { !shown.contains($0.id) }.prefix(columns))
     }
 }

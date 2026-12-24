@@ -72,6 +72,8 @@ struct DeviceReservation: Codable, Identifiable, Sendable {
     mutating func applyCatalogue(_ data: [String: Any]) {
         let video = ProtocolJSON.dictionary(ProtocolJSON.dictionary(data[drama.id])["video_data"])
         if let series = Self.identifier(video["series_id_str"]) ?? Self.identifier(video["series_id"]), series != drama.id { return }
+        // The creator catalogue here may contain a single preview. It cannot prove a release.
+        guard ProtocolJSON.integer(video["content_type"]) != 1003 else { return }
         var first: (index: Int, id: String)?
         var count = 0
         for value in ProtocolJSON.array(video["video_list"]) {
