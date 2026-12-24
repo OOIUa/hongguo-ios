@@ -108,7 +108,8 @@ final class RecommendationPreloads {
                 }
                 slot?.detail = detail
                 let id = selected.episode.id
-                let track = try await DramaAPI.shared.track(episodeID: id, seriesID: card.id, quality: quality)
+                let track = try await DramaAPI.shared.track(episodeID: id, seriesID: card.id, quality: quality,
+                                                            isAlbumEpisode: selected.episode.isAlbumEpisode)
                 try Task.checkCancellation()
                 if let file = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: id) {
                     try Task.checkCancellation()

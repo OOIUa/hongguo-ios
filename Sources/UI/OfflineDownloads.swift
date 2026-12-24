@@ -82,7 +82,8 @@ import SwiftUI
             TransferIdleTimer.acquire(activity)
             defer { TransferIdleTimer.release(activity); running = nil; worker = nil; persistQueue(); startNext() }
             do {
-                let track = try await DramaAPI.shared.track(episodeID: job.episode.id, seriesID: job.drama.id, quality: job.quality)
+                let track = try await DramaAPI.shared.track(episodeID: job.episode.id, seriesID: job.drama.id, quality: job.quality,
+                                                            isAlbumEpisode: job.episode.isAlbumEpisode)
                 try Task.checkCancellation()
                 let source = try await MediaPreparer.shared.prepare(track: track, episodeID: job.episode.id) { [weak owner = self] status, progress in
                     Task { @MainActor in

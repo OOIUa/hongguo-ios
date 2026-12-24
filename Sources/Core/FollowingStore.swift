@@ -63,7 +63,8 @@ struct FollowingEntry: Codable, Identifiable, Equatable, Sendable {
                       coverURL: latest.coverURL.isEmpty ? drama.coverURL : latest.coverURL,
                       summary: latest.summary.isEmpty ? drama.summary : latest.summary,
                       episodeCount: latest.episodeCount, firstEpisodeVID: latest.firstEpisodeVID,
-                      commentCount: latest.commentCount)
+                      commentCount: latest.commentCount, score: latest.score ?? drama.score,
+                      studio: latest.studio.isEmpty ? drama.studio : latest.studio)
         serializing = detail.serializing ?? serializing
         if serializing == false { updateFrequency = "" }
         else if !detail.updateFrequency.isEmpty { updateFrequency = detail.updateFrequency }

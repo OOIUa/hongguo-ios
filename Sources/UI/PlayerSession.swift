@@ -380,7 +380,8 @@ final class PlayerSession: ObservableObject {
                         track = preloaded
                     } else {
                         try Task.checkCancellation()
-                        track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality)
+                        track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality,
+                                                               isAlbumEpisode: nextEpisode.isAlbumEpisode)
                     }
                     try Task.checkCancellation()
                     actualDefinition = track.definition
@@ -1112,7 +1113,8 @@ final class PlayerSession: ObservableObject {
         if offlineOnly { return }
         #endif
         let source = Task { [seriesID = detail.drama.id] in
-            try await DramaAPI.shared.track(episodeID: next.id, seriesID: seriesID, quality: quality)
+            try await DramaAPI.shared.track(episodeID: next.id, seriesID: seriesID, quality: quality,
+                                            isAlbumEpisode: next.isAlbumEpisode)
         }
         let streamTicket = useProgressive ? UUID() : nil
         warmStreamTicket = streamTicket

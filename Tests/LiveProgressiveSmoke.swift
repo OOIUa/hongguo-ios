@@ -101,6 +101,11 @@ import CoreVideo
             guard CommandLine.arguments.contains("--live"), CommandLine.arguments.count >= 3 else { return }
             let resources = URL(fileURLWithPath: CommandLine.arguments.last!, isDirectory: true)
             let api = DramaAPI(resourceDirectory: resources)
+            let album = CommandLine.arguments.first(where: { $0.hasPrefix("--album=") })?.dropFirst("--album=".count).description
+            if let album, ProtocolJSON.identifier(album) == nil || CommandLine.arguments.contains("--preload-only") || CommandLine.arguments.contains("--tab-v5-only") {
+                print("Use --album=<series-id> with an optional --episode=<child-id>")
+                exit(2)
+            }
             if CommandLine.arguments.contains("--tab-v5-only") {
                 stage = "batch-video-tab"
                 let episodes = CommandLine.arguments.filter { $0.hasPrefix("--episode=") }
@@ -118,7 +123,19 @@ import CoreVideo
             let track: VideoTrack
             let preload = CommandLine.arguments.contains("--preload-only")
             let seriesID: String?
-            if preload {
+            var isAlbumEpisode = false
+            if let album {
+                stage = "album"
+                let card = Drama(id: album, title: "", coverURL: "", summary: "", episodeCount: 0)
+                let detail = try await api.detail(drama: card)
+                guard let child = detail.episodes.first(where: { explicit == nil || $0.id == explicit }),
+                      child.isAlbumEpisode else { throw MediaError.unavailable }
+                requested = child.id
+                seriesID = detail.drama.id
+                isAlbumEpisode = true
+                print("album_episodes=\(detail.episodes.count) selected_index=\(child.index)")
+                stage = "track"
+            } else if preload {
                 guard let explicit else { print("--preload-only requires --episode=<id>"); exit(2) }
                 requested = explicit
                 seriesID = nil
@@ -129,10 +146,12 @@ import CoreVideo
                 let detail = try await api.detail(drama: drama)
                 guard let episode = detail.episodes.first else { throw MediaError.unavailable }
                 requested = explicit ?? episode.id
-                seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
+                let selected = detail.episodes.first { $0.id == requested }
+                seriesID = selected != nil ? detail.drama.id : nil
+                isAlbumEpisode = selected?.isAlbumEpisode ?? false
             }
             do {
-                track = try await preload ? preloadOnly(requested, api: api) : api.track(episodeID: requested, seriesID: seriesID)
+                track = try await preload ? preloadOnly(requested, api: api) : api.track(episodeID: requested, seriesID: seriesID, isAlbumEpisode: isAlbumEpisode)
             } catch {
                 print("playback_trace=\(await api.lastPlaybackTrace)")
                 throw error
@@ -153,7 +172,7 @@ import CoreVideo
                 if item.mediaType == .video && video == nil {
                     let output = AVAssetReaderTrackOutput(track: item, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
                     reader.add(output); video = output
-                } else if item.mediaType == .audio && audio == nil {
+                } else if item.mediaType == .audio && audio == nil && !isAlbumEpisode {
                     let output = AVAssetReaderTrackOutput(track: item, outputSettings: [AVFormatIDKey:kAudioFormatLinearPCM])
                     reader.add(output); audio = output
                 }

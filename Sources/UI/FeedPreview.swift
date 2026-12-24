@@ -156,10 +156,13 @@ final class FeedPreview: ObservableObject {
                 }
                 let episodeID: String
                 let seriesID: String
+                let isAlbumEpisode: Bool
                 let startPosition: Double
                 if !fastVID.isEmpty {
+                    // Only ordinary cards supply a direct video ID. Albums resolve their child series from detail.
                     episodeID = fastVID
                     seriesID = drama.id
+                    isAlbumEpisode = false
                     startPosition = resume?.position ?? 0
                     self?.episodeID = episodeID
                     self?.loadDetail(drama, ticket: ticket)
@@ -169,12 +172,14 @@ final class FeedPreview: ObservableObject {
                     guard let selected = detail.feedSelection(resume) else { throw HGError.message("这部剧暂时没有可播放剧集") }
                     episodeID = selected.episode.id
                     seriesID = detail.drama.id
+                    isAlbumEpisode = selected.episode.isAlbumEpisode
                     startPosition = selected.position
                     guard self?.ticket == ticket else { return }
                     self?.episodeID = episodeID
                     self?.detail = detail
                 }
-                let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality)
+                let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality,
+                                                            isAlbumEpisode: isAlbumEpisode)
                 try Task.checkCancellation()
                 let item: AVPlayerItem
                 if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: episodeID) {

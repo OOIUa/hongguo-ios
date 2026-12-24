@@ -59,6 +59,9 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     }
     for route in [DramaAPI.MultiModelRoute.preload, .player, .legacy] {
         let payload = try DramaAPI.multiModelPayload(episodeID: "1234", route: route)
+        let upload = try DramaAPI.multiModelPayload(episodeID: "1234", route: route, isAlbumEpisode: true)
+        precondition(upload["mixed_video_id_map"] as? [String: [String]] == ["1001":["1234"]])
+        if route == .legacy { precondition(upload["content_type"] as? Int == 1001) }
         let options = ProtocolJSON.dictionary(payload["biz_param"])
         let contentType = route == .preload ? "1004" : "1"
         precondition(payload["mixed_video_id_map"] as? [String: [String]] == [contentType:["1234"]])
@@ -291,6 +294,31 @@ private func checkPreloadModels(model: [String: Any], modelText: String) throws 
         return try DramaAPI.mobileVideoModel(bytes, episodeID: "1234", route: .preload)
     }
     let row = ["video_model":modelText]
+    for route in [DramaAPI.MultiModelRoute.preload, .player] {
+        func upload(_ payload: [String: Any]) throws -> [String: Any]? {
+            let bytes = try ProtocolJSON.data(["code": 0, "data": payload])
+            return try DramaAPI.mobileVideoModel(bytes, episodeID: "1234", route: route, isAlbumEpisode: true)
+        }
+        let valid = try upload(["1001": ["1234": row]])
+        let wrongType = try upload(["1004": ["1234": row]])
+        let wrongID = try upload(["1001": ["5678": row], "video_model_data": ["1234": row]])
+        let wrongChild = try upload(["1001": ["1234": ["episode_id": "5678", "video_model": model]]])
+        let wrongSeries = try upload(["1001": ["1234": ["series_id_str": "5678", "video_model": model]]])
+        let wrongIndex = try upload(["1004": [:], "video_model_data": ["1234": row]])
+        let singleData = try ProtocolJSON.data(["code": 0, "data": ["video_model": model, "content_type": 1001]])
+        let single = try DramaAPI.albumVideoModel(singleData, episodeID: "1234", single: true)
+        let missingIndex = try DramaAPI.albumVideoModel(singleData, episodeID: "1234")
+        precondition(valid?["video_list"] != nil && wrongType == nil && wrongID == nil && wrongChild == nil)
+        precondition(wrongSeries == nil && wrongIndex == nil && single?["video_list"] != nil && missingIndex == nil)
+        do {
+            _ = try upload(["1001": ["1234": ["is_private": true, "video_model": model]]])
+            preconditionFailure("Private album upload accepted")
+        } catch is DramaAPI.PlaybackRefusal {}
+        do {
+            _ = try upload(["1001": ["1234": ["can_play": false, "video_model": model]]])
+            preconditionFailure("Restricted album upload accepted")
+        } catch is DramaAPI.PlaybackRefusal {}
+    }
     for payload: [String: Any] in [
         ["1004":["1234":row], "1":["1234":["episode_id":"5678"]]],
         ["video_model_data":["1234":["video_model":model]]],

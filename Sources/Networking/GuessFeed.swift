@@ -546,7 +546,11 @@ enum GuessFeed {
                     let title = first(detail["series_title"], raw["series_title"], detail["book_name"], raw["book_name"], detail["title"], raw["title"])
                     guard let id = numericID(detail["series_id"], raw["series_id"], detail["book_id"], raw["book_id"]),
                           id.count <= 24, !title.isEmpty, seen.insert(id).inserted else { continue }
-                    let firstVID = extractFirstEpisodeVID(raw: raw, detail: detail)
+                    let isAlbum = [card, raw, detail].contains { record in
+                        let type = ProtocolJSON.integer(record["content_type"])
+                        return type == 1003 || type == 1001 || record["album_info"] != nil
+                    }
+                    let firstVID = isAlbum ? "" : extractFirstEpisodeVID(raw: raw, detail: detail)
                     let commentCount = extractFirstEpisodeCommentCount(raw: raw, detail: detail)
                     dramas.append(Drama(
                         id: id,
@@ -555,7 +559,8 @@ enum GuessFeed {
                         summary: first(row["series_intro"], row["video_desc"]),
                         episodeCount: max(0, ProtocolJSON.integer(row["episode_cnt"])),
                         firstEpisodeVID: firstVID,
-                        commentCount: commentCount
+                        commentCount: commentCount,
+                        studio: first(raw["copyright"], detail["copyright"])
                     ))
                     let recFilter = filterRecord(raw) ?? filterRecord(detail) ?? cardRecFilter
                     let groupID = numericID(raw["recommend_group_id"], detail["recommend_group_id"], recFilter?["rec_group_id"])

@@ -9,8 +9,11 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
     let episodeCount: Int
     var firstEpisodeVID: String = ""
     var commentCount: Int64 = 0
+    var score: Double?
+    var studio: String
 
-    init(id: String, title: String, coverURL: String, summary: String, episodeCount: Int, firstEpisodeVID: String = "", commentCount: Int64 = 0) {
+    init(id: String, title: String, coverURL: String, summary: String, episodeCount: Int, firstEpisodeVID: String = "", commentCount: Int64 = 0,
+         score: Double? = nil, studio: String = "") {
         self.id = id
         self.title = title
         self.coverURL = coverURL
@@ -18,10 +21,12 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
         self.episodeCount = episodeCount
         self.firstEpisodeVID = firstEpisodeVID
         self.commentCount = max(0, commentCount)
+        self.score = score.flatMap { $0 > 0 && $0 <= 10 ? $0 : nil }
+        self.studio = studio.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, coverURL, summary, episodeCount, firstEpisodeVID, commentCount
+        case id, title, coverURL, summary, episodeCount, firstEpisodeVID, commentCount, score, studio
     }
 
     init(from decoder: Decoder) throws {
@@ -32,6 +37,8 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
         summary = try fields.decode(String.self, forKey: .summary)
         episodeCount = try fields.decode(Int.self, forKey: .episodeCount)
         firstEpisodeVID = try fields.decodeIfPresent(String.self, forKey: .firstEpisodeVID) ?? ""
+        score = try fields.decodeIfPresent(Double.self, forKey: .score).flatMap { $0 > 0 && $0 <= 10 ? $0 : nil }
+        studio = try fields.decodeIfPresent(String.self, forKey: .studio) ?? ""
         commentCount = max(0, try fields.decodeIfPresent(Int64.self, forKey: .commentCount) ?? 0)
     }
 
@@ -43,6 +50,8 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
         try fields.encode(summary, forKey: .summary)
         try fields.encode(episodeCount, forKey: .episodeCount)
         if !firstEpisodeVID.isEmpty { try fields.encode(firstEpisodeVID, forKey: .firstEpisodeVID) }
+        try fields.encodeIfPresent(score, forKey: .score)
+        if !studio.isEmpty { try fields.encode(studio, forKey: .studio) }
         if commentCount > 0 { try fields.encode(commentCount, forKey: .commentCount) }
     }
 }
@@ -53,7 +62,11 @@ struct Episode: Identifiable, Codable, Hashable, Sendable {
     let title: String
     var commentCount: Int64 = 0
 
-    init(id: String, index: Int, title: String, commentCount: Int64 = 0) {
+    // Preserve the content type across offline queue and player session restoration.
+    let isAlbumEpisode: Bool
+
+    init(id: String, index: Int, title: String, commentCount: Int64 = 0, isAlbumEpisode: Bool = false) {
+        self.isAlbumEpisode = isAlbumEpisode
         self.id = id
         self.index = index
         self.title = title
@@ -61,13 +74,14 @@ struct Episode: Identifiable, Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, index, title, commentCount
+        case id, index, title, commentCount, isAlbumEpisode
     }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(String.self, forKey: .id)
         index = try fields.decode(Int.self, forKey: .index)
+        isAlbumEpisode = try fields.decodeIfPresent(Bool.self, forKey: .isAlbumEpisode) ?? false
         title = try fields.decode(String.self, forKey: .title)
         commentCount = max(0, try fields.decodeIfPresent(Int64.self, forKey: .commentCount) ?? 0)
     }
@@ -76,6 +90,7 @@ struct Episode: Identifiable, Codable, Hashable, Sendable {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(id, forKey: .id)
         try fields.encode(index, forKey: .index)
+        if isAlbumEpisode { try fields.encode(true, forKey: .isAlbumEpisode) }
         try fields.encode(title, forKey: .title)
         if commentCount > 0 { try fields.encode(commentCount, forKey: .commentCount) }
     }
@@ -96,6 +111,7 @@ struct DramaDetail: Sendable {
     let episodes: [Episode]
     /// Empty when the platform returns no cast data (also true for the web fallback).
     var cast: [CastMember] = []
+    var tags: [String] = []
     var hotScore: Int64 = 0
     var heatText: String = ""
     var favorites: Int64 = 0
@@ -111,12 +127,22 @@ struct DramaDetail: Sendable {
 
     var followDrama: Drama {
         Drama(id: drama.id, title: drama.title, coverURL: drama.coverURL, summary: drama.summary,
-              episodeCount: latestEpisodeIndex, firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
-              commentCount: drama.commentCount)
+              episodeCount: latestEpisodeIndex,
+              firstEpisodeVID: episodes.first?.isAlbumEpisode == true ? "" : episodes.first?.id ?? drama.firstEpisodeVID,
+              commentCount: drama.commentCount, score: drama.score, studio: drama.studio)
     }
 }
 
 enum SeriesMetricFormat {
+    /// Display ratings have a ten-point scale. The catalogue's raw "score" differs from its review rating.
+    static func rating(_ label: String) -> Double? {
+        let text = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let number = text.hasSuffix("分") ? String(text.dropLast()).trimmingCharacters(in: .whitespaces) : text
+        guard number.range(of: #"^[0-9]{1,2}(?:[.][0-9]{1,2})?$"#, options: .regularExpression) != nil,
+              let value = Double(number), value > 0, value <= 10 else { return nil }
+        return value
+    }
+
     /// Detail-page counters: `8480 万`, `59 万`, `1 亿`; returns empty string for non-positive values.
     static func compactWan(_ value: Int64) -> String {
         guard value > 0 else { return "" }

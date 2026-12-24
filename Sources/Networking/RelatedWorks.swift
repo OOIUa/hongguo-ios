@@ -137,7 +137,8 @@ enum RelatedWorks {
                 }
                 let season = !tag.isEmpty ? tag : (seasonNumber > 0 ? "第\(seasonNumber)季" : "")
                 works.append(RelatedWork(drama: Drama(id: id, title: title, coverURL: ProtocolJSON.text(row["cover"]).replacingOccurrences(of: "\\/", with: "/"),
-                    summary: ProtocolJSON.text(row["video_desc"]), episodeCount: episodes), season: season, upcoming: upcoming, seasonNumber: seasonNumber))
+                    summary: ProtocolJSON.text(row["video_desc"]), episodeCount: episodes,
+                    studio: ProtocolJSON.text(row["copyright"])), season: season, upcoming: upcoming, seasonNumber: seasonNumber))
             }
         }
         return works

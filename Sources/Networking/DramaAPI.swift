@@ -242,7 +242,12 @@ actor DramaAPI {
             let data = try await catalogue(ids: [drama.id])
             // A concurrent follow refresh may have populated the cache while we were waiting.
             if let cached = cachedDetail(drama.id), cached.latestEpisodeIndex >= minimumEpisodeIndex { return cached }
-            guard let result = parseDetail(drama, in: data), result.latestEpisodeIndex >= minimumEpisodeIndex else { continue }
+            let video = Self.catalogueVideo(drama.id, in: data)
+            guard let result = try await resolveDetail(drama, video: video), result.latestEpisodeIndex >= minimumEpisodeIndex else {
+                if ProtocolJSON.text(video["content_type"]) == "1003" { throw HGError.message("暂未取得完整的合集分集列表") }
+                continue
+            }
+            if let newer = cachedDetail(drama.id), newer.latestEpisodeIndex > result.latestEpisodeIndex { return newer }
             cacheDetail(result)
             return result
         }
@@ -261,13 +266,35 @@ actor DramaAPI {
         var updated = [String: DramaDetail]()
         for drama in valid {
             try Task.checkCancellation()
-            guard let result = parseDetail(drama, in: data), result.latestEpisodeIndex >= drama.episodeCount else { continue }
+            let video = Self.catalogueVideo(drama.id, in: data)
+            guard let result = try await resolveDetail(drama, video: video), result.latestEpisodeIndex >= drama.episodeCount else { continue }
             if let old = cachedDetail(drama.id),
                old.episodes.count > result.episodes.count || old.latestEpisodeIndex > result.latestEpisodeIndex { continue }
             cacheDetail(result)
             updated[drama.id] = result
         }
         return updated
+    }
+
+    /// Home cards settle together. Reuse the catalogue already loaded for preview or detail,
+    /// then fetch missing ratings in batches. A zero in this local cache means no published rating.
+    func homeRatings(for cards: [Drama]) async throws -> [String: Double] {
+        var result = [String: Double](), missing = [String](), seen = Set<String>()
+        for card in cards where ProtocolJSON.identifier(card.id) != nil && seen.insert(card.id).inserted {
+            if let cached = cachedDetail(card.id) { result[card.id] = cached.drama.score ?? 0 }
+            else { missing.append(card.id) }
+        }
+        for start in stride(from: 0, to: missing.count, by: Self.detailBatchSize) {
+            try Task.checkCancellation()
+            let batch = Array(missing.dropFirst(start).prefix(Self.detailBatchSize))
+            let data = try await catalogue(ids: batch)
+            for id in batch {
+                let video = Self.catalogueVideo(id, in: data)
+                guard !video.isEmpty, Self.matchesSeries(video, id: id) else { continue }
+                result[id] = Self.reviewRating(video) ?? 0
+            }
+        }
+        return result
     }
 
     private func catalogue(ids: [String]) async throws -> [String: Any] {
@@ -279,8 +306,21 @@ actor DramaAPI {
         return ProtocolJSON.dictionary(response["data"])
     }
 
-    private func parseDetail(_ drama: Drama, in data: [String: Any]) -> DramaDetail? {
-        let entry = ProtocolJSON.dictionary(data[drama.id]), video = ProtocolJSON.dictionary(entry["video_data"])
+    private static func catalogueVideo(_ id: String, in data: [String: Any]) -> [String: Any] {
+        ProtocolJSON.dictionary(ProtocolJSON.dictionary(data[id])["video_data"])
+    }
+
+    // History and follows may carry only an ID. The catalogue identifies a creator album even
+    // when its ordinary video_list is empty or contains a preview.
+    private func resolveDetail(_ drama: Drama, video: [String: Any]) async throws -> DramaDetail? {
+        guard ProtocolJSON.text(video["content_type"]) == "1003" else { return parseDetail(drama, video: video) }
+        guard Self.matchesSeries(video, id: drama.id) else { return nil }
+        let response = try await api(path: "/novel/player/album_detail/v1/",
+            body: ["album_id": drama.id, "series_ids": [Int64](), "need_video_detail_info": true, "biz_param": ["video_platform": 3]])
+        return parseCreatorAlbum(drama, data: ProtocolJSON.dictionary(response["data"]))
+    }
+
+    private func parseDetail(_ drama: Drama, video: [String: Any]) -> DramaDetail? {
         if let series = ProtocolJSON.identifier(video["series_id"]), series != drama.id { return nil }
         let intro = ProtocolJSON.text(video["series_intro"])
         var episodes = [Episode]()
@@ -304,7 +344,9 @@ actor DramaAPI {
             summary: intro.isEmpty ? drama.summary : intro,
             episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])),
             firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
-            commentCount: max(episodes.first?.commentCount ?? 0, drama.commentCount)
+            commentCount: max(episodes.first?.commentCount ?? 0, drama.commentCount),
+            score: Self.reviewRating(video) ?? drama.score,
+            studio: firstText(video["copyright"], drama.studio)
         )
         let serializing = Self.serializing(video["series_status"])
         let update = ProtocolJSON.dictionary(video["update_info"])
@@ -313,6 +355,7 @@ actor DramaAPI {
             drama: updated,
             episodes: episodes,
             cast: castMembers(video),
+            tags: Self.categoryTags(video),
             hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
             heatText: Self.heatText(from: video),
             favorites: max(0, ProtocolJSON.int64(video["followed_cnt"])),
@@ -372,9 +415,25 @@ actor DramaAPI {
         throw failure
     }
 
-    func track(episodeID: String, seriesID: String? = nil, quality: String = "") async throws -> VideoTrack {
+    func track(episodeID: String, seriesID: String? = nil, quality: String = "", isAlbumEpisode: Bool = false) async throws -> VideoTrack {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
         let requestedQuality = PlaybackQuality.normalize(quality)
+        if isAlbumEpisode {
+            // Creator uploads use the child ID with type 1001. A drama-only lookup or public
+            // share page may return a different item or just a preview of the collection.
+            guard let seriesID, ProtocolJSON.identifier(seriesID) != nil, seriesID != episodeID else {
+                throw HGError.message("合集分集编号无效")
+            }
+            return try await Self.withPlaybackBudget(Self.playbackBudget) {
+                try await self.playbackTrack(routes: [],
+                    identity: { try await self.freshPlaybackIdentity() },
+                    preload: { try await self.readMobilePlayback(episodeID: episodeID, identity: $0, route: .preload, isAlbumEpisode: true) },
+                    mobile: { try await self.readMobilePlayback(episodeID: episodeID, identity: $0, route: .player, isAlbumEpisode: true) },
+                    single: { try await self.readSingleV5(episodeID: episodeID, identity: $0, isAlbumEpisode: true) },
+                    read: { _, _ in .invalid },
+                    use: { try await self.modelTrack($0, quality: requestedQuality) })
+            }
+        }
         // device_level=3 makes the server ship some episodes' 360P–720P as undecodable bytevc2, leaving only
         // 1080P; level 1 serves normal episodes the same ladder (synchronized from hongguoTV 0.1.12).
         let biz: [String: Any] = ["detail_page_version":0,"device_level":1,"disable_digg_stat":false,"need_all_video_definition":true,
@@ -891,10 +950,14 @@ actor DramaAPI {
         return .model(ProtocolJSON.dictionary(ProtocolJSON.dictionary(ProtocolJSON.dictionary(response["data"])[episodeID])["video_model"]))
     }
 
-    private func readSingleV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
+    private func readSingleV5(episodeID: String, identity: RegisteredIdentity, isAlbumEpisode: Bool = false) async throws -> PlaybackRead {
         let (request, body) = try await Self.singleV5Request(episodeID: episodeID, identity: identity,
-            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000))
+            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000), isAlbumEpisode: isAlbumEpisode)
         let data = try await fetch(url: request.url, body: body, headers: request.headers, timeout: 8, playback: true)
+        if isAlbumEpisode {
+            guard !data.isEmpty else { return .empty }
+            return try Self.albumVideoModel(data, episodeID: episodeID, single: true).map { .model($0) } ?? .invalid
+        }
         return try Self.singlePlaybackRead(data, episodeID: episodeID)
     }
 
@@ -922,12 +985,12 @@ actor DramaAPI {
         return .model(model)
     }
 
-    func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
+    func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute, isAlbumEpisode: Bool = false) async throws -> PlaybackRead {
         let (request, body) = try await Self.multiModelRequest(episodeID: episodeID, route: route, identity: identity,
-            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000))
+            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000), isAlbumEpisode: isAlbumEpisode)
         let data = try await fetch(url: request.url, body: body, headers: request.headers, timeout: 8, playback: true)
         guard !data.isEmpty else { return .empty }
-        return try Self.mobileVideoModel(data, episodeID: episodeID, route: route).map { .model($0) } ?? .invalid
+        return try Self.mobileVideoModel(data, episodeID: episodeID, route: route, isAlbumEpisode: isAlbumEpisode).map { .model($0) } ?? .invalid
     }
 
     // MARK: Single-episode endpoint (2026-11-11)
@@ -1177,26 +1240,65 @@ actor DramaAPI {
         guard let id = ProtocolJSON.identifier(row["series_id"] ?? row["book_id"]) else { return nil }
         let title = stripHTML(firstText(row["title"],row["series_title"],row["book_name"]))
         guard !title.isEmpty else { return nil }
-        let vid = ProtocolJSON.identifier(row["vid"]) ?? ""
+        let vid = ProtocolJSON.integer(row["content_type"]) == 1003 ? "" : ProtocolJSON.identifier(row["vid"]) ?? ""
         let commentCount = max(0, ProtocolJSON.int64(row["comment_count"]))
         return Drama(id: id, title: title, coverURL: cleanURL(firstText(row["cover"],row["series_cover"],row["thumb_url"])),
             summary: stripHTML(firstText(row["video_desc"],row["series_intro"],row["abstract"])),
             episodeCount: ProtocolJSON.integer(row["episode_cnt"] ?? row["episode_count"]),
             firstEpisodeVID: vid,
-            commentCount: commentCount)
+            commentCount: commentCount, studio: ProtocolJSON.text(row["copyright"]))
     }
     private func parseSearch(_ cell: [String: Any]) -> Drama? {
         let vd = ProtocolJSON.dictionary(cell["video_detail"]), value = cell["video_data"]
         let vdata = ProtocolJSON.dictionary((value as? [Any])?.first ?? value), inner = ProtocolJSON.dictionary(vdata["video_detail"])
+        if ProtocolJSON.text(vdata["content_type"]) == "1003" {
+            let id = firstText(cell["book_id"], cell["search_result_id"], cell["series_id"])
+            guard Self.matchesSeries(vdata, id: id) else { return nil }
+            return creatorAlbumCard(id: id, album: ProtocolJSON.dictionary(vdata["album_info"]))
+        }
         let count = max(ProtocolJSON.integer(vd["episode_cnt"]),ProtocolJSON.integer(vdata["episode_cnt"]),ProtocolJSON.integer(inner["episode_cnt"]))
         guard count > 0 else { return nil }
         let highlight = ProtocolJSON.dictionary(ProtocolJSON.dictionary(cell["search_high_light"])["title"])
         return parseDrama(["series_id":firstText(cell["book_id"],cell["search_result_id"],cell["series_id"]),
             "title":firstText(highlight["text"],vd["series_title"],vdata["title"],inner["series_title"]),"episode_cnt":count,
             "cover":firstText(vdata["cover"],inner["series_cover"]),"series_intro":firstText(inner["series_intro"],vd["series_intro"]),
-            "vid":firstText(vdata["vid"],inner["vid"])])
+            "copyright":firstText(vdata["copyright"],inner["copyright"]),"vid":firstText(vdata["vid"],inner["vid"])])
     }
     private func firstText(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }
+    static func reviewRating(_ video: [String: Any]) -> Double? {
+        for item in ProtocolJSON.array(video["secondary_infos"]) {
+            let info = ProtocolJSON.dictionary(item)
+            guard ProtocolJSON.integer(info["data_type"]) == 4,
+                  let value = info["content"] as? String, value.hasSuffix("分") else { continue }
+            if let rating = SeriesMetricFormat.rating(value) { return rating }
+        }
+        return nil
+    }
+
+    static func categoryTags(_ video: [String: Any]) -> [String] {
+        var tags = [String]()
+        func add(_ raw: Any?) {
+            guard let text = raw as? String else { return }
+            let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, value.count <= 30, !tags.contains(value), tags.count < 12 else { return }
+            tags.append(value)
+        }
+        var schema = video["category_schema"]
+        if let text = schema as? String, text.utf8.count <= 65_536 {
+            schema = try? JSONSerialization.jsonObject(with: Data(text.utf8))
+        }
+        for item in ProtocolJSON.array(schema) { add(ProtocolJSON.dictionary(item)["name"]) }
+        for item in ProtocolJSON.array(video["secondary_infos"]) {
+            let info = ProtocolJSON.dictionary(item)
+            if ProtocolJSON.integer(info["data_type"]) == 3 { add(info["content"]) }
+        }
+        for item in ProtocolJSON.array(video["cover_tag_info_list"]) {
+            let tag = ProtocolJSON.dictionary(item)
+            add(item as? String ?? (tag["text"] ?? tag["content"] ?? tag["name"]) as? String)
+        }
+        return tags
+    }
+
     /// 官方详情把热度文案放在 `series_sub_title_list`，例如「红果热度值8480万」。
     static func heatText(from video: [String: Any]) -> String {
         for item in ProtocolJSON.array(video["series_sub_title_list"]) {
@@ -1235,5 +1337,62 @@ actor DramaAPI {
         while plaintext.last == 0 { plaintext.removeLast() }
         guard let address = String(data: plaintext, encoding: .utf8) else { throw HGError.message("片源地址解密失败") }
         return address
+    }
+}
+
+extension DramaAPI {
+    private static func albumIdentifier(_ row: [String: Any], _ key: String) -> String? {
+        let exact = ProtocolJSON.text(row[key + "_str"]), raw = ProtocolJSON.text(row[key])
+        guard exact.isEmpty || raw.isEmpty || exact == raw else { return nil }
+        if let number = row[key] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        if let number = row[key + "_str"] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        return ProtocolJSON.identifier(exact.isEmpty ? raw : exact)
+    }
+
+    static func albumUnavailable(_ row: [String: Any]) -> Bool {
+        ProtocolJSON.bool(row["disable_play"]) || ProtocolJSON.bool(row["is_private"])
+    }
+
+    static func matchesSeries(_ row: [String: Any], id: String) -> Bool {
+        !albumUnavailable(row) && ((row["series_id"] == nil && row["series_id_str"] == nil) || albumIdentifier(row, "series_id") == id)
+    }
+
+    // Search includes just the first preview. Do not advertise it as a complete episode list.
+    private func creatorAlbumCard(id: String, album: [String: Any]) -> Drama? {
+        let count = ProtocolJSON.integer(album["episode_cnt"])
+        let title = stripHTML(ProtocolJSON.text(album["title"])).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.albumIdentifier(album, "album_id") == id, !Self.albumUnavailable(album),
+              !title.isEmpty, count > 0 else { return nil }
+        let author = ProtocolJSON.dictionary(ProtocolJSON.dictionary(album["ugc_user_info"])["base_info"])
+        return Drama(id: id, title: title, coverURL: cleanURL(ProtocolJSON.text(album["cover"])),
+            summary: stripHTML(ProtocolJSON.text(album["intro"])), episodeCount: count,
+            studio: ProtocolJSON.text(author["user_name"]).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func parseCreatorAlbum(_ drama: Drama, data: [String: Any]) -> DramaDetail? {
+        let album = ProtocolJSON.dictionary(data["album_data"])
+        let rows = ProtocolJSON.array(album["video_detail_list"])
+        guard !ProtocolJSON.bool(data["has_more"]), !ProtocolJSON.bool(album["has_more"]),
+              var card = creatorAlbumCard(id: drama.id, album: album), card.episodeCount == rows.count else { return nil }
+        var ids = Set<String>(), indices = Set<Int>(), episodes = [Episode]()
+        for value in rows {
+            let row = ProtocolJSON.dictionary(value), videos = ProtocolJSON.array(row["video_list"])
+            guard ProtocolJSON.text(row["content_type"]) == "1001", !Self.albumUnavailable(row),
+                  let id = Self.albumIdentifier(row, "series_id"), id != drama.id, ids.insert(id).inserted,
+                  videos.count == 1 else { return nil }
+            let video = ProtocolJSON.dictionary(videos.first)
+            let index = ProtocolJSON.integer(video["vid_index"]), vid = ProtocolJSON.text(video["vid"])
+            // The album usually leaves vid blank. Individual 1001 details use the child series ID.
+            guard !Self.albumUnavailable(video), vid.isEmpty || vid == id, index > 0, index <= rows.count,
+                  indices.insert(index).inserted else { return nil }
+            let title = ProtocolJSON.text(row["series_title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            episodes.append(Episode(id: id, index: index, title: title.isEmpty ? "第\(index)集" : String(title.prefix(30)),
+                commentCount: ProtocolJSON.int64(video["comment_count"]), isAlbumEpisode: true))
+        }
+        episodes.sort { $0.index < $1.index }
+        // Leave the untyped first-episode shortcut empty for collections.
+        if card.studio.isEmpty { card.studio = drama.studio }
+        return DramaDetail(drama: card, episodes: episodes, favorites: max(0, ProtocolJSON.int64(album["followed_cnt"])),
+            serializing: Self.serializing(album["series_status"]))
     }
 }

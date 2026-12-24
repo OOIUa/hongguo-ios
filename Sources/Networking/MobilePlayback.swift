@@ -92,12 +92,12 @@ extension DramaAPI {
         deviceQuery(identity)
     }
 
-    static func multiModelPayload(episodeID: String, route: MultiModelRoute) throws -> [String: Any] {
+    static func multiModelPayload(episodeID: String, route: MultiModelRoute, isAlbumEpisode: Bool = false) throws -> [String: Any] {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
         var options: [String: Any] = ["detail_page_version":0, "device_level":route == .preload ? 2 : 1, "disable_digg_stat":false,
             "disable_video_relate_book":false, "need_all_video_definition":true, "need_mp4_align":false,
             "use_os_player":false, "use_server_dns":false, "video_platform":1024]
-        let contentType = route == .preload ? "1004" : "1"
+        let contentType = isAlbumEpisode ? "1001" : (route == .preload ? "1004" : "1")
         var payload: [String: Any] = ["mixed_video_id_map":[contentType:[episodeID]]]
         switch route {
         case .preload:
@@ -107,19 +107,19 @@ extension DramaAPI {
             payload["dr_scene"] = "player"
         case .legacy:
             payload["video_id"] = episodeID
-            payload["content_type"] = 1
+            payload["content_type"] = isAlbumEpisode ? 1001 : 1
         }
         payload["biz_param"] = options
         return payload
     }
 
-    static func mobileBody(episodeID: String, route: MultiModelRoute = .player) throws -> Data {
-        try HGCrypto.gzip(ProtocolJSON.data(multiModelPayload(episodeID: episodeID, route: route)))
+    static func mobileBody(episodeID: String, route: MultiModelRoute = .player, isAlbumEpisode: Bool = false) throws -> Data {
+        try HGCrypto.gzip(ProtocolJSON.data(multiModelPayload(episodeID: episodeID, route: route, isAlbumEpisode: isAlbumEpisode)))
     }
 
     static func multiModelRequest(episodeID: String, route: MultiModelRoute, identity: RegisteredIdentity,
-                                  signer: ProtocolSigner, now: Int64) async throws -> (request: SignedProtocolRequest, body: Data) {
-        let body = try mobileBody(episodeID: episodeID, route: route)
+                                  signer: ProtocolSigner, now: Int64, isAlbumEpisode: Bool = false) async throws -> (request: SignedProtocolRequest, body: Data) {
+        let body = try mobileBody(episodeID: episodeID, route: route, isAlbumEpisode: isAlbumEpisode)
         let device = deviceQuery(identity)
         let signed = try await signer.signedPlaybackV5(baseURL: route.url,
             query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device, now: now)
@@ -133,11 +133,13 @@ extension DramaAPI {
 
     /// 与 Android v0.8.5 共用单集请求格式。复用本地组件，不附带账号 Cookie。
     static func singleV5Request(episodeID: String, identity: RegisteredIdentity, signer: ProtocolSigner,
-                                now: Int64) async throws -> (request: SignedProtocolRequest, body: Data) {
+                                now: Int64, isAlbumEpisode: Bool = false) async throws -> (request: SignedProtocolRequest, body: Data) {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
         let options: [String: Any] = ["detail_page_version":0, "device_level":1, "need_all_video_definition":true,
             "need_mp4_align":false, "use_os_player":false, "use_server_dns":false, "video_platform":3]
-        let body = try HGCrypto.gzip(ProtocolJSON.data(["biz_param":options, "video_id":episodeID]))
+        var payload: [String: Any] = ["biz_param": options, "video_id": episodeID]
+        if isAlbumEpisode { payload["content_type"] = 1001 }
+        let body = try HGCrypto.gzip(ProtocolJSON.data(payload))
         let values = deviceQuery(identity)
         let signed = try await signer.signedPlaybackV5(baseURL: singleV5URL,
             query: values.keys.sorted().map { [$0, values[$0]!] }, body: body, device: mobileDevice(identity), now: now)
@@ -154,8 +156,13 @@ extension DramaAPI {
         return (SignedProtocolRequest(url: signed.url, headers: headers), body)
     }
 
-    private static func playbackRowMatches(_ row: [String: Any], episodeID: String) throws -> Bool {
+    private static func playbackRowMatches(_ row: [String: Any], episodeID: String, isAlbumEpisode: Bool = false) throws -> Bool {
         try checkPlaybackBusinessRejection(row)
+        if isAlbumEpisode {
+            if albumUnavailable(row) { throw PlaybackRefusal() }
+            guard matchesSeries(row, id: episodeID),
+                  row["content_type"] == nil || ProtocolJSON.text(row["content_type"]) == "1001" else { return false }
+        }
         for key in ["code", "Code"] where row[key] != nil {
             guard ProtocolJSON.text(row[key]) == "0" else { return false }
         }
@@ -170,14 +177,38 @@ extension DramaAPI {
         return true
     }
 
-    private static func episodePayload(_ data: Data, episodeID: String) throws -> [String: Any]? {
+    private static func episodePayload(_ data: Data, episodeID: String, isAlbumEpisode: Bool = false) throws -> [String: Any]? {
         guard data.count <= 2 * 1024 * 1024 else { throw HGError.message("播放信息过大") }
         guard ProtocolJSON.identifier(episodeID) != nil, let root = try? ProtocolJSON.object(data),
-              try playbackRowMatches(root, episodeID: episodeID),
+              try playbackRowMatches(root, episodeID: episodeID, isAlbumEpisode: isAlbumEpisode),
               root["code"] != nil || root["Code"] != nil else { return nil }
         let payload = ProtocolJSON.dictionary(root["data"])
-        guard !payload.isEmpty, try playbackRowMatches(payload, episodeID: episodeID) else { return nil }
+        guard !payload.isEmpty, try playbackRowMatches(payload, episodeID: episodeID, isAlbumEpisode: isAlbumEpisode) else { return nil }
         return payload
+    }
+
+    // A creator upload can be indexed under 1001, under video_model_data or directly by ID.
+    // A denial or an explicit index without this child must never fall through to another partition.
+    static func albumVideoModel(_ data: Data, episodeID: String, single: Bool = false) throws -> [String: Any]? {
+        guard let payload = try episodePayload(data, episodeID: episodeID, isAlbumEpisode: true) else { return nil }
+        let group: [String: Any]
+        if let uploads = payload["1001"] {
+            group = ProtocolJSON.dictionary(uploads)
+        } else if payload["1004"] != nil || payload["1"] != nil {
+            return nil
+        } else if let entries = payload["video_model_data"] {
+            group = ProtocolJSON.dictionary(entries)
+        } else if single && payload[episodeID] == nil {
+            group = [episodeID: payload]
+        } else {
+            group = payload
+        }
+        guard try playbackRowMatches(group, episodeID: episodeID, isAlbumEpisode: true) else { return nil }
+        let child = ProtocolJSON.dictionary(group[episodeID])
+        guard !child.isEmpty, try playbackRowMatches(child, episodeID: episodeID, isAlbumEpisode: true),
+              let model = singleVideoModel(child),
+              try playbackRowMatches(model, episodeID: episodeID, isAlbumEpisode: true) else { return nil }
+        return model
     }
 
     /// An indexed response is authoritative. Never substitute a sibling or an unindexed model.
@@ -199,8 +230,9 @@ extension DramaAPI {
         return model
     }
 
-    static func mobileVideoModel(_ data: Data, episodeID: String, route: MultiModelRoute = .player) throws -> [String: Any]? {
-        try indexedVideoModel(data, episodeID: episodeID, preferContentType: route == .preload)
+    static func mobileVideoModel(_ data: Data, episodeID: String, route: MultiModelRoute = .player, isAlbumEpisode: Bool = false) throws -> [String: Any]? {
+        if isAlbumEpisode { return try albumVideoModel(data, episodeID: episodeID) }
+        return try indexedVideoModel(data, episodeID: episodeID, preferContentType: route == .preload)
     }
 
     static func indexedVideoModel(_ data: Data, episodeID: String, preferContentType: Bool = true) throws -> [String: Any]? {

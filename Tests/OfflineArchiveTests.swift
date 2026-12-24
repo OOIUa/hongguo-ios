@@ -3,7 +3,7 @@ import Foundation
 
 @main struct OfflineArchiveTests {
     private static let drama = Drama(id: "7000000000000000011", title: "本机存储测试", coverURL: "", summary: "仅用于测试", episodeCount: 2)
-    private static let episode = Episode(id: "8000000000000000022", index: 1, title: "第 1 集")
+    private static let episode = Episode(id: "8000000000000000022", index: 1, title: "第 1 集", isAlbumEpisode: true)
     private static let other = Episode(id: "8000000000000000033", index: 2, title: "第 2 集")
     private static let video = Data(repeating: 0x55, count: 4096)
 
@@ -28,6 +28,7 @@ import Foundation
         precondition(args[1] == "restart")
         let loaded = try archive.list()
         precondition(loaded.count == 1 && loaded[0].drama == drama && loaded[0].episode == episode)
+        precondition(loaded[0].episode.isAlbumEpisode, "Offline restore lost creator upload type")
         let saved = try Data(contentsOf: archive.movie(loaded[0]))
         precondition(saved == video && loaded[0].definition == "720p")
         let replacement = Data(repeating: 0x77, count: 8192)

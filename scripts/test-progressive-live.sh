@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 if [[ "${1:-}" != "--live" ]]; then
-  echo "Usage: $0 --live [--simulator=<booted-UDID>] [--preload-only|--tab-v5-only] [--episode=<id> ...]"
+  echo "Usage: $0 --live [--simulator=<booted-UDID>] [--preload-only|--tab-v5-only|--album=<series-id>] [--episode=<id> ...]"
   exit 2
 fi
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"

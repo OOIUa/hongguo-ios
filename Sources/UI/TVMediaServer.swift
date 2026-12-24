@@ -40,7 +40,8 @@ final class TVMediaServer: @unchecked Sendable {
             }
         }
         guard !offline else { throw TVError.stale }
-        let track = try await DramaAPI.shared.track(episodeID: episode.id, seriesID: drama.id, quality: quality)
+        let track = try await DramaAPI.shared.track(episodeID: episode.id, seriesID: drama.id, quality: quality,
+                                                    isAlbumEpisode: episode.isAlbumEpisode)
         let stream = try await ProgressiveSource.open(track: track, episodeID: episode.id)
         do {
             try Task.checkCancellation()

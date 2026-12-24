@@ -56,6 +56,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     var movie: URL!
     var previewDetail: DramaDetail?
     var requests = [String]()
+    var albumRequests = [String]()
     var cancelledID: String?
     var failures = [Error]()
     var trackDelay: Duration?
@@ -63,8 +64,9 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         guard let previewDetail, previewDetail.drama.id == drama.id else { throw HGError.message("Missing test drama") }
         return previewDetail
     }
-    func track(episodeID: String, seriesID: String, quality: String) async throws -> VideoTrack {
+    func track(episodeID: String, seriesID: String, quality: String, isAlbumEpisode: Bool) async throws -> VideoTrack {
         requests.append(episodeID)
+        if isAlbumEpisode { albumRequests.append(episodeID) }
         if !failures.isEmpty { throw failures.removeFirst() }
         if let trackDelay { try await Task.sleep(for: trackDelay) }
         if episodeID == cancelledID { throw CancellationError() }
@@ -634,7 +636,12 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         // 1. Progressive playback with autoNext disabled still warms episode 2 early without full-file download or auto-queueing.
         app.autoNext = false
         app.preloadNext = true
-        let manual = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        // Use a creator catalogue to exercise both the foreground source and the next-item lookup.
+        api.albumRequests = []
+        let album = DramaDetail(drama: detail.drama, episodes: detail.episodes.map {
+            Episode(id: $0.id, index: $0.index, title: $0.title, isAlbumEpisode: true)
+        })
+        let manual = PlayerSession(request: PlaybackRequest(detail: album), app: app)
         manual.start()
         try await until("manual session player") { manual.player?.currentItem != nil }
         let manualQueue = manual.player as! AVQueuePlayer
@@ -653,7 +660,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("episode 2 playing and episode 3 warming") {
             manual.index == 1 && manual.rendered && manual.isPlaying && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"]
         }
-        precondition(api.requests == ["1", "2", "3"])
+        precondition(api.requests == ["1", "2", "3"] && api.albumRequests == api.requests)
         precondition(MediaPreparer.shared.downloads == downloadsBefore)
 
         // Turning off preloadNext cancels and releases the pre-warmed next stream immediately.

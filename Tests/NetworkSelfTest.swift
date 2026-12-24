@@ -133,6 +133,12 @@ import JavaScriptCore
         let feed = try GuessFeed.parse(ProtocolJSON.object(Data(#"{"code":0,"data":{"tab_item":[{"tab_type":3},{"tab_type":16,"session_id":"srv","cell_data":[{"cell_name":"猜你喜欢","cell_data":[{"video_data":[{"video_detail":{"series_id":7698294694886788121,"series_title":"测试甲","series_cover":"https:\/\/p3.example.invalid\/a.jpg","series_intro":"简介","episode_cnt":80}},{"book_id":"7697622096326708286","book_name":"测试乙","cover":"https://p3.example.invalid/b.jpg"},{"series_id":"7698294694886788121","series_title":"重复"},{"series_id":"bad","series_title":"无效"}]}]}]}]}}"#.utf8)))
         precondition(feed.dramas.map(\.id) == ["7698294694886788121", "7697622096326708286"] && feed.session == "srv")
         precondition(feed.served >= feed.dramas.count && feed.served > 0)
+        let uploadCard = try GuessFeed.parse(ProtocolJSON.object(Data(#"""
+        {"code":0,"data":{"tab_item":[{"tab_type":16,"cell_data":[{"cell_name":"猜你喜欢","cell_data":[
+          {"content_type":1003,"video_data":[{"video_detail":{"series_id":"7698294694886788121","series_title":"测试合集",
+              "video_list":[{"vid":"7700000000000000001","vid_index":1}]}}]}]}]}]}}
+        """#.utf8)))
+        precondition(uploadCard.dramas.count == 1 && uploadCard.dramas[0].firstEpisodeVID.isEmpty)
         precondition(feed.dramas[0].coverURL == "https://p3.example.invalid/a.jpg" && feed.dramas[0].episodeCount == 80)
         precondition((try? GuessFeed.parse(["code": 1])) == nil)
         precondition((try? GuessFeed.parse(["code": 0, "data": ["tab_item": [["tab_type": 16, "session_id": "a\nb"]]]])) == nil)
@@ -700,12 +706,16 @@ import JavaScriptCore
         print("PASS: playback speeds, manual/auto quality selection, device registration headers and recommendation identity persistence.")
         // Website boards: escaped router payload, page checks, and suggestion limits.
         func rankPage(_ route: String, number: Int = 1, success: Bool = true) -> String {
-            let json = #"["rank_\#(route)/page","content",{"isSuccess":\#(success),"rankList":[{"id":"701","seriesId":"701","rank":21,"title":"甲&乙","cover":"https://p.example.invalid/1.jpg","heatText":"9万热度","description":"it's","episodeCount":80},{"seriesId":"702","rank":22,"title":"丙","episodeVids":["1","2"]},{"seriesId":"bad","title":"无效"},{"seriesId":"701","title":"重复"}],"pagination":{"pageNum":\#(number),"totalPages":5}}]"#
+            let json = #"["rank_\#(route)/page","content",{"isSuccess":\#(success),"rankList":[{"id":"701","seriesId":"701","rank":21,"title":"甲&乙","cover":"https://p.example.invalid/1.jpg","heatText":"9万热度","scoreText":"9.4分","description":"it's","episodeCount":80},{"seriesId":"702","rank":22,"title":"丙","episodeVids":["1","2"]},{"seriesId":"bad","title":"无效"},{"seriesId":"701","title":"重复"}],"pagination":{"pageNum":\#(number),"totalPages":5}}]"#
             let escaped = json.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#x27;")
             return "<html><script data-fn-name=\"r\" data-fn-args='\(escaped)'></script></html>"
         }
         let boardPage = try WebsiteCatalog.parseRank(rankPage("hot-drama"), board: .all, page: 1)
         precondition(boardPage.entries.map(\.id) == ["701","702"] && boardPage.entries[0].drama.title == "甲&乙" && boardPage.entries[0].drama.summary == "it's")
+        precondition(boardPage.entries[0].drama.score == 9.4 && boardPage.entries[1].drama.score == nil)
+        for badLabel in ["0分", "11分", "NaN", "1e1", "9.6万", "5万人评分", "未评分"] {
+            precondition(SeriesMetricFormat.rating(badLabel) == nil)
+        }
         precondition(boardPage.entries[0].rank == 21 && boardPage.entries[0].drama.episodeCount == 80 && boardPage.entries[1].drama.episodeCount == 2 && boardPage.totalPages == 5)
         precondition((try? WebsiteCatalog.parseRank(rankPage("hot-ai-drama"), board: .all, page: 1)) == nil)
         precondition((try? WebsiteCatalog.parseRank(rankPage("hot-drama", success: false), board: .all, page: 1)) == nil)
@@ -1018,7 +1028,7 @@ private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
         switch number {
         case 1: body = #"{"code":0,"data":{}}"#
         case 2:
-            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"followed_cnt":59100,"series_status":0,"status":1,"update_info":{"show_update_frequency":" <b>每日18:00更新</b> "},"video_list":[{"vid":18446744073709551615,"vid_index":2,"comment_count":12500},{"vid":"1234","vid_index":1,"comment_count":856}]}}}}"#
+            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","copyright":" 千乘 ","category_schema":"[{\"name\":\"奇幻\"}]","secondary_infos":[{"data_type":4,"content":"9.4分"},{"data_type":3,"content":"奇幻"},{"data_type":3,"content":"成长"},{"data_type":3,"content":" "}],"episode_cnt":2,"followed_cnt":59100,"series_status":0,"status":1,"update_info":{"show_update_frequency":" <b>每日18:00更新</b> "},"video_list":[{"vid":18446744073709551615,"vid_index":2,"comment_count":12500},{"vid":"1234","vid_index":1,"comment_count":856}]}}}}"#
         case 3: body = #"{"code":110001}"#
         case 4: body = #"{"code":0,"search_tabs":[{"data":[],"has_more":false}]}"#
         case 5...7: body = #"{"code":0,"data":{}}"#
@@ -1058,6 +1068,58 @@ private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
         case 12: body = #"{"code":110001}"#
         case 13: body = #"{"code":0,"data":{"132":{"video_data":{"video_list":[{"vid":"1322","vid_index":2}]}}}}"#
         case 14: body = #"{"code":0,"data":{"132":{"video_data":{"video_list":[{"vid":"1323","vid_index":3}]}}}}"#
+        case 15:
+            body = #"""
+            {"code":0,"search_tabs":[{"data":[
+              {"book_id":"800","video_data":[{"content_type":1003,"series_id":"800","album_info":{
+                "album_id_str":"800","episode_cnt":2,"title":"合集","cover":"https://example.org/album.jpg",
+                "ugc_user_info":{"base_info":{"user_name":"作者"}},"video_detail_list":[{"series_id":"999"}]}}]},
+              {"book_id":"801","video_data":[{"content_type":1003,"album_info":{"album_id":"800","title":"错误","episode_cnt":2}}]},
+              {"book_id":"802","video_data":[{"content_type":1001,"album_info":{"album_id":"802","title":"单条","episode_cnt":2}}]}
+            ]}]}
+            """#
+        case 16:
+            body = #"{"code":0,"data":{"800":{"video_data":{"content_type":1003,"series_id":"800","video_list":[{"vid":"999"}]}}}}"#
+        case 17:
+            let payload = try! ProtocolJSON.object(requestBody())
+            precondition(request.httpMethod == "POST" && url.absoluteString.contains("/novel/player/album_detail/v1/?"))
+            precondition(payload["album_id"] as? String == "800" && (payload["series_ids"] as? [Any])?.isEmpty == true)
+            precondition(ProtocolJSON.bool(payload["need_video_detail_info"]))
+            precondition(ProtocolJSON.integer(ProtocolJSON.dictionary(payload["biz_param"])["video_platform"]) == 3)
+            body = #"""
+            {"code":0,"data":{"album_data":{"album_id":"800","episode_cnt":2,"title":"完整合集","series_status":1,"followed_cnt":53,
+              "video_detail_list":[
+                {"content_type":1001,"series_id_str":"9002","series_title":"下集","video_list":[{"vid":"9002","vid_index":2}]},
+                {"content_type":"1001","series_id":18446744073709551615,"series_title":"上集","video_list":[{"vid":"","vid_index":1,"disable_play":0}]}
+              ]}}}
+            """#
+        case 18:
+            body = #"{"code":0,"data":{"800":{"video_data":{"content_type":"1003"}},"803":{"video_data":{"content_type":1003}},"804":{"video_data":{"content_type":1003}},"805":{"video_data":{"content_type":1003}},"806":{"video_data":{"video_list":[{"vid":"8061"}]}}}}"#
+        case 19...22:
+            let id = ProtocolJSON.text(try! ProtocolJSON.object(requestBody())["album_id"])
+            let second = id == "803" ? "91" : "92"
+            let type = id == "804" ? 1003 : 1001
+            let disabled = id == "805" ? 1 : 0
+            body = """
+            {"code":0,"data":{"album_data":{"album_id":"\(id)","title":"不完整","episode_cnt":\(id == "800" ? 3 : 2),
+              "video_detail_list":[
+                {"content_type":1001,"series_id":"91","video_list":[{"vid_index":1}]},
+                {"content_type":\(type),"series_id":"\(second)","video_list":[{"vid_index":2,"disable_play":\(disabled)}]}
+              ]}}}
+            """
+        case 23:
+            body = #"{"code":0,"data":{"807":{"video_data":{"content_type":1003,"disable_play":true}}}}"#
+        case 24:
+            let ids = ProtocolJSON.text(try! ProtocolJSON.object(requestBody())["series_id"])
+            precondition(ids == "910,911,912,913")
+            body = #"""
+            {"code":0,"data":{
+                "910":{"video_data":{"series_id":"910","score":"8.0","hot_score":84800000,"secondary_infos":[{"data_type":4,"content":"9.4分"}]}},
+                "911":{"video_data":{"content_type":1003,"score":"8.1"}},
+                "912":{"video_data":{"series_id":"111","secondary_infos":[{"data_type":4,"content":"9.1分"}]}},
+                "913":{"video_data":{"secondary_infos":[{"data_type":27,"content":"9.2分"}]}}
+            }}
+            """#
         default: fatalError("Unexpected catalogue request")
         }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -1090,6 +1152,11 @@ private func checkCatalogue(resources: URL) async throws {
     let result = try await api.detail(drama: drama("123"))
     precondition(result.drama.title == "测试剧" && result.drama.summary == "简介" && result.drama.episodeCount == 2)
     precondition(result.episodes.map(\.id) == ["1234", "18446744073709551615"])
+    precondition(result.drama.score == 9.4 && result.drama.studio == "千乘" && result.tags == ["奇幻", "成长"])
+    let restored = try JSONDecoder().decode(Drama.self, from: JSONEncoder().encode(result.drama))
+    precondition(restored == result.drama)
+    let cachedRatings = try await api.homeRatings(for: [result.drama])
+    precondition(cachedRatings == ["123": 9.4])
     precondition(result.favorites == 59_100 && result.episodes.map(\.commentCount) == [856, 12_500])
     precondition(result.serializing == true && result.updateFrequency == "每日18:00更新")
     _ = try await api.detail(drama: drama("123")) // Successful response is cached.
@@ -1175,4 +1242,31 @@ private func checkCatalogue(resources: URL) async throws {
     let advanced = try await api.detail(drama: persisted, minimumEpisodeIndex: 3)
     precondition(advanced.latestEpisodeIndex == 3)
     print("PASS follow refresh, catalogue status, playable episode indices, partial responses and cancellation")
+
+    let albums = try await api.search(query: "合集", offset: 0)
+    precondition(albums.dramas.map(\.id) == ["800"])
+    let card = albums.dramas[0]
+    precondition(card.episodeCount == 2 && card.firstEpisodeVID.isEmpty && card.studio == "作者")
+    let album = try await api.detail(drama: card)
+    precondition(album.drama.id == card.id && album.drama.title == "完整合集" && album.drama.studio == "作者")
+    precondition(album.favorites == 53 && album.serializing == false)
+    precondition(album.episodes.map(\.id) == ["18446744073709551615", "9002"] && album.episodes.map(\.title) == ["上集", "下集"])
+    precondition(album.episodes.allSatisfy(\.isAlbumEpisode) && album.drama.firstEpisodeVID.isEmpty && album.followDrama.firstEpisodeVID.isEmpty)
+    let restoredUploads = try JSONDecoder().decode([Episode].self, from: JSONEncoder().encode(album.episodes))
+    let ordinary = try JSONDecoder().decode(Episode.self, from: Data(#"{"id":"1","index":1,"title":"旧分集"}"#.utf8))
+    precondition(restoredUploads == album.episodes && !ordinary.isAlbumEpisode)
+    let mixed = try await api.refreshedDetails([album.followDrama, drama("803"), drama("804"), drama("805"), drama("806")])
+    precondition(Array(mixed.keys) == ["806"])
+    let savedAlbum = try await api.detail(drama: card)
+    precondition(savedAlbum.episodes == album.episodes)
+    do {
+        _ = try await api.detail(drama: drama("807"))
+        fatalError("A disabled creator album must not be fetched or retried")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("合集"))
+    }
+    print("PASS creator album search, complete child IDs, mixed refresh and rejection of incomplete or restricted catalogues")
+    let ratings = try await api.homeRatings(for: ["910", "911", "912", "910", "913", "invalid"].map(drama))
+    precondition(ratings == ["910": 9.4, "911": 0, "913": 0] && CatalogueFixture.requests.count == 24)
+    print("PASS visible ratings in one batch, metadata, cache, exact series and score isolation")
 }
