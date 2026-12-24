@@ -12,7 +12,6 @@ struct PlayerScreen: View {
     @ObservedObject private var account = AccountService.shared
     @ObservedObject private var model: AppModel
     @StateObject private var session: PlayerSession
-    @ObservedObject private var sleepTimer: SleepTimerController
     @StateObject private var surface = PlayerSurface()
     @StateObject private var volumeController = SystemVolumeController()
     @State private var episodesVisible = false
@@ -81,9 +80,7 @@ struct PlayerScreen: View {
     init(request: PlaybackRequest, model: AppModel) {
         requestID = request.id
         self.model = model
-        let created = PlayerSession(request: request, app: model)
-        _session = StateObject(wrappedValue: created)
-        _sleepTimer = ObservedObject(wrappedValue: created.sleepTimer)
+        _session = StateObject(wrappedValue: PlayerSession(request: request, app: model))
         _portraitImmersive = State(initialValue: model.portraitHideStatusBar)
     }
 
@@ -775,19 +772,9 @@ struct PlayerScreen: View {
             .accessibilityHint("打开短剧详情")
             .accessibilityIdentifier("player.dramaTitle")
 
-            if let sleepBadge = sleepTimer.badgeText {
-                Button {
-                    moreSubview = .timer
-                    moreVisible = true
-                } label: {
-                    Label(sleepBadge, systemImage: "moon.zzz.fill")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Color(hex: 0xF08058))
-                        .padding(.horizontal, 9).frame(height: 34)
-                        .playerCapsule().frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("定时关闭，\(sleepBadge)")
-                .accessibilityIdentifier("player.sleepTimerBadge")
+            SleepTimerBadge(timer: session.sleepTimer) {
+                moreSubview = .timer
+                moreVisible = true
             }
 
             Button {
@@ -1082,7 +1069,7 @@ struct PlayerScreen: View {
         PlayerMoreSheet(
             model: model,
             session: session,
-            sleepTimer: sleepTimer,
+            sleepTimer: session.sleepTimer,
             pipPossible: surface.pipPossible,
             pipActive: surface.pipActive,
             portraitImmersive: !landscape && portraitImmersive,
@@ -1570,6 +1557,26 @@ private struct PlayerTouchLock: View {
             guard locked, !alwaysShow else { return }
             try? await Task.sleep(for: .seconds(4))
             if !Task.isCancelled { showUnlock = false }
+        }
+    }
+}
+
+/// The player owns the timer. Rebuilding the screen must not replace it with a new session's timer.
+private struct SleepTimerBadge: View {
+    @ObservedObject var timer: SleepTimerController
+    let open: () -> Void
+
+    var body: some View {
+        if let badge = timer.badgeText {
+            Button(action: open) {
+                Label(badge, systemImage: "moon.zzz.fill")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color(hex: 0xF08058))
+                    .padding(.horizontal, 9).frame(height: 34)
+                    .playerCapsule().frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("定时关闭，\(badge)")
+            .accessibilityIdentifier("player.sleepTimerBadge")
         }
     }
 }

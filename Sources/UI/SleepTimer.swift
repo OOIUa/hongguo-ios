@@ -222,16 +222,15 @@ final class SleepTimerController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
-                self.tick(deadline: deadline)
+                self.refresh()
             }
         }
     }
 
-    private func tick(deadline: Date) {
-        guard case let .countdown(activeDeadline, _, _) = mode, activeDeadline == deadline, !waitingForEpisodeEnd else {
-            return
-        }
-        let left = SleepTimerRules.remainingSeconds(until: deadline, from: Date())
+    /// A suspended app may resume an outstanding playback retry before the next timer tick.
+    func refresh(now: Date = Date()) {
+        guard case let .countdown(deadline, _, _) = mode, !waitingForEpisodeEnd else { return }
+        let left = SleepTimerRules.remainingSeconds(until: deadline, from: now)
         remainingSeconds = left
         guard left == 0 else { return }
         ticker?.cancel()

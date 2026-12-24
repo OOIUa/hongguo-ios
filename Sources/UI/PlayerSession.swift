@@ -180,7 +180,9 @@ final class PlayerSession: ObservableObject {
         accountToken = AccountService.shared.playbackToken
         historyOwner = AccountService.shared.historyOwner
         sleepTimer.isActivelyPlaying = { [weak self] in
-            guard let self else { return false }
+            // A late AVPlayer rate observation must not make an expired timer
+            // wait for another episode boundary while the next season loads.
+            guard let self, !self.finished, !self.stopped else { return false }
             return self.isPlaying || (self.player?.rate ?? 0) > 0
         }
         sleepTimer.onPauseRequested = { [weak self] in
@@ -455,7 +457,7 @@ final class PlayerSession: ObservableObject {
 
     func setSceneActive(_ active: Bool) {
         sceneActive = active
-        if !active { cancelSpeedPreview() }
+        if active { sleepTimer.refresh() } else { cancelSpeedPreview() }
         refreshWatchTime()
     }
 
@@ -1047,7 +1049,7 @@ final class PlayerSession: ObservableObject {
     /// Enqueues the prepared next episode directly into AVQueuePlayer when autoNext is on, or removes it when turned off.
     private func syncQueuedNextItem() {
         guard let qp = queuePlayer else { return }
-        if !app.autoNext || sleepTimer.blocksAutoAdvance {
+        if finished || !app.autoNext || sleepTimer.blocksAutoAdvance {
             if let queuedItem { qp.remove(queuedItem) }
             queuedItem = nil
             qp.actionAtItemEnd = .pause

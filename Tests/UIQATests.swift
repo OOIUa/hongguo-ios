@@ -219,6 +219,34 @@ final class HongguoQATests: XCTestCase {
         XCTAssertEqual(speed.value as? String, "1×")
     }
 
+    func testSleepTimerSurvivesPlayerUpdates() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = darkApp(live: true)
+        let play = app.buttons["immersive_play_0"]
+        XCTAssertTrue(play.waitForExistence(timeout: 45))
+        tap(play)
+        tap(app.buttons["player.more"])
+        let timer = app.buttons["player.more.sleepTimer"]
+        tap(timer)
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "15 分钟")).firstMatch)
+        tap(app.buttons["返回"].firstMatch)
+        // Updating AppModel rebuilds PlayerScreen. The sheet and badge must still observe the playing session.
+        let autoNext = app.buttons["player.more.autoNext"]
+        tap(autoNext)
+        tap(autoNext)
+        tap(app.buttons["关闭更多设置"])
+        let badge = app.buttons["player.sleepTimerBadge"]
+        XCTAssertTrue(badge.waitForExistence(timeout: 5))
+        let initialValue = badge.label
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", initialValue), object: badge)
+        wait(for: [changed], timeout: 5)
+        tap(badge)
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "播完本集关闭")).firstMatch)
+        tap(app.buttons["返回"].firstMatch)
+        tap(app.buttons["关闭更多设置"])
+        XCTAssertTrue(badge.wait(for: \.label, toEqual: "定时关闭，播完本集", timeout: 5))
+    }
+
     func testPlayerSpeedStyles() {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
