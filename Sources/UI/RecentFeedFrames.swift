@@ -7,10 +7,30 @@ import ImageIO
 import UIKit
 #endif
 
-/// Compare the original display ratio against the visible part of the feed, before rounding
-/// either dimension to pixels. Live video and return frames share the same 12% crop budget.
-enum FeedPicture {
-    static func aspectMode(video: CGSize, viewport: CGSize, commentsOpen: Bool) -> PlayerAspectMode {
+/// The still frame and the live preview share this setting, independently of the full player.
+enum FeedPicture: String, CaseIterable, Sendable {
+    case automatic, fit, zoom
+
+    var label: String {
+        switch self {
+        case .automatic: return "自动适配"
+        case .fit: return "完整显示"
+        case .zoom: return "等比铺满"
+        }
+    }
+
+    static func load(from defaults: UserDefaults) -> Self {
+        defaults.string(forKey: "feedAspectMode").flatMap(Self.init(rawValue:)) ?? .automatic
+    }
+
+    func store(in defaults: UserDefaults) {
+        defaults.set(rawValue, forKey: "feedAspectMode")
+    }
+
+    func aspectMode(video: CGSize, viewport: CGSize, commentsOpen: Bool) -> PlayerAspectMode {
+        if self == .fit { return .fit }
+        if self == .zoom { return .zoom }
+        // Automatic mode allows up to 12% cropping in a portrait feed.
         guard !commentsOpen, video.width > 0, video.height > video.width, video.height.isFinite,
               viewport.width > 0, viewport.height > viewport.width, viewport.height.isFinite else { return .fit }
         let byHeight = video.width * viewport.height

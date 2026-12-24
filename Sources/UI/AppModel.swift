@@ -102,6 +102,7 @@ final class AppModel: ObservableObject {
     }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     @Published var playerAspectMode: PlayerAspectMode { didSet { playerAspectMode.store(in: .standard) } }
+    @Published var feedAspectMode: FeedPicture { didSet { feedAspectMode.store(in: .standard) } }
     @Published var playbackQuality: String {
         didSet {
             recommendationPreloads.clear()
@@ -177,6 +178,7 @@ final class AppModel: ObservableObject {
         speed = PlaybackSpeed.normalize(saved)
         speedPopupStyle = defaults.string(forKey: "speedPopupStyle").flatMap(SpeedPopupStyle.init(rawValue:)) ?? .glass
         playerAspectMode = PlayerAspectMode.load(from: defaults)
+        feedAspectMode = FeedPicture.load(from: defaults)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
         playerGestures = PlayerGestureSettings.load(from: defaults)

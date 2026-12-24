@@ -27,7 +27,7 @@ enum RecentFeedFramesSelfTest {
         print("PASS portrait backdrop geometry, unpainted display rect, rotated and unknown sizes")
         func mode(_ width: CGFloat, _ height: CGFloat, source: CGSize = portraitVideo,
                   comments: Bool = false) -> PlayerAspectMode {
-            FeedPicture.aspectMode(video: source, viewport: CGSize(width: width, height: height), commentsOpen: comments)
+            FeedPicture.automatic.aspectMode(video: source, viewport: CGSize(width: width, height: height), commentsOpen: comments)
         }
         precondition(mode(990, 2000) == .zoom && mode(989, 2000) == .fit)
         precondition(mode(900, 1408) == .zoom && mode(900, 1407) == .fit)
@@ -37,6 +37,25 @@ enum RecentFeedFramesSelfTest {
         precondition(mode(390, 400, source: CGSize(width: 720, height: 720)) == .fit)
         precondition(mode(762, 390, source: CGSize(width: 1280, height: 720)) == .fit)
         print("PASS visible feed viewport, both 12% crop boundaries, comments and landscape fit")
+
+        let domain = "test.feed-picture." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        PlayerAspectMode.fill.store(in: defaults)
+        precondition(FeedPicture.load(from: defaults) == .automatic)
+        defaults.set("unknown", forKey: "feedAspectMode")
+        precondition(FeedPicture.load(from: defaults) == .automatic)
+        for mode in FeedPicture.allCases {
+            mode.store(in: defaults)
+            precondition(FeedPicture.load(from: defaults) == mode && PlayerAspectMode.load(from: defaults) == .fill)
+        }
+        for comments in [true, false] {
+            for page in [portraitPage, portraitVideo, landscapePage] {
+                precondition(FeedPicture.fit.aspectMode(video: portraitVideo, viewport: page, commentsOpen: comments) == .fit)
+                precondition(FeedPicture.zoom.aspectMode(video: portraitVideo, viewport: page, commentsOpen: comments) == .zoom)
+            }
+        }
+        print("PASS feed aspect overrides, independent saved player preference and automatic fallback")
 
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let root = base.appendingPathComponent("feed-return-frames")

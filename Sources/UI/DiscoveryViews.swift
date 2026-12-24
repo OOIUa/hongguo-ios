@@ -1018,12 +1018,14 @@ private struct ImmersivePage: View {
                                                              playingEpisodeID: active ? preview.episodeID : nil,
                                                              owner: account.historyOwner, quality: model.playbackQuality) {
                     let size = still.presentationSize
-                    let mode = FeedPicture.aspectMode(video: size, viewport: pictureSize, commentsOpen: commentsOpen)
+                    let mode = model.feedAspectMode.aspectMode(video: size, viewport: pictureSize, commentsOpen: commentsOpen)
                     Image(decorative: still.image, scale: 1).resizable()
                         .aspectRatio(size.width / size.height, contentMode: mode == .zoom ? .fill : .fit)
                 } else {
                     AsyncImage(url: URL(string: drama.coverURL)) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() }
+                        if let image = phase.image {
+                            image.resizable().aspectRatio(contentMode: model.feedAspectMode == .fit ? .fit : .fill)
+                        }
                         else { LinearGradient(colors: [Color(hex: 0x3A2A26), Color(hex: 0x141416)], startPoint: .top, endPoint: .bottom) }
                     }
                 }
@@ -1031,7 +1033,7 @@ private struct ImmersivePage: View {
         }
         .overlay {
             if active, let player = preview.player {
-                let mode = FeedPicture.aspectMode(video: preview.videoSize, viewport: pictureSize, commentsOpen: commentsOpen)
+                let mode = model.feedAspectMode.aspectMode(video: preview.videoSize, viewport: pictureSize, commentsOpen: commentsOpen)
                 PlayerLayerView(player: player, aspectMode: mode) { preview.markRendered(for: player) }
                     .id(ObjectIdentifier(player))
                     .opacity(preview.rendered ? 1 : 0)

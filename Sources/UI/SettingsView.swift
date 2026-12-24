@@ -465,6 +465,20 @@ struct PlaybackSettingsView: View {
             }
 
             Section {
+                Picker("首页画幅", selection: $model.feedAspectMode) {
+                    ForEach(FeedPicture.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.feedAspectMode")
+            } header: {
+                Text("首页画幅")
+            } footer: {
+                Text("仅影响首页试看。自动适配会在裁切较少时铺满竖屏。完整显示保留全部画面，等比铺满可能裁切边缘。")
+            }
+
+            Section {
                 Picker("默认播放清晰度", selection: $model.playbackQuality) {
                     ForEach(PlaybackQuality.options, id: \.self) { quality in
                         Text(PlaybackQuality.label(quality)).tag(quality)
