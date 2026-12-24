@@ -412,6 +412,7 @@ struct EditorialRankPosterStrip: View {
                                             .padding(6)
                                     }
                                 }
+                                .overlay(alignment: .bottomTrailing) { SeriesScoreBadge(drama: drama).padding(6) }
                                 .overlay(alignment: .bottomLeading) {
                                     Text("\(index + 1)")
                                         .font(.system(size: 28, weight: .black).italic())

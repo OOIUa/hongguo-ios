@@ -129,13 +129,9 @@ struct SeriesReviewStats: View {
     }
 
     private var reviewLabel: String {
-        if let reviewCount {
-            if let score = averageScore, score > 0 {
-                return "\(reviewCount) 条剧评 · \(score.formatted(.number.precision(.fractionLength(0...1)))) 分"
-            }
-            return "\(reviewCount) 条剧评"
-        }
-        return "剧评"
+        let count = reviewCount.map { "\($0) 条剧评" } ?? "剧评"
+        guard let score = averageScore, score > 0, score <= 10 else { return count }
+        return "\(score.formatted(.number.precision(.fractionLength(0...1)))) 分 · \(count)"
     }
 
     var body: some View {

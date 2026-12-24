@@ -55,6 +55,8 @@ private struct HomeExposureEffect: ViewModifier {
     let pager: GuessPager?
     let ids: [String]
     var positions: [String: CGPoint] = [:]
+    var cards: [Drama] = []
+    @State private var scores = [String: Double]()
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("hasChosenTheme") private var hasChosenTheme = false
@@ -76,11 +78,19 @@ private struct HomeExposureEffect: ViewModifier {
 
     func body(content: Content) -> some View {
         let current = target
-        return content.task(id: current) {
+        return content.environment(\.homeScores, scores).task(id: current) {
             guard let current, let pager else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             guard !Task.isCancelled, current == target else { return }
             await pager.visible(current.ids)
+            // Immersive playback already has its own detail. Classic grids share one batch after scrolling stops.
+            guard !cards.isEmpty else { return }
+            let visible = Set(current.ids)
+            let missing = cards.filter { visible.contains($0.id) && $0.score == nil && scores[$0.id] == nil }
+            guard !missing.isEmpty, let ratings = try? await DramaAPI.shared.homeRatings(for: missing),
+                  !Task.isCancelled, current == target else { return }
+            if scores.count > 200 { scores = scores.filter { visible.contains($0.key) } }
+            scores.merge(ratings) { _, new in new }
         }
     }
 }
@@ -179,7 +189,7 @@ struct HomeView: View {
                     .modifier(RecommendationPreloadEffect(candidate: nextClassicCard))
                     .modifier(HomeExposureEffect(pager: pagers[feed],
                         ids: loader.dramas.compactMap { visibleCards[$0.id] != nil ? $0.id : nil },
-                        positions: visibleCards))
+                        positions: visibleCards, cards: loader.dramas))
             }
         }
         .navigationTitle("")
@@ -286,7 +296,10 @@ struct HomeView: View {
                     .frame(height: 210).frame(maxWidth: .infinity).clipped()
                 LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("今日推荐").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                    HStack {
+                        Text("今日推荐").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                        SeriesScoreBadge(drama: drama)
+                    }
                     Text(drama.title).font(.title3.bold()).foregroundStyle(.white).lineLimit(2)
                     HStack { Text(drama.episodeCount > 0 ? "全 \(drama.episodeCount) 集" : "精彩短剧").font(.caption).foregroundStyle(.white.opacity(0.8)); Spacer(); Button { model.play(drama) } label: { Label("立即播放", systemImage: "play.fill").font(.caption.bold()).padding(.horizontal, 13).padding(.vertical, 10).background(.white, in: Capsule()).foregroundStyle(Color(hex: 0xA9341F)) }.buttonStyle(.plain) }
                 }.padding(18)
@@ -1100,7 +1113,10 @@ private struct ImmersivePage: View {
         // Right column: 收藏、评论、选集 aligned with the play button.
         HStack(alignment: .bottom, spacing: 14) {
             VStack(alignment: .leading, spacing: 7) {
-                statusPill(watched: watched, continues: episodeNumber != nil)
+                HStack(spacing: 6) {
+                    statusPill(watched: watched, continues: episodeNumber != nil)
+                    SeriesScoreBadge(drama: detail?.drama.id == drama.id ? (detail?.drama ?? drama) : drama)
+                }
                 detailLink {
                     HStack(alignment: .center, spacing: 6) {
                         Text(drama.title)

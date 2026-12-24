@@ -22,12 +22,46 @@ struct PosterView: View {
     }
 }
 
+private struct HomeScoresKey: EnvironmentKey {
+    static let defaultValue: [String: Double] = [:]
+}
+
+extension EnvironmentValues {
+    var homeScores: [String: Double] {
+        get { self[HomeScoresKey.self] }
+        set { self[HomeScoresKey.self] = newValue }
+    }
+}
+
+struct SeriesScoreBadge: View {
+    let drama: Drama
+    @Environment(\.homeScores) private var scores
+
+    var body: some View {
+        if let score = drama.score ?? scores[drama.id], score > 0, score <= 10 {
+            let value = score.formatted(.number.precision(.fractionLength(0...1)))
+            HStack(spacing: 3) {
+                Image(systemName: "star.fill").font(.system(size: 9))
+                Text(value).font(.system(size: 11, weight: .bold).monospacedDigit())
+            }
+            .foregroundStyle(Color(hex: 0xFFDA81))
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(.black.opacity(0.76), in: Capsule())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("评分 \(value) 分")
+            .accessibilityIdentifier("drama.score.\(drama.id)")
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 struct DramaPoster: View {
     let drama: Drama
     @EnvironmentObject private var model: AppModel
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             PosterView(drama: drama)
+                .overlay(alignment: .topTrailing) { SeriesScoreBadge(drama: drama).padding(6) }
                 .overlay(alignment: .bottomTrailing) {
                     if drama.episodeCount > 0 { Text("全 \(drama.episodeCount) 集").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 4).background(.black.opacity(0.62), in: Capsule()).padding(7) }
                 }

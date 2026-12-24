@@ -94,6 +94,7 @@ struct DetailView: View {
     @State private var reverseEpisodes = false
     @State private var showFullSummary = false
     @State private var related: [RelatedWork] = []
+    @State private var studioLookup: (id: String, name: String)?
     @State private var reservationChange: ReservationChange?
     @ObservedObject private var localReservations = LocalReservations.shared
     @State private var castIntroID: String?
@@ -136,6 +137,7 @@ struct DetailView: View {
             .onChange(of: account.playbackToken) { _ in lastPlayback = nil }
             // Secondary content: a failure leaves the section out without affecting the drama itself.
             .task(id: drama.id) { await loadRelatedWorks(for: drama.id, into: $related) }
+            .task(id: detail?.drama.id) { await lookupStudioIfNeeded() }
             .reservationConfirmation($reservationChange, account: account)
             .fullScreenCover(isPresented: $showPosterPreview) {
                 PosterOriginalPreview(drama: detail?.drama ?? drama)
@@ -244,7 +246,7 @@ struct DetailView: View {
                     SeriesReviewStats(
                         detail: detail,
                         reviewCount: reviews.total,
-                        averageScore: reviews.averageScore,
+                        averageScore: reviews.averageScore ?? current.score ?? drama.score,
                         onReviews: { showReviews = true }
                     )
                 }
@@ -296,6 +298,22 @@ struct DetailView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            if let tags = detail?.tags, !tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tags, id: \.self) { tag in
+                            Text(tag).font(.caption.weight(.medium)).foregroundStyle(model.appearance.ink)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(model.appearance.soft, in: Capsule())
+                        }
+                    }
+                }
+                .accessibilityIdentifier("detail.tags")
+            }
+            if !studioName.isEmpty {
+                StudioWorks(studio: studioName, currentID: drama.id)
+                    .id(drama.id + ":" + studioName)
             }
             let summary = current.summary
             if !summary.isEmpty {
@@ -398,6 +416,24 @@ struct DetailView: View {
         .disabled(busy)
         .accessibilityLabel(pending ? "核对收藏状态" : (favorite ? "取消收藏" : "收藏"))
         .accessibilityIdentifier("detail.favorite")
+    }
+
+    private var studioName: String {
+        if let current = detail?.drama, current.id == drama.id, !current.studio.isEmpty { return current.studio }
+        if !drama.studio.isEmpty { return drama.studio }
+        guard let studioLookup, studioLookup.id == drama.id else { return "" }
+        return studioLookup.name
+    }
+
+    /// Some catalogue responses omit the studio provided by search. A title alone is never a match.
+    private func lookupStudioIfNeeded() async {
+        guard let current = detail?.drama, current.id == drama.id, studioName.isEmpty,
+              studioLookup?.id != current.id else { return }
+        let title = current.title.isEmpty ? drama.title : current.title
+        guard !title.isEmpty else { return }
+        let page = try? await DramaAPI.shared.search(query: title, offset: 0)
+        guard !Task.isCancelled, detail?.drama.id == current.id else { return }
+        studioLookup = (current.id, page?.dramas.first(where: { $0.id == current.id })?.studio ?? "")
     }
 
     /// Other seasons and same-IP works. An on-line work opens; an upcoming one can be reserved.
@@ -567,6 +603,75 @@ struct DetailView: View {
             loading = false
         } catch is CancellationError { }
         catch { loading = false; self.error = friendlyError(error) }
+    }
+}
+
+/// Keep studio search separate from season relationships. CatalogLoader deduplicates pages by ID.
+private struct StudioWorks: View {
+    let studio: String
+    let currentID: String
+    @EnvironmentObject private var model: AppModel
+    @StateObject private var loader = CatalogLoader()
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 8) {
+                    Text("制作方 · \(studio)").font(.subheadline.weight(.semibold))
+                        .foregroundStyle(model.appearance.ink).multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                    Text(expanded ? "收起" : "查看作品").font(.caption.weight(.medium))
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption.bold())
+                }
+                .foregroundStyle(model.appearance.accent)
+                .frame(minHeight: 46)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("detail.studio")
+            if expanded {
+                works.padding(.bottom, 12)
+                    .onAppear { if !loader.hasLoaded { load() } }
+                    .onDisappear { loader.cancel() }
+            }
+        }
+        .padding(.horizontal, 14)
+        .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var works: some View {
+        let matches = loader.dramas.filter { $0.id != currentID && $0.studio == studio }
+        return VStack(alignment: .leading, spacing: 8) {
+            if !matches.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(matches) { work in
+                            NavigationLink { DetailView(drama: work) } label: {
+                                DramaPoster(drama: work).frame(width: 104)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("detail.studio.work.\(work.id)")
+                        }
+                    }
+                }
+            }
+            if loader.isLoading {
+                ProgressView("正在查找同制作方作品…").font(.caption)
+            } else if loader.error != nil {
+                Button("加载失败，点按重试", action: load)
+            } else if loader.hasMore {
+                Button(matches.isEmpty ? "继续查找同制作方作品" : "加载更多作品", action: load)
+            } else if matches.isEmpty && loader.hasLoaded {
+                Text("暂未找到其他同制作方作品").font(.footnote).foregroundStyle(model.appearance.muted)
+            }
+        }
+        .font(.subheadline)
+        .tint(model.appearance.accent)
+    }
+
+    private func load() {
+        loader.load { try await DramaAPI.shared.search(query: studio, offset: $0) }
     }
 }
 

@@ -177,6 +177,7 @@ private struct DramaRankList: View {
                                     .background(medal, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     .padding(6)
                             }
+                            .overlay(alignment: .topTrailing) { SeriesScoreBadge(drama: entry.drama).padding(6) }
                             .overlay(alignment: .bottomLeading) {
                                 if !entry.heat.isEmpty {
                                     Text(entry.heat)
@@ -225,6 +226,7 @@ private struct DramaRankList: View {
                 .foregroundStyle(medal)
 
             PosterView(drama: entry.drama).frame(width: 72)
+                .overlay(alignment: .topTrailing) { SeriesScoreBadge(drama: entry.drama).padding(5) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(entry.drama.title)
