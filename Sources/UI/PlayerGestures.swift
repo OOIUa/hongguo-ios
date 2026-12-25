@@ -105,8 +105,9 @@ final class SystemVolumeController: ObservableObject {
     }
 
     @discardableResult
-    func setLevel(_ level: Double) -> Double {
+    func setLevel(_ level: Double, relativeTo reference: Double) -> Double {
         let clamped = min(max(level, 0), 1)
+        PlaybackSound.shared.adjustedVolume(from: reference, to: clamped)
         if let slider {
             slider.setValue(Float(clamped), animated: false)
             slider.sendActions(for: .valueChanged)
@@ -313,7 +314,7 @@ struct PlayerLevelButton: View {
     }
 
     private func apply(_ target: Double) {
-        level = kind == .brightness ? SystemBrightnessController.setLevel(target) : volume.setLevel(target)
+        level = kind == .brightness ? SystemBrightnessController.setLevel(target) : volume.setLevel(target, relativeTo: level)
     }
 
     private func beginAdjustment() {

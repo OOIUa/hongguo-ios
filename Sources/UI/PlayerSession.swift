@@ -141,6 +141,8 @@ final class PlayerSession: ObservableObject {
     @Published var scrubbing = false
     @Published var previewPosition: Double = 0
     private var queuePlayer: AVQueuePlayer?
+    private let sound: PlaybackSound
+    private var soundBinding: AnyCancellable?
     private var activeItem: AVPlayerItem?
     private var surfaceDisplayed = false
     private var desiredAutoPlay = true
@@ -200,7 +202,8 @@ final class PlayerSession: ObservableObject {
     private var playbackRate: Float { speedPreview ?? app.speed }
     var holdSpeed: Float { PlaybackSpeed.holdRate(for: playbackRate) }
 
-    init(request: PlaybackRequest, app: AppModel) {
+    init(request: PlaybackRequest, app: AppModel, sound: PlaybackSound? = nil) {
+        self.sound = sound ?? .shared
         detail = request.detail; index = request.index; initialPosition = request.position
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
         #if os(iOS)
@@ -433,6 +436,7 @@ final class PlayerSession: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let next = existing ?? AVQueuePlayer()
+        soundBinding = sound.bind(to: next)
         next.audiovisualBackgroundPlaybackPolicy = app.backgroundPlayback ? .continuesIfPossible : .automatic
         next.actionAtItemEnd = .pause
         queuePlayer = next
@@ -1275,6 +1279,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func detachPlayer() {
+        soundBinding = nil
         queuePlayer?.audiovisualBackgroundPlaybackPolicy = .automatic
         if let periodic, let queuePlayer { queuePlayer.removeTimeObserver(periodic) }; periodic = nil
         playerObservations.removeAll()

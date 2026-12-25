@@ -428,9 +428,10 @@ struct ThemePreview: View {
     }
 }
 
-/// 播放设置：自动连播、预加载、画中画、默认清晰度、默认倍速、默认开启官方弹幕。
+/// 播放设置，包括连播、预加载、画中画、静音、画质、倍速、弹幕和横屏手势。
 struct PlaybackSettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject private var sound = PlaybackSound.shared
 
     private var danmakuEnabledBinding: Binding<Bool> {
         Binding(
@@ -462,6 +463,13 @@ struct PlaybackSettingsView: View {
                 Text("播放行为")
             } footer: {
                 Text("推荐预加载默认开启，在首页各频道提前缓存下一部剧的一小段视频。下一集预加载默认开启，播放正片时提前渐进预热下一集开头分块（手动上滑或自动连播均可复用），关闭后可节省额外流量。同时开启自动画中画和后台播放时，切出应用优先进入画中画，锁屏或小窗不可用时继续播放音频。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+            }
+
+            Section {
+                Toggle("视频默认静音", isOn: Binding(get: { sound.defaultMuted }, set: sound.setDefaultMuted))
+                    .accessibilityIdentifier("settings.defaultMuted")
+            } footer: {
+                Text("开启后，每次启动应用都会将首页试看和正片静音。点视频顶部的喇叭可切换声音，调高音量也能开声。本次选择会保留到应用退出。")
             }
 
             Section {

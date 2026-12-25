@@ -476,7 +476,7 @@ struct PlayerScreen: View {
         case .brightness:
             applied = SystemBrightnessController.setLevel(next)
         case .volume:
-            applied = volumeController.setLevel(next)
+            applied = volumeController.setLevel(next, relativeTo: verticalGestureStart)
         case .horizontalSeek, .switchEpisode:
             return
         }
@@ -756,6 +756,11 @@ struct PlayerScreen: View {
                 moreVisible = true
             }
 
+            PlaybackSoundButton(identifier: "player.sound", hidden: chromeHidden) { symbol in
+                Image(systemName: symbol).font(.headline.weight(.semibold)).frame(width: 36, height: 36)
+                    .playerCapsule().frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+
             Button {
                 moreSubview = .main
                 moreVisible = true
@@ -790,6 +795,9 @@ struct PlayerScreen: View {
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.accessibilityLabel("\(session.detail.drama.title)，第 \(visibleEpisode.index) 集").accessibilityHint("打开短剧详情").accessibilityIdentifier("player.dramaTitle")
             PlayerSystemStatusView()
+            PlaybackSoundButton(identifier: "player.sound", hidden: chromeHidden) { symbol in
+                Image(systemName: symbol).font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
+            }
             landscapeQuality
             if surface.pipPossible {
                 Button { if surface.pipActive { surface.stopPictureInPicture() } else { surface.startPictureInPicture() } } label: { Image(systemName: surface.pipActive ? "pip.exit" : "pip.enter").font(.title3).frame(width: 40, height: 44) }.accessibilityLabel(surface.pipActive ? "退出小窗" : "小窗播放").accessibilityIdentifier("player.pip")

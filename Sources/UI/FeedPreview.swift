@@ -58,8 +58,11 @@ final class FeedPreview: ObservableObject {
     private weak var observedPlayer: AVPlayer?
     private var watchToken: UUID?
     private var historyRemoval: AnyCancellable?
+    private let sound: PlaybackSound
+    private var soundBinding: AnyCancellable?
 
-    init(library: LibraryStore) {
+    init(library: LibraryStore, sound: PlaybackSound? = nil) {
+        self.sound = sound ?? .shared
         // The feed view is off screen while the library is being edited.
         historyRemoval = library.historyRemoved.sink { [weak self] change in
             guard let self, change.owner == AccountService.shared.historyOwner else { return }
@@ -344,6 +347,7 @@ final class FeedPreview: ObservableObject {
         watchToken = WatchTimeTracker.shared.bind()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
+        soundBinding = sound.bind(to: player)
         player.automaticallyWaitsToMinimizeStalling = stream == nil
         player.actionAtItemEnd = .pause
         if recommendations != nil { frames.attach(to: item) }
@@ -518,6 +522,7 @@ final class FeedPreview: ObservableObject {
     }
 
     private func clearPlayback() {
+        soundBinding = nil
         WatchTimeTracker.shared.close(watchToken)
         watchToken = nil
         frames.detach()

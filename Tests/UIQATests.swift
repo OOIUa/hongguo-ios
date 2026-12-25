@@ -185,6 +185,69 @@ final class HongguoQATests: XCTestCase {
         selectChannel(option("glass"))
     }
 
+    /// Run in a fresh guest installation. Only the preference should survive a relaunch.
+    func testPlaybackSound() {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = darkApp(live: true)
+        let feed = app.buttons["immersive.sound"]
+        let player = app.buttons["player.sound"]
+        let play = app.buttons["immersive_play_0"]
+        func toggleDefaultMute() {
+            tap(app.buttons["我的"].firstMatch)
+            tap(app.buttons["my.settings"])
+            tap(app.buttons["settings.playback"])
+            let setting = app.switches["settings.defaultMuted"].firstMatch
+            XCTAssertTrue(setting.waitForExistence(timeout: 5))
+            if !setting.isHittable { app.swipeUp() }
+            setting.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+            app.terminate()
+            app.launch()
+            XCTAssertTrue(play.waitForExistence(timeout: 45))
+        }
+        XCTAssertTrue(play.waitForExistence(timeout: 45))
+        XCTAssertFalse(feed.exists)
+        toggleDefaultMute()
+        XCTAssertEqual(feed.label, "开启声音")
+        capture("feed-muted")
+        tap(feed)
+        XCTAssertEqual(feed.label, "静音")
+        tap(play)
+        XCTAssertTrue(player.waitForExistence(timeout: 15))
+        XCTAssertEqual(player.label, "静音")
+        tap(player)
+        XCTAssertEqual(player.label, "开启声音")
+        capture("player-muted")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["锁定播放器"].waitForExistence(timeout: 5))
+        XCTAssertEqual(player.label, "开启声音")
+        tap(player)
+        XCTAssertEqual(player.label, "静音")
+        capture("player-landscape-audible")
+        let speakerPosition = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: player.frame.midX, dy: player.frame.midY))
+        tap(app.buttons["锁定播放器"])
+        XCTAssertTrue(app.buttons["解锁播放器"].waitForExistence(timeout: 3))
+        XCTAssertFalse(player.exists)
+        speakerPosition.tap()
+        tap(app.buttons["解锁播放器"])
+        XCTAssertTrue(player.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        XCTAssertEqual(player.label, "静音")
+        XCUIDevice.shared.orientation = .portrait
+        tap(app.buttons["关闭播放器"])
+        XCTAssertTrue(feed.waitForExistence(timeout: 5))
+        XCTAssertEqual(feed.label, "静音")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(feed.waitForExistence(timeout: 45))
+        XCTAssertEqual(feed.label, "开启声音")
+        toggleDefaultMute()
+        XCTAssertFalse(feed.exists)
+        tap(play)
+        XCTAssertTrue(app.buttons["player.more"].waitForExistence(timeout: 15))
+        XCTAssertFalse(player.exists)
+    }
+
     func testPlaybackSpeedSettings() {
         XCUIDevice.shared.orientation = .portrait
         let app = darkApp(live: true)

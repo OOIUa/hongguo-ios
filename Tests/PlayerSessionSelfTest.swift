@@ -174,8 +174,42 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
     }
 
+    private static func verifyPlaybackSound() {
+        let suite = "hongguo.sound.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sound = PlaybackSound(defaults: defaults)
+        let player = AVQueuePlayer()
+        let binding = sound.bind(to: player)
+        sound.toggleSound()
+        precondition(!sound.defaultMuted && !sound.isMuted && !player.isMuted)
+        sound.setDefaultMuted(true)
+        precondition(player.isMuted)
+        sound.volumeChanged(from: 0.5, to: 0.4, sameOutput: true, foreground: true)
+        sound.volumeChanged(from: 0.5, to: 0.5, sameOutput: true, foreground: true)
+        sound.volumeChanged(from: 0.5, to: 0.6, sameOutput: false, foreground: true, now: 1)
+        sound.volumeChanged(from: 0.6, to: 0.8, sameOutput: true, foreground: true, now: 1.1)
+        sound.volumeChanged(from: 0.5, to: 0.6, sameOutput: true, foreground: false, now: 2)
+        precondition(player.isMuted)
+        sound.volumeChanged(from: 0.5, to: 0.6, sameOutput: true, foreground: true, now: 3)
+        precondition(!player.isMuted && sound.defaultMuted && PlaybackSound(defaults: defaults).isMuted)
+        sound.toggleSound()
+        sound.adjustedVolume(from: 0.7, to: 0.3, now: 4)
+        sound.adjustedVolume(from: 0.7, to: 0.4, now: 4.1)
+        sound.volumeChanged(from: 0.3, to: 0.4, sameOutput: true, foreground: true, now: 4.2)
+        precondition(player.isMuted)
+        sound.adjustedVolume(from: 0.7, to: 0.8, now: 4.3)
+        precondition(!player.isMuted)
+        sound.toggleSound()
+        binding.cancel()
+        sound.setDefaultMuted(false)
+        precondition(player.isMuted && !sound.isMuted && !PlaybackSound(defaults: defaults).defaultMuted)
+    }
+
     static func main() async throws {
         verifyAspectModes()
+        verifyPlaybackSound()
+        print("PASS startup mute, temporary sound, volume changes, output route and foreground checks")
         WatchTimeTrackerSelfTest.verify()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -188,10 +222,16 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let app = AppModel(root: root)
         var returnedProgress: [LibraryEntry] = []
         let request = PlaybackRequest(detail: detail, onClose: { returnedProgress.append($0) })
-        let session = PlayerSession(request: request, app: app)
+        let suite = "hongguo.queue.sound.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sound = PlaybackSound(defaults: defaults)
+        sound.setDefaultMuted(true)
+        let session = PlayerSession(request: request, app: app, sound: sound)
         session.start()
         try await until("initial item") { session.player?.currentItem != nil }
         let player = session.player as! AVQueuePlayer
+        precondition(player.isMuted)
         session.surfaceDisplayChanged(true)
         try await until("second item queued") { player.items().count == 2 }
         let first = player.currentItem!
@@ -239,6 +279,9 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
         precondition(player.currentItem === second && player.rate == app.speed)
+        precondition(player.isMuted)
+        sound.toggleSound()
+        precondition(!player.isMuted)
         precondition(audioTap(player.currentItem) === nextTap)
         try await until("third item queued") { player.items().count == 2 }
         await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -246,6 +289,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
             session.index == 2 && session.rendered && !session.buffering && player.currentTime().seconds > 0.1
         }
         precondition(DramaAPI.shared.requests == ["1", "2", "3"])
+        precondition(!player.isMuted && sound.defaultMuted)
         precondition(app.library.progress(for: detail.drama.id)?.episodeID == "3")
         session.stop()
         session.stop()
@@ -922,7 +966,12 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     private static func verifyFeedAutoAdvance(detail: DramaDetail, root: URL) async throws {
         DramaAPI.shared.previewDetail = detail
         let app = AppModel(root: root)
-        let preview = FeedPreview(library: app.library)
+        let suite = "hongguo.feed.sound.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sound = PlaybackSound(defaults: defaults)
+        sound.setDefaultMuted(true)
+        let preview = FeedPreview(library: app.library, sound: sound)
         var advances: [(detail: DramaDetail, completed: LibraryEntry)] = []
         let subscription = preview.autoAdvance.sink { advances.append($0) }
         defer { subscription.cancel(); preview.stop(); DramaAPI.shared.previewDetail = nil }
@@ -930,6 +979,9 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let resume = LibraryEntry(drama: detail.drama, episodeID: "2", episodeIndex: 2, position: 8, updatedAt: Date())
         preview.play(detail.drama, resume: resume)
         try await until("feed preview ready") { preview.player?.currentItem?.status == .readyToPlay }
+        precondition(preview.player!.isMuted)
+        sound.toggleSound()
+        precondition(!preview.player!.isMuted)
         let second = preview.player!.currentItem!
         preview.markRendered(for: preview.player!)
         try await until("natural preview completion") { !advances.isEmpty }
@@ -943,15 +995,20 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         app.playbackQuality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
         let handoff = preview.makeHandoff(for: series, episodeID: series.episodes[next].id, quality: app.playbackQuality)
         let request = PlaybackRequest(detail: series, index: next, feedHandoff: handoff)
-        let session = PlayerSession(request: request, app: app)
+        let session = PlayerSession(request: request, app: app, sound: sound)
         session.start()
         try await until("next episode loaded") { session.player?.currentItem?.status == .readyToPlay }
         session.surfaceDisplayChanged(true)
         try await until("next episode playing") { session.rendered && session.isPlaying }
         let third = session.player!
+        precondition(!third.isMuted)
+        sound.toggleSound()
+        precondition(third.isMuted)
         session.stop()
         preview.play(detail.drama, resume: app.library.progress(for: detail.drama.id))
-        precondition(preview.player === third && preview.episodeID == "3")
+        precondition(preview.player === third && preview.episodeID == "3" && third.isMuted)
+        sound.toggleSound()
+        precondition(!third.isMuted)
         preview.markRendered(for: third)
         await third.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try await until("finale ends on feed") { preview.ended }

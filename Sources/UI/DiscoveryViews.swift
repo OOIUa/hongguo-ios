@@ -795,6 +795,9 @@ private struct ImmersiveFeed: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            if !loader.dramas.isEmpty {
+                PlaybackSoundButton(identifier: "immersive.sound", icon: topBarIcon)
+            }
             NavigationLink { SearchView() } label: { topBarIcon("magnifyingglass") }
                 .accessibilityLabel("搜索")
         }
