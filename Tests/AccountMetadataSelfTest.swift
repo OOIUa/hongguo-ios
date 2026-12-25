@@ -28,6 +28,44 @@ import Foundation
         let canonical = AccountRules.metadataDrama(row: ["book_id":id,"book_name":"作品名","title":"介绍文字","thumb_url":"javascript:bad"],video: ["title":"介绍文字"])
         try check(canonical?.title == "作品名" && canonical?.coverURL.isEmpty == true, "book-name-precedes-synopsis-and-unsafe-image-rejected")
 
+        let inflated = drama(id, title: good.title, cover: good.coverURL, count: 300)
+        let noCount = drama("702", title: "集数待补", cover: good.coverURL)
+        try check(AccountRules.favoritesToEnrich([inflated, noCount], reloadCounts: false) == [noCount],
+                  "automatic-sync-fetches-missing-counts-only")
+        try check(AccountRules.favoritesToEnrich([inflated, noCount], reloadCounts: true) == [inflated, noCount],
+                  "manual-refresh-rechecks-cached-positive-counts")
+        let published = try await AccountRules.enrichDramas([inflated], previous: []) { _ in
+            ["data":[["book_id":id, "chapter_number":"167", "drama_chapter_number":300, "episode_cnt":300]]]
+        }
+        try check(published == [drama(id, title: good.title, cover: good.coverURL, count: 167)],
+                  "published-chapters-correct-complete-cached-card")
+        let partial = try await AccountRules.enrichDramas(published, previous: [inflated]) { _ in
+            ["data":[["book_id":id, "chapter_number":0, "drama_chapter_number":300, "final_chapter_number":300]]]
+        }
+        try check(partial == published, "missing-count-keeps-last-known-value")
+        var known = inflated
+        known.firstEpisodeVID = "801"; known.score = 9.4; known.studio = "测试制作方"; known.commentCount = 35
+        let byBook = try await AccountRules.enrichDramas([known, noCount], previous: []) { _ in
+            ["data":[["book_id":id, "series_id":noCount.id, "chapter_number":51],
+                     ["book_id":"999", "series_id":noCount.id, "chapter_number":300]]]
+        }
+        known.episodeCount = 51
+        try check(byBook == [known, noCount], "batch-matches-book-id-and-retains-other-card-fields")
+        let bySeries = try await AccountRules.enrichDramas([noCount], previous: []) { _ in
+            ["data":[["series_id":noCount.id, "chapter_number":115]]]
+        }
+        try check(bySeries.first?.episodeCount == 115, "batch-without-book-id-still-uses-series-id")
+        let video = AccountRules.metadataDrama(row: ["book_id":id, "episode_count":300],
+                                               video: ["chapter_number":51, "drama_chapter_number":300])
+        try check(video?.episodeCount == 51, "legacy-video-published-count")
+        let flat = AccountRules.metadataDrama(row: ["book_id":id, "chapter_number":86, "serial_count":90],
+                                              video: ["episode_cnt":89])
+        try check(flat?.episodeCount == 86, "outer-chapter-count-precedes-nested-total")
+        for invalid: Any in [NSNull(), true, 0, -1, "unknown", 2.5] {
+            let fallback = AccountRules.metadataDrama(row: ["book_id":id, "chapter_number":invalid], video: ["episode_count":"38"])
+            try check(fallback?.episodeCount == 38, "invalid-chapter-count-falls-back-to-episodes")
+        }
+
         let other = drama("999", title: "其他作品", cover: "https://p.example/other.jpg")
         let scoped = try await AccountRules.enrichDramas([placeholder], previous: [good,other]) { _ in
             ["data":[["book_id":"999","book_name":"串错的作品","thumb_url":"https://p.example/wrong.jpg"]]]

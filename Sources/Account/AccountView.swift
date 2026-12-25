@@ -47,7 +47,7 @@ struct AccountView: View {
         } message: { Text("此操作会删除这台设备的账号登录资料和该账号的片单缓存。本机收藏、历史与预约会保留。") }
         .task { if account.hasCredentials && !account.authenticated { await account.verify() } }
         .onDisappear { webLogin.cancel() }
-        .refreshable { if account.authenticated { await account.refresh() } else { await account.verify() } }
+        .refreshable { if account.authenticated { await account.refresh(reloadFavoriteCounts: true) } else { await account.verify() } }
     }
 
     /// Profile, counters and lists fill the page; wide screens place profile on the left and lists on the right.
@@ -111,7 +111,7 @@ struct AccountView: View {
 
     private var accountMenu: some View {
         Menu {
-            Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
+            Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh(reloadFavoriteCounts: true) } }.disabled(account.busy)
             Toggle("同步此后观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
             Button("重新验证账号", systemImage: "checkmark.shield") { Task { await account.verify() } }.disabled(account.busy)
             Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy || account.localReadFailed)

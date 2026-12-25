@@ -164,7 +164,23 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
         restart.toggleFavorite(drama)
         let favorites = restart.visibleFavorites(cloud: [drama, secondDrama], progress: [completed])
         try expect(favorites.map(\.id) == [drama.id, secondDrama.id] && favorites[0].completed, "Favorite sources should deduplicate and use watch progress")
+        let published = Drama(id: drama.id, title: drama.title, coverURL: drama.coverURL, summary: "", episodeCount: 8)
+        var rich = drama
+        rich.firstEpisodeVID = "8001"; rich.commentCount = 27; rich.score = 9.2; rich.studio = "合成工作室"
+        let progress = LibraryEntry(drama: rich, episodeID: episode.id, episodeIndex: 3, position: 12, updatedAt: completed.updatedAt)
+        let adjusted = restart.visibleFavorites(cloud: [secondDrama, published], progress: [progress])
+        try expect(adjusted.map(\.id) == [drama.id, secondDrama.id] && adjusted[0].drama.episodeCount == 8,
+                   "Published count must correct both the duplicate local card and stale history")
+        try expect(adjusted[0].episodeID == episode.id && adjusted[0].episodeIndex == 3 && adjusted[0].position == 12 &&
+                   adjusted[0].updatedAt == progress.updatedAt && adjusted[0].drama.firstEpisodeVID == rich.firstEpisodeVID &&
+                   adjusted[0].drama.commentCount == rich.commentCount && adjusted[0].drama.score == rich.score && adjusted[0].drama.studio == rich.studio,
+                   "Correcting a count must preserve the checkpoint and playback metadata")
+        try expect(restart.favorites.first?.drama == drama, "Account metadata must not overwrite guest favorites")
         restart.removeFavorite(id: drama.id)
+        let remote = restart.visibleFavorites(cloud: [published], progress: [completed]).first
+        try expect(remote?.drama.episodeCount == 8 && remote?.completed == true, "Cloud-only favorite must retain progress and published count")
+        let unknown = Drama(id: drama.id, title: drama.title, coverURL: "", summary: "", episodeCount: 0)
+        try expect(restart.visibleFavorites(cloud: [unknown], progress: [progress]) == [progress], "Unknown cloud count must not erase a known count")
         try expect(restart.visibleFavorites(cloud: [drama], progress: []).first?.id == drama.id, "Removing a local favorite must preserve the account copy")
     }
 

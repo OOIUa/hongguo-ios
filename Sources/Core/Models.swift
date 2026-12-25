@@ -6,7 +6,7 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
     let title: String
     let coverURL: String
     let summary: String
-    let episodeCount: Int
+    var episodeCount: Int
     var firstEpisodeVID: String = ""
     var commentCount: Int64 = 0
     var score: Double?
@@ -524,7 +524,7 @@ enum HGError: LocalizedError {
 
 struct LibraryEntry: Identifiable, Codable, Hashable, Sendable {
     var id: String { drama.id }
-    let drama: Drama
+    var drama: Drama
     var episodeID: String
     var episodeIndex: Int
     var position: Double

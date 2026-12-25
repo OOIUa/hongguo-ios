@@ -794,7 +794,7 @@ struct AccountSettingsView: View {
                 Button {
                     Task {
                         if account.authenticated {
-                            await account.refresh()
+                            await account.refresh(reloadFavoriteCounts: true)
                         } else {
                             await account.verify()
                         }

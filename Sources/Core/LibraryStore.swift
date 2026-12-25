@@ -103,13 +103,16 @@ final class LibraryStore: ObservableObject {
 
     func visibleFavorites(cloud: [Drama], progress: [LibraryEntry]) -> [LibraryEntry] {
         let watched = Dictionary(uniqueKeysWithValues: progress.map { ($0.id, $0) })
-        var seen = Set<String>()
-        var result = favorites.map { favorite in
-            seen.insert(favorite.id)
-            return watched[favorite.id] ?? favorite
-        }
-        for drama in cloud where seen.insert(drama.id).inserted {
-            result.append(watched[drama.id] ?? LibraryEntry(drama: drama, episodeID: "", episodeIndex: 0, position: 0, updatedAt: .distantPast))
+        var result = favorites.map { watched[$0.id] ?? $0 }
+        var indices = Dictionary(uniqueKeysWithValues: result.indices.map { (result[$0].id, $0) })
+        for drama in cloud {
+            let index = indices[drama.id] ?? result.count
+            if index == result.count {
+                indices[drama.id] = index
+                result.append(watched[drama.id] ?? LibraryEntry(drama: drama, episodeID: "", episodeIndex: 0, position: 0, updatedAt: .distantPast))
+            }
+            // Keep the playback checkpoint, but don't let its older count mask a refreshed shelf.
+            if drama.episodeCount > 0 { result[index].drama.episodeCount = drama.episodeCount }
         }
         return result
     }

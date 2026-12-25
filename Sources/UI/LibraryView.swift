@@ -261,7 +261,7 @@ private struct LibraryGrid: View {
                     let scoped = library.historyStore(for: owner)
                     if let error = scoped.storageError { FailureView(message: error) { scoped.reload() } }
                     ForEach(account.listErrors.filter { $0.contains(favorites ? "收藏" : "历史") }, id: \.self) { message in
-                        FailureView(message: message) { Task { await account.refresh() } }
+                        FailureView(message: message) { Task { await account.refresh(reloadFavoriteCounts: favorites) } }
                     }
                 }
                 if entries.isEmpty && !library.storageLocked { EmptyStateView(symbol: favorites ? "star" : "clock.arrow.circlepath", title: favorites ? "把喜欢的故事留在这里" : "从一部好剧开始", message: favorites ? "在首页、详情或播放器中点星标收藏。" : "开始播放后，这里会记住看到哪一集。") }
@@ -365,13 +365,13 @@ struct FavoritesView: View {
         ScrollView {
             LibraryGrid(favorites: true, owner: account.historyOwner, editing: $editing).padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
         }
-        .refreshable { if account.authenticated { await account.refresh() } }
+        .refreshable { if account.authenticated { await account.refresh(reloadFavoriteCounts: true) } }
         .appBackground(model.appearance).navigationTitle("我的收藏").navigationBarTitleDisplayMode(.inline).secondaryPage()
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 12) {
                     if account.authenticated {
-                        Button { Task { await account.refresh() } } label: {
+                        Button { Task { await account.refresh(reloadFavoriteCounts: true) } } label: {
                             Image(systemName: "arrow.clockwise")
                         }
                         .disabled(account.busy)

@@ -366,14 +366,14 @@ final class AccountService: ObservableObject {
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
 
-    func refresh() async {
+    func refresh(reloadFavoriteCounts: Bool = false) async {
         guard authenticated, let candidate = credentials, !busy else { return }
         busy = true; let ticket = generation; listErrors = []; message = nil
         defer { if ticket == generation { busy = false } }
         do {
             let revision = favoriteRevision
             let checking = pendingFavorites.subtracting(favoriteBusyIDs)
-            let result = try await fetchFavorites(candidate)
+            let result = try await fetchFavorites(candidate, reloadCounts: reloadFavoriteCounts)
             guard ticket == generation else { return }
             // A background refresh can finish after a newer write or its readback.
             if revision == favoriteRevision {
@@ -832,12 +832,12 @@ final class AccountService: ObservableObject {
 
     /// Current official clients read the light `video/list` shelf and name it from the detail batch; `video/info`
     /// stays as the fallback when the light list fails, or is empty for an account still on the old logic.
-    private func fetchFavorites(_ candidate: AccountCredentials) async throws -> [Drama] {
+    private func fetchFavorites(_ candidate: AccountCredentials, reloadCounts: Bool) async throws -> [Drama] {
         let ticket = generation
         let shelf = try await fetchFavoriteShelf(candidate)
-        let missing = shelf.filter(AccountRules.needsMetadata)
-        guard !missing.isEmpty else { return shelf }
-        let filled = try await enrich(missing, candidate: candidate, ticket: ticket)
+        let requested = AccountRules.favoritesToEnrich(shelf, reloadCounts: reloadCounts)
+        guard !requested.isEmpty else { return shelf }
+        let filled = try await enrich(requested, candidate: candidate, ticket: ticket)
         let byID = Dictionary(uniqueKeysWithValues: filled.map { ($0.id, $0) })
         return shelf.map { AccountRules.mergingMetadata($0, update: byID[$0.id]) }
     }
