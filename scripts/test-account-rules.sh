@@ -13,3 +13,7 @@ build/tests/account-metadata
     Sources/Account/InternationalSMS.swift Sources/Account/WebLogin.swift \
     Tests/WebLoginSelfTest.swift -o build/tests/web-login -lz -framework JavaScriptCore
 build/tests/web-login
+/usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift Sources/Account/AccountRules.swift \
+    Sources/Account/FavoriteFolders.swift Sources/Account/FavoriteFolderCache.swift \
+    Tests/FavoriteFolderCacheChecks.swift Tests/FavoriteFoldersSelfTest.swift -o build/tests/favorite-folders
+build/tests/favorite-folders

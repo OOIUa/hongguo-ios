@@ -12,6 +12,7 @@ struct LibraryView: View {
     @State private var section = LibraryChannel.order(UserDefaults.standard.string(forKey: "libraryChannelOrder") ?? "")[0]
     @State private var page: CGFloat?
     @State private var editing = false
+    @State private var folder: FavoriteFolderSelection?
     @State private var ordering = false
     @State private var episodes: Drama?
     @State private var removed: [FollowingEntry] = []
@@ -38,6 +39,7 @@ struct LibraryView: View {
         .onChange(of: visit) { _ in reset() }
         .onChange(of: section) { _ in editing = false; removed = []; refresh() }
         .onChange(of: owner) { _ in reset(); episodes = nil; accountSection = nil; refresh() }
+        .onChange(of: folder?.current(in: account)?.id) { if $0 == nil { folder = nil } }
         .onChange(of: phase) { if $0 == .active && model.tabSelection.index == 2 { refresh() } }
         .onAppear { refresh() }
         .task(id: owner) { if owner != nil { await account.backfillPlaceholderFavoritesIfNeeded() } }
@@ -78,7 +80,7 @@ struct LibraryView: View {
                 Button(editing ? "完成" : "编辑") { editing.toggle(); removed = [] }
                     .font(.subheadline.weight(.semibold)).foregroundStyle(editing ? colors.accent : colors.muted)
                     .frame(minHeight: 44).accessibilityIdentifier("following.edit")
-            } else if section == .favorites || section == .history {
+            } else if section == .history || (section == .favorites && folder?.current(in: account) == nil) {
                 LibraryActions(favorites: section == .favorites, owner: owner, editing: $editing)
             }
         }
@@ -135,10 +137,13 @@ struct LibraryView: View {
                              onRefresh: { await model.refreshFollowing(force: true) },
                              onRemove: remove, onEpisodes: { episodes = $0 })
         case .favorites, .history:
-            ScrollView {
-                LibraryGrid(favorites: channel == .favorites, owner: owner, editing: $editing)
+            let grid = ScrollView {
+                LibraryGrid(favorites: channel == .favorites, owner: owner, editing: $editing, folder: $folder)
                     .padding(.horizontal, 16).padding(.vertical, 10)
             }
+            if channel == .favorites, owner != nil {
+                grid.refreshable { await account.refresh(reloadFavoriteCounts: true) }
+            } else { grid }
         }
     }
 
@@ -148,6 +153,7 @@ struct LibraryView: View {
 
     private func reset() {
         editing = false
+        folder = nil
         removed = []
         page = nil
         section = channels[0]
@@ -232,6 +238,99 @@ private struct ChannelOrderSheet: View {
     }
 }
 
+/// A directory refresh may replace the membership or remove a folder. Only retain its
+/// identity, scoped to the authenticated session that supplied it.
+struct FavoriteFolderSelection {
+    let session: UUID
+    let id: String
+
+    @MainActor func current(in account: AccountService) -> FavoriteFolder? {
+        guard account.historyOwner != nil, account.playbackToken == session else { return nil }
+        return account.favoriteFolders.first { $0.id == id }
+    }
+}
+
+/// Keep the merged shelf's ordering, progress and metadata, but never put device-only
+/// favorites in a cloud folder, even when using cached membership.
+struct FavoriteFolderShelf<Content: View>: View {
+    let entries: [LibraryEntry]
+    @Binding var selection: FavoriteFolderSelection?
+    var onSelect: () -> Void = {}
+    @ViewBuilder var content: ([LibraryEntry]) -> Content
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var account = AccountService.shared
+
+    var body: some View {
+        let current = selection?.current(in: account)
+        let cloudIDs = Set(account.favorites.map(\.id)).intersection(entries.map(\.id))
+        let visible = current.map { folder in
+            entries.filter { cloudIDs.contains($0.id) && folder.seriesIDs.contains($0.id) }
+        } ?? entries
+        if account.historyOwner != nil && (!account.favoriteFolders.isEmpty || account.foldersUnavailable) {
+            VStack(alignment: .leading, spacing: 8) {
+                if !account.favoriteFolders.isEmpty {
+                    chips(current: current, cloudIDs: cloudIDs)
+                }
+                if let message = notice(for: current) {
+                    Text(message).font(.caption).foregroundStyle(model.appearance.muted)
+                        .accessibilityIdentifier("favoriteFolder.notice")
+                }
+                if current != nil {
+                    Text("请在「全部收藏」中管理收藏").font(.caption).foregroundStyle(model.appearance.muted)
+                        .accessibilityIdentifier("favoriteFolder.readOnly")
+                }
+            }
+        }
+        if let current, visible.isEmpty {
+            Text(emptyMessage(for: current)).foregroundStyle(model.appearance.muted)
+                .frame(maxWidth: .infinity).padding(.vertical, 24)
+        } else {
+            content(visible)
+        }
+    }
+
+    private func chips(current: FavoriteFolder?, cloudIDs: Set<String>) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ChoiceChip(title: "全部收藏 \(entries.count)", selected: current == nil) {
+                        onSelect()
+                        selection = nil
+                    }
+                    .accessibilityIdentifier("favoriteFolder.all").id("all")
+                    ForEach(account.favoriteFolders) { folder in
+                        let count = folder.seriesIDs.intersection(cloudIDs).count
+                        let suffix = folder.partial ? "可见 \(count)" : "\(count)"
+                        let name = folder.name.count > 14 ? String(folder.name.prefix(13)) + "…" : folder.name
+                        ChoiceChip(title: "\(name) \(suffix)", selected: current?.id == folder.id) {
+                            onSelect()
+                            selection = FavoriteFolderSelection(session: account.playbackToken, id: folder.id)
+                        }
+                        .accessibilityLabel("\(folder.name)，\(suffix) 部")
+                        .accessibilityIdentifier("favoriteFolder.\(folder.id)").id(folder.id)
+                    }
+                }.padding(1)
+            }
+            .onAppear { proxy.scrollTo(current?.id ?? "all", anchor: .center) }
+            .onChange(of: current?.id) { proxy.scrollTo($0 ?? "all", anchor: .center) }
+        }
+    }
+
+    private func notice(for current: FavoriteFolder?) -> String? {
+        if account.foldersUnavailable {
+            return account.favoriteFolders.isEmpty ? "收藏夹暂时无法同步，仍可查看全部收藏" : "收藏夹暂时无法同步，已保留上次记录"
+        }
+        if current?.detailUnavailable == true { return "这个收藏夹暂时无法完整刷新，仅显示已同步的作品" }
+        if current?.partial == true { return "仅显示已同步到片单的作品" }
+        return nil
+    }
+
+    private func emptyMessage(for folder: FavoriteFolder) -> String {
+        if folder.partial { return "这个收藏夹的作品尚未同步完整" }
+        return folder.seriesIDs.isEmpty ? "这个收藏夹是空的" : "这个收藏夹暂无可显示的作品"
+    }
+}
+
 /// Shared by 收藏 and sub-pages opened from 我的.
 struct LocalLibraryGrid: View {
     let favorites: Bool
@@ -244,6 +343,7 @@ private struct LibraryGrid: View {
     let favorites: Bool
     let owner: String?
     @Binding var editing: Bool
+    var folder: Binding<FavoriteFolderSelection?>?
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
@@ -264,15 +364,28 @@ private struct LibraryGrid: View {
                         FailureView(message: message) { Task { await account.refresh(reloadFavoriteCounts: favorites) } }
                     }
                 }
-                if entries.isEmpty && !library.storageLocked { EmptyStateView(symbol: favorites ? "star" : "clock.arrow.circlepath", title: favorites ? "把喜欢的故事留在这里" : "从一部好剧开始", message: favorites ? "在首页、详情或播放器中点星标收藏。" : "开始播放后，这里会记住看到哪一集。") }
-                else {
-                    LazyVGrid(columns: threePosterColumns, spacing: 18) { ForEach(entries) { entry in libraryCell(entry) } }
+                if favorites, let owner, owner == account.historyOwner, let folder {
+                    FavoriteFolderShelf(entries: entries, selection: folder, onSelect: { editing = false }) { visible in
+                        posters(visible)
+                    }
+                } else {
+                    posters(entries)
                 }
                 if owner == nil && !entries.isEmpty { Text("未登录时收藏与历史各最多保留 200 部，登录红果账号后可跨设备同步。").font(.caption).lineSpacing(4).foregroundStyle(model.appearance.muted).padding(.top, 12) }
         }
         .onChange(of: entries.isEmpty) { empty in if empty { editing = false } }
         .task(id: "\(favorites)-\(owner ?? "")") {
             if favorites, owner != nil { await account.backfillPlaceholderFavoritesIfNeeded() }
+        }
+    }
+
+    @ViewBuilder private func posters(_ entries: [LibraryEntry]) -> some View {
+        if entries.isEmpty && !library.storageLocked {
+            EmptyStateView(symbol: favorites ? "star" : "clock.arrow.circlepath",
+                           title: favorites ? "把喜欢的故事留在这里" : "从一部好剧开始",
+                           message: favorites ? "在首页、详情或播放器中点星标收藏。" : "开始播放后，这里会记住看到哪一集。")
+        } else {
+            LazyVGrid(columns: threePosterColumns, spacing: 18) { ForEach(entries) { entry in libraryCell(entry) } }
         }
     }
 
@@ -287,7 +400,7 @@ private struct LibraryGrid: View {
         }
         .buttonStyle(.plain)
         .overlay(alignment: .topTrailing) {
-            if editing {
+            if editing && (!favorites || folder?.wrappedValue?.current(in: account) == nil) {
                 Button(role: .destructive) { if favorites { model.removeFavorite(entry.drama) } else { library.removeFromVisibleHistory(entry, owner: owner) } } label: {
                     Image(systemName: "minus.circle.fill").font(.title3).symbolRenderingMode(.palette).foregroundStyle(.white, .red).frame(width: 44, height: 44)
                         .opacity(busy ? 0.45 : 1)
@@ -360,11 +473,15 @@ struct FavoritesView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var account = AccountService.shared
     @State private var editing = false
+    @State private var folder: FavoriteFolderSelection?
 
     var body: some View {
         ScrollView {
-            LibraryGrid(favorites: true, owner: account.historyOwner, editing: $editing).padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
+            LibraryGrid(favorites: true, owner: account.historyOwner, editing: $editing, folder: $folder)
+                .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
         }
+        .onChange(of: account.historyOwner) { _ in folder = nil; editing = false }
+        .onChange(of: folder?.current(in: account)?.id) { if $0 == nil { folder = nil } }
         .refreshable { if account.authenticated { await account.refresh(reloadFavoriteCounts: true) } }
         .appBackground(model.appearance).navigationTitle("我的收藏").navigationBarTitleDisplayMode(.inline).secondaryPage()
         .toolbar {
@@ -377,7 +494,9 @@ struct FavoritesView: View {
                         .disabled(account.busy)
                         .accessibilityLabel("刷新云端收藏")
                     }
-                    LibraryActions(favorites: true, owner: account.historyOwner, editing: $editing)
+                    if folder?.current(in: account) == nil {
+                        LibraryActions(favorites: true, owner: account.historyOwner, editing: $editing)
+                    }
                 }
             }
         }

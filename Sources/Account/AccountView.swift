@@ -188,6 +188,7 @@ struct AccountPosterLists: View {
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
     @State private var selected: Int
+    @State private var folder: FavoriteFolderSelection?
     @State private var opening: PosterTarget?
     @State private var reservationChange: ReservationChange?
 
@@ -204,9 +205,10 @@ struct AccountPosterLists: View {
             }
             let section = fixedSection ?? selected
             if section == 0 {
-                let favorites = model.visibleFavorites
-                if favorites.isEmpty { empty("暂无收藏的剧集") }
-                else { posterGrid(favorites.map { ($0.drama, $0.progressLabel, $0.episodeID.isEmpty ? nil : $0, true) }) }
+                FavoriteFolderShelf(entries: model.visibleFavorites, selection: $folder) { favorites in
+                    if favorites.isEmpty { empty("暂无收藏的剧集") }
+                    else { posterGrid(favorites.map { ($0.drama, $0.progressLabel, $0.episodeID.isEmpty ? nil : $0, true) }) }
+                }
             } else if section == 1 {
                 if account.history.isEmpty { empty("暂无已读取的账户历史") }
                 else { posterGrid(account.history.map { ($0.drama, "第 \($0.episodeIndex) 集 · \(Int($0.position) / 60):\(String(format: "%02d", Int($0.position) % 60))", $0, true) }) }
@@ -241,6 +243,7 @@ struct AccountPosterLists: View {
                 }
             }
         }
+        .onChange(of: folder?.current(in: account)?.id) { if $0 == nil { folder = nil } }
         .navigationDestination(forItem: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
         .reservationConfirmation($reservationChange, account: account)
     }
