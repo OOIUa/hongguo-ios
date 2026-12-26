@@ -417,7 +417,10 @@ final class HongguoQATests: XCTestCase {
             XCTAssertTrue(play.waitForExistence(timeout: 45))
             tap(play)
             let speed = app.buttons["player.speed"]
-            if style == "side" { XCUIDevice.shared.orientation = .landscapeLeft }
+            if style == "side" {
+                XCUIDevice.shared.orientation = .landscapeLeft
+                XCTAssertTrue(app.buttons["player.touchLock"].waitForExistence(timeout: 5))
+            }
             tap(speed)
             let step = app.buttons["player.speed.plus"]
             let preset = app.buttons["player.speed.1.5×"]

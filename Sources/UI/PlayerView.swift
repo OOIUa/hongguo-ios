@@ -224,7 +224,7 @@ struct PlayerScreen: View {
                 .accessibilityLabel("关闭评论")
                 .accessibilityIdentifier("player.commentVideo")
             } else {
-                playbackControls(in: geometry).opacity(drawer == nil ? 1 : 0)
+                playbackControls(in: geometry).opacity(drawer == nil && !speedsVisible ? 1 : 0)
             }
         }.foregroundStyle(.white)
     }

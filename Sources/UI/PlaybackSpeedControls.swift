@@ -50,7 +50,7 @@ struct PlaybackSpeedPopup: View {
         GeometryReader { geometry in
             ZStack {
                 if isPresented {
-                    backdrop.transition(.opacity)
+                    backdrop(in: geometry.size).transition(.opacity)
                     panel(in: geometry.size)
                         .transition(transition)
                         .zIndex(1)
@@ -65,18 +65,23 @@ struct PlaybackSpeedPopup: View {
         .accessibilityHidden(!isPresented)
     }
 
-    private var backdrop: some View {
+    private func backdrop(in size: CGSize) -> some View {
         Button(action: dismiss) {
-            Rectangle().fill(.ultraThinMaterial)
-                .overlay(Color.black.opacity(0.23))
-                .mask {
-                    if style == .side {
-                        LinearGradient(colors: [.clear, .black, .black], startPoint: .leading, endPoint: .trailing)
-                    } else {
-                        Color.black
+            if size.width > size.height || size.width >= 640 {
+                // Leave the picture sharp outside the floating speed controls.
+                Color.black.opacity(0.12).contentShape(Rectangle())
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
+                    .overlay(Color.black.opacity(0.23))
+                    .mask {
+                        if style == .side {
+                            LinearGradient(colors: [.clear, .black, .black], startPoint: .leading, endPoint: .trailing)
+                        } else {
+                            Color.black
+                        }
                     }
-                }
-                .contentShape(Rectangle())
+                    .contentShape(Rectangle())
+            }
         }
         .ignoresSafeArea()
         .buttonStyle(.plain)
@@ -88,7 +93,9 @@ struct PlaybackSpeedPopup: View {
         let ruler = style == .ruler
         let side = style == .side
         let centerSide = side && size.height < 390
-        let width: CGFloat = ruler ? 460 : (side ? 168 : 372)
+        // Preserve the five presets and their tap targets while leaving more of the video visible.
+        let glassWidth: CGFloat = size.width > size.height ? min(372, max(306, size.width * 0.42)) : 372
+        let width: CGFloat = ruler ? 460 : (side ? 168 : glassWidth)
         let alignment: Alignment = ruler ? .bottom : (centerSide ? .trailing : .bottomTrailing)
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         let colors: [Color]
