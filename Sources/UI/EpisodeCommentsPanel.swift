@@ -23,7 +23,8 @@ struct EpisodeCommentsLayout {
     init(in geometry: GeometryProxy, visible: Bool) {
         let safe = geometry.size
         let insets = geometry.safeAreaInsets
-        side = safe.width + insets.leading + insets.trailing > safe.height + insets.top + insets.bottom
+        // A portrait tablet has room for a full-height video beside a readable comment column.
+        side = safe.width >= 700 || safe.width + insets.leading + insets.trailing > safe.height + insets.top + insets.bottom
         if side {
             let width = min(safe.width * 0.45, 400)
             drawer = CGSize(width: width, height: safe.height)

@@ -73,7 +73,8 @@ struct LibraryOverviewSection: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let columns = min(6, max(3, Int((geometry.size.width - 22) / 107)))
+            // The 16pt margins and 10pt gaps leave at least 97pt for each poster on wider windows.
+            let columns = max(3, Int((geometry.size.width - 22) / 107))
             let items = LibraryOverviewItems(history: history, following: following, favorites: favorites, released: released, columns: columns)
             let watched = indexedByDrama(history)
             let followed = indexedByDrama(following)

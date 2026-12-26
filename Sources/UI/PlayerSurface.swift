@@ -280,7 +280,7 @@ struct PlayerSurfaceView: UIViewRepresentable {
 /// full screen holds portrait until the player closes.
 @MainActor
 enum InterfaceOrientationLock {
-    static let free: UIInterfaceOrientationMask = .allButUpsideDown
+    static let free: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
     private(set) static var mask: UIInterfaceOrientationMask = free
 
     static func lock(_ mask: UIInterfaceOrientationMask, rotate: Bool) {

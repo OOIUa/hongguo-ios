@@ -25,6 +25,14 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 5), file: file, line: line)
     }
 
+    /// A slow simulator can take longer than the four-second auto-hide interval to become idle.
+    private func revealLandscapeControlsIfNeeded(_ app: XCUIApplication) {
+        let lock = app.buttons["player.touchLock"]
+        guard !lock.exists else { return }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.5)).tap()
+        XCTAssertTrue(lock.waitForExistence(timeout: 4))
+    }
+
     /// Fresh guest library. Moving a channel must change both the current page and the next launch.
     func testLibraryChannelsAndOrder() {
         let app = darkApp()
@@ -280,6 +288,92 @@ final class HongguoQATests: XCTestCase {
         tap(app.buttons["关闭更多设置"])
         XCTAssertTrue(speed.waitForExistence(timeout: 5))
         XCTAssertEqual(speed.value as? String, "1×")
+    }
+
+    func testTabletPortraitLayout() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("Run on an iPad simulator") }
+        XCUIDevice.shared.orientation = .portrait
+        let app = darkApp(live: true)
+        let bounds = app.frame
+        XCTAssertGreaterThan(bounds.width, 640, "Full-size iPad must not use the iPhone compatibility canvas")
+        XCTAssertGreaterThan(bounds.height, bounds.width)
+        let detail = app.buttons["immersive_detail_0"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 45))
+        XCTAssertTrue(app.buttons["home.channel.guess"].isHittable)
+        capture("tablet-feed-portrait")
+        tap(app.buttons["我的"].firstMatch)
+        let account = app.buttons["my.reservationList"]
+        let settings = app.buttons["my.settingsRow"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        XCTAssertLessThan(account.frame.maxX, settings.frame.minX)
+        capture("tablet-profile-portrait")
+        tap(app.buttons["首页"].firstMatch)
+        tap(detail)
+        let sort = app.buttons["detail.episodes.sort"]
+        XCTAssertTrue(sort.waitForExistence(timeout: 25))
+        XCTAssertLessThan(app.buttons["detail.poster"].frame.maxX, sort.frame.minX)
+        XCTAssertTrue(app.buttons["detail.play"].isHittable)
+        capture("tablet-detail-portrait")
+    }
+
+    func testPlayerTrailingPanels() {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = darkApp(live: true)
+        let play = app.buttons["immersive_play_0"]
+        XCTAssertTrue(play.waitForExistence(timeout: 45))
+        tap(play)
+        let more = app.buttons["player.more"]
+        let backdrop = app.buttons["player.drawer.dismiss"]
+        func checkRight(_ element: XCUIElement, line: UInt = #line) {
+            XCTAssertTrue(element.waitForExistence(timeout: 8), line: line)
+            XCTAssertGreaterThan(element.frame.minX, app.frame.width * 0.4, line: line)
+            XCTAssertLessThanOrEqual(element.frame.maxX, app.frame.maxX + 1, line: line)
+        }
+        func tapOutside(_ dismissButton: XCUIElement) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.5)).tap()
+            XCTAssertTrue(dismissButton.waitForNonExistence(timeout: 5))
+        }
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
+        let title = app.buttons["player.dramaTitle"].label
+        tap(more)
+        if app.frame.width >= 640 {
+            checkRight(app.buttons["player.more.sleepTimer"])
+            XCTAssertTrue(backdrop.exists)
+            capture("tablet-more-portrait")
+            tap(app.buttons["player.more.sleepTimer"])
+            XCUIDevice.shared.orientation = .landscapeLeft
+            checkRight(app.buttons["返回"].firstMatch)
+            tapOutside(backdrop)
+        } else {
+            XCTAssertTrue(app.buttons["关闭更多设置"].waitForExistence(timeout: 5))
+            XCTAssertFalse(backdrop.exists)
+            tap(app.buttons["关闭更多设置"])
+            XCUIDevice.shared.orientation = .landscapeLeft
+            XCTAssertTrue(app.buttons["player.touchLock"].waitForExistence(timeout: 5))
+        }
+        tap(more)
+        checkRight(app.buttons["player.more.sleepTimer"])
+        XCTAssertTrue(backdrop.exists)
+        capture("player-more-landscape")
+        tap(app.buttons["关闭更多设置"])
+        tap(app.buttons["player.danmakuSettings"])
+        checkRight(app.navigationBars["弹幕设置"])
+        tapOutside(backdrop)
+        tap(app.buttons["player.episodes"])
+        let episode = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "播放第 ")).firstMatch
+        checkRight(episode)
+        capture("player-episodes-landscape")
+        tap(app.buttons["完成"].firstMatch)
+        tap(app.buttons["player.dramaTitle"])
+        checkRight(app.navigationBars["剧集详情"])
+        tapOutside(backdrop)
+        XCTAssertEqual(app.buttons["player.dramaTitle"].label, title)
+        tap(app.buttons["player.speed"])
+        checkRight(app.buttons["player.speed.plus"])
+        capture("player-speed-landscape")
+        tapOutside(app.buttons["player.speed.dismiss"])
+        XCTAssertTrue(app.buttons["player.speed"].isHittable)
     }
 
     func testSleepTimerSurvivesPlayerUpdates() {
@@ -904,7 +998,8 @@ extension HongguoQATests {
         let comments = app.buttons["immersive_comments_0"]
         XCTAssertTrue(comments.waitForExistence(timeout: 45))
         tap(comments)
-        checkLayout(preview, side: false)
+        let widePortrait = app.frame.width >= 700
+        checkLayout(preview, side: widePortrait)
         XCUIDevice.shared.orientation = .landscapeLeft
         checkLayout(preview, side: true)
         capture("feed-comments-landscape")
@@ -920,16 +1015,17 @@ extension HongguoQATests {
         let open = app.buttons["player.episodeComments"]
         XCTAssertTrue(open.waitForExistence(timeout: 45))
         tap(open)
-        checkLayout(player, side: false)
+        checkLayout(player, side: widePortrait)
         XCUIDevice.shared.orientation = .landscapeRight
         checkLayout(player, side: true)
         capture("player-comments-landscape")
         tap(player)
         XCTAssertTrue(done.waitForNonExistence(timeout: 4))
+        revealLandscapeControlsIfNeeded(app)
         tap(open)
         checkLayout(player, side: true)
         XCUIDevice.shared.orientation = .portrait
-        checkLayout(player, side: false)
+        checkLayout(player, side: widePortrait)
         // Hit the center of the visible close button in the newly rotated window.
         done.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(done.waitForNonExistence(timeout: 4))

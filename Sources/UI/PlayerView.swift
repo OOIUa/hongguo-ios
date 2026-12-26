@@ -14,15 +14,18 @@ struct PlayerScreen: View {
     @StateObject private var session: PlayerSession
     @StateObject private var surface = PlayerSurface()
     @StateObject private var volumeController = SystemVolumeController()
-    @State private var episodesVisible = false
+    private enum MenuPanel: String, Identifiable {
+        case episodes, danmaku, more, detail
+        var id: String { rawValue }
+    }
+    @State private var sheet: MenuPanel?
+    @State private var drawer: MenuPanel?
+    @State private var wideWindow = false
     @State private var pendingSeason: SeasonPlayback?
     @State private var speedsVisible = false
-    @State private var danmakuVisible = false
     @State private var commentsVisible = false
-    @State private var moreVisible = false
     @State private var moreSubview: PlayerMoreSubview = .main
     /// 短剧详情 over the player; the episode waits paused underneath and goes on when the sheet closes.
-    @State private var detailVisible = false
     @State private var resumeAfterDetail = false
     // Page drag: the current picture follows the finger and the neighbouring episode number slides in.
     @State private var pageHeight: CGFloat = 1
@@ -55,7 +58,7 @@ struct PlayerScreen: View {
     private var touchLocked: Bool { orientationBeforeTouchLock != nil }
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
-    private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
+    private var playerPanelOpen: Bool { sheet != nil || drawer != nil || speedsVisible || commentsVisible }
     private var usingLevelControl: Bool { openLevel != nil || touchingLevel != nil }
     private var showLevelControls: Bool {
         landscape && scenePhase == .active && !chromeHidden && !playerPanelOpen && !surface.pipActive && !surface.pipStarting
@@ -66,8 +69,11 @@ struct PlayerScreen: View {
     }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
     private var showsLoading: Bool { (!session.switchedEpisode && !session.seamlessTransition) || loadingAllowedFor == loadingPhase }
+    private var sideMenuOpen: Bool { drawer != nil && (landscape || wideWindow) }
+    private func menuWidth(_ width: CGFloat) -> CGFloat { min(width, max(320, min(480, width * 0.5))) }
     private var effectiveAspectMode: PlayerAspectMode {
-        model.playerAspectMode.effective(commentsVisible: commentsVisible, pictureInPicture: surface.pipStarting || surface.pipActive)
+        model.playerAspectMode.effective(commentsVisible: commentsVisible || sideMenuOpen,
+                                         pictureInPicture: surface.pipStarting || surface.pipActive)
     }
     /// Just under a picture wider than tall, as in the official app.
     private var fullScreenOffered: Bool {
@@ -87,6 +93,7 @@ struct PlayerScreen: View {
     var body: some View {
         GeometryReader { geometry in
             let layout = EpisodeCommentsLayout(in: geometry, visible: commentsVisible)
+            let stageWidth = sideMenuOpen ? geometry.size.width - menuWidth(geometry.size.width) : layout.stage.width
             playbackStage(in: geometry)
                 .frame(width: layout.stage.width, height: layout.stage.height)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -100,11 +107,11 @@ struct PlayerScreen: View {
                 .background {
                     // Keep the same layer centered in the area left by the drawer and keyboard.
                     GeometryReader { full in
-                        let beside = commentsVisible && layout.side
+                        let beside = sideMenuOpen || (commentsVisible && layout.side)
                         let videoHeight = commentsVisible
                             ? min(full.size.height, layout.stage.height + geometry.safeAreaInsets.top) : full.size.height
                         pages(height: videoHeight)
-                            .frame(width: beside ? layout.stage.width : full.size.width)
+                            .frame(width: beside ? stageWidth : full.size.width)
                             .padding(.leading, beside ? geometry.safeAreaInsets.leading : 0)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .onAppear { updatePlaybackBounds(full.size) }
@@ -114,20 +121,18 @@ struct PlayerScreen: View {
                 .onAppear { playerInsets = geometry.safeAreaInsets }
                 .onChange(of: geometry.safeAreaInsets) { insets in playerInsets = insets }
         }
-        .allowsHitTesting(!speedsVisible)
-        .accessibilityHidden(speedsVisible)
+        .allowsHitTesting(!speedsVisible && drawer == nil)
+        .accessibilityHidden(speedsVisible || drawer != nil)
         .overlay {
             PlaybackSpeedPopup(isPresented: $speedsVisible, style: model.speedPopupStyle, speed: model.speed,
                                preview: session.previewSpeed, cancelPreview: session.cancelSpeedPreview,
                                commit: session.setSpeed)
         }
+        .overlay { menuOverlay }
         .preferredColorScheme(.dark)
             .statusBarHidden(landscape || portraitImmersive)
             .persistentSystemOverlays(landscape && chromeHidden ? .hidden : .automatic)
-            .sheet(isPresented: $episodesVisible, onDismiss: startPendingSeason) { episodeSheet }
-            .sheet(isPresented: $danmakuVisible) { danmakuSheet }
-            .sheet(isPresented: $moreVisible) { moreSheet }
-            .sheet(isPresented: $detailVisible, onDismiss: detailClosed) { detailSheet }
+            .sheet(item: $sheet, onDismiss: menuClosed, content: menuContent)
             .task {
                 session.setSceneActive(scenePhase == .active)
                 surface.bind(session)
@@ -183,14 +188,10 @@ struct PlayerScreen: View {
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { cleanScreen = true }
             }
-            .onChange(of: episodesVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
             .onChange(of: speedsVisible) { shown in
                 if shown { session.endHold(); clearLandscapeGestureHud() }
                 else { session.cancelSpeedPreview() }
             }
-            .onChange(of: danmakuVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: moreVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: detailVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
             .onChange(of: surface.pipActive) { active in if active { clearLandscapeGestureHud() } }
             .onChange(of: session.app.preloadNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.autoNext) { _ in session.preferencesChanged() }
@@ -223,7 +224,7 @@ struct PlayerScreen: View {
                 .accessibilityLabel("关闭评论")
                 .accessibilityIdentifier("player.commentVideo")
             } else {
-                playbackControls(in: geometry)
+                playbackControls(in: geometry).opacity(drawer == nil ? 1 : 0)
             }
         }.foregroundStyle(.white)
     }
@@ -359,6 +360,7 @@ struct PlayerScreen: View {
     private func updatePlaybackBounds(_ size: CGSize) {
         pageHeight = max(size.height, 1)
         landscape = size.width > size.height
+        wideWindow = size.width >= 640
     }
 
     private var videoGestures: some View {
@@ -521,7 +523,7 @@ struct PlayerScreen: View {
     private func openDetail() {
         resumeAfterDetail = session.isPlaying
         if session.isPlaying { session.pause() }
-        detailVisible = true
+        showMenu(.detail)
     }
 
     private func detailClosed() {
@@ -753,7 +755,7 @@ struct PlayerScreen: View {
 
             SleepTimerBadge(timer: session.sleepTimer) {
                 moreSubview = .timer
-                moreVisible = true
+                showMenu(.more)
             }
 
             PlaybackSoundButton(identifier: "player.sound", hidden: chromeHidden) { symbol in
@@ -763,7 +765,7 @@ struct PlayerScreen: View {
 
             Button {
                 moreSubview = .main
-                moreVisible = true
+                showMenu(.more)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.title3.weight(.semibold))
@@ -804,7 +806,7 @@ struct PlayerScreen: View {
             }
             Button {
                 moreSubview = .main
-                moreVisible = true
+                showMenu(.more)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.title3.weight(.semibold))
@@ -912,7 +914,7 @@ struct PlayerScreen: View {
             HStack(spacing: 15) {
                 Button(session.retrySeconds.map { "重试（\($0) 秒）" } ?? "重试", action: session.retry)
                     .monospacedDigit().buttonStyle(.borderedProminent).tint(Color(hex: 0xC94426))
-                Button("选择其他集") { session.pause(); episodesVisible = true }.buttonStyle(.bordered)
+                Button("选择其他集") { session.pause(); showMenu(.episodes) }.buttonStyle(.bordered)
             }
             if session.retrySeconds != nil {
                 Button("取消自动重试", action: session.pause).font(.footnote)
@@ -928,7 +930,7 @@ struct PlayerScreen: View {
         let accent = Color(hex: 0xF08058)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button { episodesVisible = true } label: {
+                Button { showMenu(.episodes) } label: {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
                             Image(systemName: "list.bullet.rectangle.fill").foregroundStyle(accent)
@@ -979,6 +981,7 @@ struct PlayerScreen: View {
             .buttonStyle(.plain)
             .font(.subheadline)
             .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .frame(maxWidth: 560)
             ThinPortraitSeekBar(
                 value: session.scrubbing ? session.previewPosition : session.position,
                 duration: session.duration,
@@ -1010,12 +1013,75 @@ struct PlayerScreen: View {
                 Spacer(minLength: 0)
                 DanmakuControl(enabled: model.danmaku.enabled,
                     onToggle: { var next = model.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
-                    onSettings: { danmakuVisible = true })
+                    onSettings: { showMenu(.danmaku) })
                 Button { speedsVisible = true } label: { Text(PlaybackSpeed.label(model.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(PlaybackSpeed.label(model.speed)).accessibilityIdentifier("player.speed")
-                Button { episodesVisible = true } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
+                Button { showMenu(.episodes) } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
                 Button(action: exitFullScreen) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
             }.buttonStyle(.plain)
         }
+    }
+
+    // Choose the presentation at open time. Resizing an open drawer keeps its current subpage
+    // and any pending input, and never replaces the underlying playback surface.
+    private func showMenu(_ panel: MenuPanel) {
+        session.endHold()
+        clearLandscapeGestureHud()
+        if landscape || wideWindow { drawer = panel }
+        else { sheet = panel }
+    }
+
+    private func dismissMenu() {
+        if drawer != nil {
+            drawer = nil
+            menuClosed()
+        } else {
+            sheet = nil
+        }
+    }
+
+    private func menuClosed() {
+        if resumeAfterDetail { detailClosed() }
+        if pendingSeason != nil { startPendingSeason() }
+    }
+
+    @ViewBuilder private func menuContent(_ panel: MenuPanel) -> some View {
+        switch panel {
+        case .episodes: episodeSheet
+        case .danmaku: danmakuSheet
+        case .more: moreSheet
+        case .detail: detailSheet
+        }
+    }
+
+    private var menuOverlay: some View {
+        GeometryReader { geometry in
+            let side = landscape || wideWindow
+            ZStack(alignment: .bottomTrailing) {
+                if let drawer {
+                    Button(action: dismissMenu) {
+                        Color.black.opacity(side ? 0 : 0.22).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .ignoresSafeArea()
+                    .accessibilityLabel("收起面板")
+                    .accessibilityIdentifier("player.drawer.dismiss")
+                    .transition(.opacity)
+                    menuContent(drawer)
+                        .frame(width: side ? menuWidth(geometry.size.width) : geometry.size.width,
+                               height: geometry.size.height * (side ? 1 : 0.75))
+                        .background(Color(hex: 0x18181C))
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .shadow(color: .black.opacity(0.3), radius: 18)
+                        .accessibilityAddTraits(.isModal)
+                        .accessibilityAction(.escape, dismissMenu)
+                        .transition(reduceMotion ? .opacity : .move(edge: side ? .trailing : .bottom))
+                        .zIndex(1)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: drawer)
+        }
+        .allowsHitTesting(drawer != nil)
     }
 
     private func startPendingSeason() {
@@ -1033,15 +1099,15 @@ struct PlayerScreen: View {
             EpisodeSelectionGrid(model: model, detail: session.detail, selected: session.index,
                                  inPlayer: true, offlineOnly: session.offlineOnly, selectSeason: { detail in
                 pendingSeason = SeasonPlayback(detail: detail, owner: account.playbackToken)
-                episodesVisible = false
+                dismissMenu()
             }) { index in
-                episodesVisible = false
+                dismissMenu()
                 if index != session.index { session.go(to: index) }
                 else if session.error != nil { session.retry() }
             }
             .navigationTitle(session.detail.episodeCountLabel("全部"))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成", action: dismissMenu) } }
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 
@@ -1058,7 +1124,7 @@ struct PlayerScreen: View {
     private var detailSheet: some View {
         NavigationStack {
             DetailView(drama: session.detail.drama)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { detailVisible = false } } }
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成", action: dismissMenu) } }
         }.environment(\.colorScheme, session.app.isDark ? .dark : .light).preferredColorScheme(session.app.isDark ? .dark : .light)
         .presentationDragIndicator(.visible)
     }
@@ -1094,7 +1160,7 @@ struct PlayerScreen: View {
                     }
                 }
             },
-            onDismiss: { moreVisible = false }
+            onDismiss: dismissMenu
         )
         .presentationDetents([.height(moreSubview == .main || moreSubview == .timer ? 500 : 410), .large])
         .presentationDragIndicator(.visible)
@@ -1104,7 +1170,7 @@ struct PlayerScreen: View {
     private var danmakuSheet: some View {
         NavigationStack { DanmakuSettingsPanel(model: session.app)
             .navigationTitle("弹幕设置").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { danmakuVisible = false } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成", action: dismissMenu) } }
         }.presentationDetents([.height(415), .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 }

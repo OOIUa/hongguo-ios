@@ -166,7 +166,9 @@ struct DetailView: View {
                     .font(.headline).frame(maxWidth: .infinity).frame(height: 52)
             }
             .buttonStyle(.borderedProminent).tint(model.appearance.accent)
-            .padding(.horizontal, 20).padding(.vertical, 12).background(model.appearance.background)
+            .frame(maxWidth: 520)
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            .frame(maxWidth: .infinity).background(model.appearance.background)
             .accessibilityIdentifier("detail.play")
         }
     }
