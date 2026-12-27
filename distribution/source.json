@@ -6,6 +6,23 @@
   "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2/distribution/icon.png",
   "apps": [
     {
+      "name": "有个果（测试版 v0.2.3-beta.3）",
+      "type": "1",
+      "bundleIdentifier": "com.ooiua.hongguo.ios",
+      "version": "0.2.3-beta.3",
+      "build": 46,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-27T10:48:24Z",
+      "versionDescription": "测试版 v0.2.3-beta.3，供手动安装验证。\n支持 iPad 原生布局，宽屏播放时可在侧栏查看选集和剧集详情。\n支持按官方收藏夹筛选短剧，修复部分作品已发布集数显示不准确的问题。\n首页试看和正片支持默认静音，也可开启与其他应用同时播放。\n横屏倍速菜单改为透明浮层，横竖屏分别记住画面比例。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "lock": "0",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.3-beta.3/Hongguo-iOS-0.2.3-beta.3-unsigned.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.3-beta.3/distribution/icon.png",
+      "tintColor": "E8463F",
+      "size": "5210475",
+      "sha256": "21e84f724f5036f40fe66a993792fd92a5daad92662bf6284b1c543bd681d0a7"
+    },
+    {
       "name": "有个果（测试版 v0.2.3-beta.2）",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
