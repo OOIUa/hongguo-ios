@@ -167,16 +167,29 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let suite = "hongguo.aspect.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        precondition(PlayerAspectMode.load(from: defaults) == .fit)
-        defaults.set("unknown", forKey: "playerAspectMode")
-        precondition(PlayerAspectMode.load(from: defaults) == .fit)
-        for mode in PlayerAspectMode.allCases {
-            mode.store(in: defaults)
-            precondition(mode.effective(commentsVisible: true, pictureInPicture: false) == .fit)
-            precondition(mode.effective(commentsVisible: false, pictureInPicture: true) == .fit)
-            let restored = PlayerAspectMode.load(from: defaults)
-            precondition(restored == mode && restored.effective(commentsVisible: false, pictureInPicture: false) == mode)
+        precondition(PlayerAspectModes.load(from: defaults) == PlayerAspectModes())
+        defaults.set("zoom", forKey: "playerAspectMode")
+        var modes = PlayerAspectModes.load(from: defaults)
+        precondition(modes.portrait == .fit && modes.landscape == .zoom)
+        for portrait in PlayerAspectMode.allCases {
+            modes[landscape: false] = portrait
+            for landscape in PlayerAspectMode.allCases {
+                modes[landscape: true] = landscape
+                modes.store(in: defaults)
+                let restored = PlayerAspectModes.load(from: defaults)
+                precondition(restored[landscape: false] == portrait && restored[landscape: true] == landscape)
+                for mode in [restored.portrait, restored.landscape] {
+                    precondition(mode.effective(commentsVisible: true, pictureInPicture: false) == .fit)
+                    precondition(mode.effective(commentsVisible: false, pictureInPicture: true) == .fit)
+                    precondition(mode.effective(commentsVisible: false, pictureInPicture: false) == mode)
+                }
+            }
         }
+        defaults.set("unknown", forKey: "playerAspectMode")
+        precondition(PlayerAspectModes.load(from: defaults) == PlayerAspectModes(portrait: .fill))
+        defaults.set("unknown", forKey: "playerAspectModePortrait")
+        precondition(PlayerAspectModes.load(from: defaults) == PlayerAspectModes())
+        print("PASS independent portrait and landscape aspect modes, legacy preference, comments and PiP")
     }
 
     private static func verifyPlaybackSound() {

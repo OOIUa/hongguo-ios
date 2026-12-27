@@ -41,13 +41,14 @@ enum RecentFeedFramesSelfTest {
         let domain = "test.feed-picture." + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
         defer { defaults.removePersistentDomain(forName: domain) }
-        PlayerAspectMode.fill.store(in: defaults)
+        let playerModes = PlayerAspectModes(portrait: .fill, landscape: .zoom)
+        playerModes.store(in: defaults)
         precondition(FeedPicture.load(from: defaults) == .automatic)
         defaults.set("unknown", forKey: "feedAspectMode")
         precondition(FeedPicture.load(from: defaults) == .automatic)
         for mode in FeedPicture.allCases {
             mode.store(in: defaults)
-            precondition(FeedPicture.load(from: defaults) == mode && PlayerAspectMode.load(from: defaults) == .fill)
+            precondition(FeedPicture.load(from: defaults) == mode && PlayerAspectModes.load(from: defaults) == playerModes)
         }
         for comments in [true, false] {
             for page in [portraitPage, portraitVideo, landscapePage] {

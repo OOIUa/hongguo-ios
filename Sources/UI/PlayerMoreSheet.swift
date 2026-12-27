@@ -335,22 +335,23 @@ struct PlayerMoreSheet: View {
     }
 
     private var aspectModeCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let current = model.playerAspectModes[landscape: !isPortrait]
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Text("画面比例")
+                Text(isPortrait ? "竖屏画面比例" : "横屏画面比例")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white.opacity(0.9))
                 Spacer(minLength: 0)
-                Text(model.playerAspectMode.hint)
+                Text(current.hint)
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.6))
                     .multilineTextAlignment(.trailing)
             }
             HStack(spacing: 4) {
                 ForEach(PlayerAspectMode.allCases, id: \.self) { mode in
-                    let selected = model.playerAspectMode == mode
+                    let selected = current == mode
                     Button {
-                        if !selected { model.playerAspectMode = mode }
+                        if !selected { model.playerAspectModes[landscape: !isPortrait] = mode }
                     } label: {
                         Text(mode.label)
                             .font(.caption.weight(selected ? .semibold : .regular))

@@ -499,6 +499,8 @@ final class HongguoQATests: XCTestCase {
     /// Guest playback on a fresh task simulator. Check both the live player and the saved choice.
     func testPlayerAspectMode() throws {
         continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
         app.launchArguments = ["--live", "-theme", "immersive", "-hasChosenTheme", "YES",
                                "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
@@ -517,22 +519,49 @@ final class HongguoQATests: XCTestCase {
             more.tap()
             XCTAssertTrue(zoom.waitForExistence(timeout: 5))
         }
+        func closeMenu() {
+            app.buttons["关闭更多设置"].tap()
+            XCTAssertTrue(zoom.waitForNonExistence(timeout: 5))
+        }
+        func openLandscapeMenu() {
+            let fullscreen = app.buttons["player.fullScreen"]
+            if fullscreen.exists && fullscreen.isHittable { fullscreen.tap() }
+            else { XCUIDevice.shared.orientation = .landscapeLeft }
+            XCTAssertTrue(app.buttons["player.touchLock"].waitForExistence(timeout: 8))
+            openMenu()
+        }
+        func returnToPortrait() {
+            closeMenu()
+            revealLandscapeControlsIfNeeded(app)
+            tap(app.buttons["player.exitFullScreen"])
+            XCUIDevice.shared.orientation = .portrait
+            XCTAssertTrue(app.buttons["player.touchLock"].waitForNonExistence(timeout: 5))
+            XCTAssertTrue(more.waitForExistence(timeout: 5))
+        }
         openPlayer()
-        openMenu()
+        openLandscapeMenu()
         XCTAssertTrue(fit.isSelected)
         zoom.tap()
         XCTAssertTrue(zoom.isSelected)
         XCTAssertFalse(fit.isSelected)
         capture("player-aspect-zoom")
+        returnToPortrait()
+        openMenu()
+        XCTAssertTrue(fit.isSelected)
+        XCTAssertFalse(zoom.isSelected)
         fill.tap()
         XCTAssertTrue(fill.isSelected)
         XCTAssertFalse(zoom.isSelected)
         XCTAssertTrue(app.staticTexts["不裁切，画面可能变形"].exists)
         capture("player-aspect-fill")
-        app.buttons["关闭更多设置"].tap()
-        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        closeMenu()
         app.terminate()
         openPlayer()
+        openLandscapeMenu()
+        XCTAssertTrue(zoom.isSelected)
+        fit.tap()
+        XCTAssertTrue(fit.isSelected)
+        returnToPortrait()
         openMenu()
         XCTAssertTrue(fill.isSelected)
         fit.tap()

@@ -72,8 +72,10 @@ struct PlayerScreen: View {
     private var sideMenuOpen: Bool { drawer != nil && (landscape || wideWindow) }
     private func menuWidth(_ width: CGFloat) -> CGFloat { min(width, max(320, min(480, width * 0.5))) }
     private var effectiveAspectMode: PlayerAspectMode {
-        model.playerAspectMode.effective(commentsVisible: commentsVisible || sideMenuOpen,
-                                         pictureInPicture: surface.pipStarting || surface.pipActive)
+        model.playerAspectModes[landscape: landscape].effective(
+            commentsVisible: commentsVisible || sideMenuOpen,
+            pictureInPicture: surface.pipStarting || surface.pipActive
+        )
     }
     /// Just under a picture wider than tall, as in the official app.
     private var fullScreenOffered: Bool {

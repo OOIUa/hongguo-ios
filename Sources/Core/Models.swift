@@ -261,16 +261,37 @@ enum PlayerAspectMode: String, CaseIterable, Sendable {
         }
     }
 
+    func effective(commentsVisible: Bool, pictureInPicture: Bool) -> Self {
+        commentsVisible || pictureInPicture ? .fit : self
+    }
+}
+
+struct PlayerAspectModes: Equatable, Sendable {
+    var portrait: PlayerAspectMode = .fit
+    var landscape: PlayerAspectMode = .fit
+
+    subscript(landscape isLandscape: Bool) -> PlayerAspectMode {
+        get { isLandscape ? landscape : portrait }
+        set {
+            if isLandscape { landscape = newValue }
+            else { portrait = newValue }
+        }
+    }
+
+    // Keep the old shared choice for landscape so portrait starts with the complete frame.
+    private static let landscapeKey = "playerAspectMode"
+    private static let portraitKey = "playerAspectModePortrait"
+
     static func load(from defaults: UserDefaults) -> Self {
-        defaults.string(forKey: "playerAspectMode").flatMap(Self.init(rawValue:)) ?? .fit
+        func read(_ key: String) -> PlayerAspectMode {
+            defaults.string(forKey: key).flatMap(PlayerAspectMode.init(rawValue:)) ?? .fit
+        }
+        return Self(portrait: read(portraitKey), landscape: read(landscapeKey))
     }
 
     func store(in defaults: UserDefaults) {
-        defaults.set(rawValue, forKey: "playerAspectMode")
-    }
-
-    func effective(commentsVisible: Bool, pictureInPicture: Bool) -> Self {
-        commentsVisible || pictureInPicture ? .fit : self
+        defaults.set(portrait.rawValue, forKey: Self.portraitKey)
+        defaults.set(landscape.rawValue, forKey: Self.landscapeKey)
     }
 }
 
