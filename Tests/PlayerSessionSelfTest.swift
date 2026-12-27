@@ -34,10 +34,15 @@ struct PlaybackRequest {
 struct AVAudioSession {
     enum Category { case playback }
     enum Mode { case moviePlayback }
+    struct CategoryOptions: OptionSet {
+        let rawValue: Int
+        static let mixWithOthers = CategoryOptions(rawValue: 1)
+    }
+    @MainActor static var lastOptions: CategoryOptions = []
     enum Options { case notifyOthersOnDeactivation }
     static let interruptionNotification = Notification.Name("test-interruption")
     static func sharedInstance() -> Self { Self() }
-    func setCategory(_ category: Category, mode: Mode) {}
+    @MainActor func setCategory(_ category: Category, mode: Mode, options: CategoryOptions) { Self.lastOptions = options }
     func setActive(_ active: Bool, options: Options? = nil) {}
 }
 @MainActor final class AccountService {
@@ -181,6 +186,16 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let sound = PlaybackSound(defaults: defaults)
         let player = AVQueuePlayer()
         let binding = sound.bind(to: player)
+        precondition(!sound.playAlongsideApps && AVAudioSession.lastOptions.isEmpty)
+        sound.playAlongsideApps = true
+        let reopened = PlaybackSound(defaults: defaults)
+        let other = AVQueuePlayer()
+        let otherBinding = reopened.bind(to: other)
+        precondition(reopened.playAlongsideApps && AVAudioSession.lastOptions.contains(.mixWithOthers))
+        precondition(!other.isMuted && !reopened.defaultMuted)
+        otherBinding.cancel()
+        sound.playAlongsideApps = false
+        precondition(!PlaybackSound(defaults: defaults).playAlongsideApps)
         sound.toggleSound()
         precondition(!sound.defaultMuted && !sound.isMuted && !player.isMuted)
         sound.setDefaultMuted(true)

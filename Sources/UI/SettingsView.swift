@@ -468,8 +468,10 @@ struct PlaybackSettingsView: View {
             Section {
                 Toggle("视频默认静音", isOn: Binding(get: { sound.defaultMuted }, set: sound.setDefaultMuted))
                     .accessibilityIdentifier("settings.defaultMuted")
+                Toggle("与其他应用同时播放", isOn: $sound.playAlongsideApps)
+                    .accessibilityIdentifier("settings.playAlongsideApps")
             } footer: {
-                Text("开启后，每次启动应用都会将首页试看和正片静音。点视频顶部的喇叭可切换声音，调高音量也能开声。本次选择会保留到应用退出。")
+                Text("默认静音时，点视频顶部的喇叭或调高音量可临时开声，重启应用后恢复静音。开启同时播放后，首页试看和正片可与其他应用的音频一起播放，实际效果取决于系统和对方应用。")
             }
 
             Section {

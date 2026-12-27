@@ -193,6 +193,26 @@ final class HongguoQATests: XCTestCase {
         selectChannel(option("glass"))
     }
 
+    func testSharedAudioSetting() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = darkApp()
+        func toggleMixing(expectedValue: String) {
+            tap(app.buttons["我的"].firstMatch)
+            tap(app.buttons["my.settings"])
+            tap(app.buttons["settings.playback"])
+            let mixing = app.switches["settings.playAlongsideApps"].firstMatch
+            XCTAssertTrue(mixing.waitForExistence(timeout: 5))
+            if !mixing.isHittable { app.swipeUp() }
+            XCTAssertEqual(mixing.value as? String, expectedValue)
+            mixing.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+            XCTAssertEqual(app.switches["settings.defaultMuted"].firstMatch.value as? String, "0")
+        }
+        toggleMixing(expectedValue: "0")
+        app.terminate()
+        app.launch()
+        toggleMixing(expectedValue: "1")
+    }
+
     /// Run in a fresh guest installation. Only the preference should survive a relaunch.
     func testPlaybackSound() {
         XCUIDevice.shared.orientation = .portrait

@@ -433,8 +433,6 @@ final class PlayerSession: ObservableObject {
 
     private func ensureQueuePlayer(reusing existing: AVQueuePlayer? = nil) -> AVQueuePlayer {
         if let queuePlayer { return queuePlayer }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
         let next = existing ?? AVQueuePlayer()
         soundBinding = sound.bind(to: next)
         next.audiovisualBackgroundPlaybackPolicy = app.backgroundPlayback ? .continuesIfPossible : .automatic

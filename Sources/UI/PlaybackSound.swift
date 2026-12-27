@@ -13,15 +13,20 @@ final class PlaybackSound: ObservableObject {
     static let shared = PlaybackSound()
     private let defaults: UserDefaults
     private static let key = "defaultMuted"
+    private static let mixingKey = "playAlongsideApps"
     private var ignoreSystemVolumeUntil: TimeInterval = 0
     @Published private(set) var defaultMuted: Bool
     @Published private(set) var isMuted: Bool
+    @Published var playAlongsideApps: Bool {
+        didSet { defaults.set(playAlongsideApps, forKey: Self.mixingKey) }
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let muted = defaults.bool(forKey: Self.key)
         defaultMuted = muted
         isMuted = muted
+        playAlongsideApps = defaults.bool(forKey: Self.mixingKey)
     }
 
     func setDefaultMuted(_ enabled: Bool) {
@@ -56,8 +61,11 @@ final class PlaybackSound: ObservableObject {
     /// The initial value is delivered synchronously, before the first frame or a handoff resumes.
     func bind(to player: AVPlayer) -> AnyCancellable {
         let mute = $isMuted.removeDuplicates().sink { [weak player] muted in player?.isMuted = muted }
-        #if os(iOS)
+        // Configure the session before activation so the first frame doesn't interrupt other apps.
         let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback, options: playAlongsideApps ? .mixWithOthers : [])
+        try? audio.setActive(true)
+        #if os(iOS)
         var level = audio.outputVolume
         var outputs = audio.currentRoute.outputs.map(\.uid)
         // Reset the baseline when headphones change or the app returns to the foreground.

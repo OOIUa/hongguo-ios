@@ -345,8 +345,6 @@ final class FeedPreview: ObservableObject {
     private func install(_ player: AVQueuePlayer, item: AVPlayerItem, startAt: Double = 0, finished: Bool = false) {
         let ticket = self.ticket
         watchToken = WatchTimeTracker.shared.bind()
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
         soundBinding = sound.bind(to: player)
         player.automaticallyWaitsToMinimizeStalling = stream == nil
         player.actionAtItemEnd = .pause
