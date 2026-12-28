@@ -136,3 +136,8 @@ https://github.com/tsukiyo-zero/hongguoTV/blob/e51038899efb559a8911f4ca7354a7b87
 
 2026-12-16 集成 jackotom/hongguo-drama v9.9.2 的批量取源模块（GPL-3.0-only）。本应用仅保留本地构造请求的入口，沿用应用自身的 HTTP 发送和播放校验。上游署名包括 327044572/hongguo-downloader、N3urda/hongguoTV 和 drpys。打包脚本与修改说明在 scripts/upstream-tab/。buffer 6.0.3、base64-js 1.5.1 和 ieee754 1.2.1 的许可全文随 UpstreamVideoTab.js 一同分发。
 https://github.com/jackotom/hongguo-drama/tree/db3c1d1b94312e04f812cdfe00380e5c0498a5a3
+
+## iOS 账号追更
+
+单剧追更的请求和分页字段参考 jackotom/hongguo-drama 的 phone_account_following.py、phone_following_actions.py、phone_following_transport.py 与 phone_reservation.py（GPL-3.0）。iOS 端使用项目已有的账号设备、签名和加密存储，独立实现写前检查、写后核对和本机追更管理。仅对单剧发起写入，合集和单剧分别判断。
+https://github.com/jackotom/hongguo-drama/tree/e5b66cce659516f0fa30fe8567067fc7d8ad1067/scripts/sdk-playback/vendor/phone_account

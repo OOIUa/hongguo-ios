@@ -17,3 +17,6 @@ build/tests/web-login
     Sources/Account/FavoriteFolders.swift Sources/Account/FavoriteFolderCache.swift \
     Tests/FavoriteFolderCacheChecks.swift Tests/FavoriteFoldersSelfTest.swift -o build/tests/favorite-folders
 build/tests/favorite-folders
+/usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift Sources/Account/AccountFollowing.swift \
+    Tests/AccountFollowingSelfTest.swift -o build/tests/account-following
+build/tests/account-following

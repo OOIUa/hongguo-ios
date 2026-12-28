@@ -15,6 +15,7 @@ private struct AccountSnapshot: Codable {
     var pendingProgress: [CloudProgressUpload]?
     var likes: [Drama]?
     var favoriteFolders: [FavoriteFolder]?
+    var pendingFollowing: [String: Bool]?
 }
 
 private final class AccountTransport: NSObject, URLSessionTaskDelegate {
@@ -96,7 +97,10 @@ final class AccountService: ObservableObject {
     }
     private var credentials: AccountCredentials?
     private(set) var profileID = ""
-    private var generation = UUID()
+    let following = AccountFollowing()
+    private var generation = UUID() {
+        didSet { following.reset() }
+    }
     private var favoriteRevision = UUID()
     private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
     private let uploads = ProgressUploadQueue()
@@ -124,6 +128,7 @@ final class AccountService: ObservableObject {
             avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
             favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
             folderCache.update(snapshot.favoriteFolders ?? [], on: Set(favorites.map(\.id)))
+            following.reset(pending: snapshot.pendingFollowing ?? [:])
             uploads.restore(progressUploadsEnabled ? snapshot.pendingProgress ?? [] : [])
             pendingProgressCount = uploads.pending.count
             state = "登录态待验证"
@@ -647,6 +652,28 @@ final class AccountService: ObservableObject {
         }
     }
 
+    func discardFollowingCheck(_ id: String, expectedOwner: UUID) {
+        guard expectedOwner == generation, authenticated else { return }
+        following.discardPending(id) { try persist() }
+    }
+
+    func syncFollowing(_ detail: DramaDetail, target: Bool?, expectedOwner: UUID) async -> Bool? {
+        guard expectedOwner == generation, authenticated, let candidate = credentials else { return nil }
+        return await following.sync(detail, target: target, persist: { try persist() }) { request in
+            guard expectedOwner == generation, authenticated else { throw CancellationError() }
+            do {
+                let (reply, _) = try await appJSON(candidate, path: request.path, params: request.params,
+                                                   body: request.body, follow: request)
+                guard expectedOwner == generation, authenticated else { throw CancellationError() }
+                return reply
+            } catch let failure as AccountFailure {
+                guard expectedOwner == generation else { throw CancellationError() }
+                if handleExpired(failure) { throw CancellationError() }
+                throw AccountFollowing.Failure.refused(failure.code)
+            }
+        }
+    }
+
     func toggleFavorite(_ drama: Drama) async {
         await setFavorite(drama, add: !isFavorite(drama))
     }
@@ -762,16 +789,20 @@ final class AccountService: ObservableObject {
         try await appJSON(candidate, path: write.path, body: write.body, gzip: write.gzip)
     }
 
-    private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false) async throws -> ([String:Any], HTTPURLResponse) {
+    private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil,
+                         gzip: Bool = false, follow: AccountFollowing.Request? = nil) async throws -> ([String:Any], HTTPURLResponse) {
         let body = gzip ? try plainBody.map(HGCrypto.gzip) : plainBody
         let ticket = generation
         try Task.checkCancellation()
         var device = candidate.appDevice(base: PlaybackRegistration.deviceProfile)
-        for key in ["version_code","manifest_version_code","update_version_code","pv_player"] { device[key] = body == nil ? "72232" : "73932" }
-        device["version_name"] = body == nil ? "7.2.2.32" : "7.3.9.32"
+        // Both follow endpoints use the profile that verified the account.
+        let accountProfile = body == nil || follow != nil
+        for key in ["version_code","manifest_version_code","update_version_code","pv_player"] { device[key] = accountProfile ? "72232" : "73932" }
+        device["version_name"] = accountProfile ? "7.2.2.32" : "7.3.9.32"
         device["ts"] = String(Int64(Date().timeIntervalSince1970))
         let query = device.merging(params) { _,new in new }.sorted { $0.key < $1.key }.map { [$0.key,$0.value] }
-        let signed = try await ProtocolSigner.shared.signedRequest(baseURL: "https://api5-normal-sinfonlinea.fqnovel.com" + path, query: query, body: body, device: device)
+        let origin = follow?.origin ?? "https://api5-normal-sinfonlinea.fqnovel.com"
+        let signed = try await ProtocolSigner.shared.signedRequest(baseURL: origin + path, query: query, body: body, device: device)
         try Task.checkCancellation()
         guard ticket == generation, credentials?.cookie == candidate.cookie else { throw CancellationError() }
         var request = URLRequest(url: signed.url); request.httpShouldHandleCookies = false
@@ -786,6 +817,11 @@ final class AccountService: ObservableObject {
         request.setValue(candidate.appRequestCookie, forHTTPHeaderField: "Cookie")
         if body != nil { request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type") }
         if gzip { request.setValue("gzip", forHTTPHeaderField: "Content-Encoding") }
+        if let follow {
+            guard authenticated else { throw CancellationError() }
+            request.setValue(PlaybackRegistration.appUserAgent(for: device), forHTTPHeaderField: "User-Agent")
+            try follow.configure(&request, cookies: AccountCredentials.cookiePairs(candidate.appRequestCookie))
+        }
         let (bytes,response) = try await session.data(for: request)
         try Task.checkCancellation()
         guard ticket == generation else { throw CancellationError() }
@@ -1028,7 +1064,8 @@ final class AccountService: ObservableObject {
         guard let credentials else { return }
         try Self.vault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL,
                                               favorites: favorites, history: history, reservations: reservations,
-                                              pendingProgress: Array(uploads.pending.values), likes: likes, favoriteFolders: folderCache.folders))
+                                              pendingProgress: Array(uploads.pending.values), likes: likes, favoriteFolders: folderCache.folders,
+                                              pendingFollowing: following.pending))
     }
     private func handleExpired(_ error: Error) -> Bool {
         guard let failure = error as? AccountFailure, failure.expired else { return false }

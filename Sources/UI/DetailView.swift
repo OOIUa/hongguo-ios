@@ -12,6 +12,8 @@ struct FollowSeriesRow: View {
     @ObservedObject var model: AppModel
     let detail: DramaDetail
     let colors: ThemeColors
+    @ObservedObject private var account = AccountService.shared
+    @ObservedObject private var cloud = AccountService.shared.following
     @State private var confirming = false
 
     private var status: String {
@@ -25,21 +27,41 @@ struct FollowSeriesRow: View {
     }
 
     var body: some View {
-        let following = model.followingEntry(for: detail.drama.id) != nil
-        if following || (detail.serializing == true && !detail.episodes.isEmpty) {
+        let owner = account.playbackToken
+        let local = model.followingEntry(for: detail.drama.id) != nil
+        let eligible = detail.serializing == true && !detail.episodes.isEmpty
+        let sync = account.authenticated && AccountFollowing.supports(detail)
+        let state = sync ? cloud.status(detail.drama.id) : AccountFollowing.Status()
+        let remote = state.followed == true
+        let following = local || remote
+        let pending = state.pending != nil
+        let unavailable = sync && state.followed == nil && state.message != nil
+        let title = pending ? "核对追更" : (following ? "已追更" : "追更")
+        if following || eligible || pending {
             HStack(spacing: 10) {
-                Text(status)
-                    .font(.footnote)
-                    .foregroundStyle(colors.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(status).font(.footnote)
+                    if let notice = model.follows.storageError ?? state.message {
+                        Text(notice).font(.caption).foregroundStyle(colors.accent)
+                    } else if sync && !pending && state.followed == nil {
+                        Text(local ? "本机已追更，正在核对账号" : "正在核对账号追更").font(.caption)
+                    } else if sync {
+                        Text(pending ? "账号追更结果待核对" : scope(local: local, remote: remote))
+                            .font(.caption)
+                    }
+                }
+                .foregroundStyle(colors.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 Button {
-                    if following { confirming = true }
-                    else { model.toggleFollowing(detail) }
+                    if pending || following || unavailable { confirming = true }
+                    else if sync { change(true, owner: owner) }
+                    else { model.setLocalFollowing(detail, enabled: true) }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: following ? "checkmark" : "plus")
-                        Text(following ? "已追更" : "追更")
+                        if state.busy { ProgressView().controlSize(.small) }
+                        else { Image(systemName: pending ? "arrow.clockwise" : (following ? "checkmark" : "plus")) }
+                        Text(sync ? title : (local ? "本机已追更" : "本机追更"))
                     }
                     .font(.subheadline.weight(.semibold))
                     .fixedSize()
@@ -50,20 +72,46 @@ struct FollowSeriesRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(following ? "取消追更" : "追更")
+                .disabled(state.busy)
                 .accessibilityIdentifier("series.follow")
-                .alert("取消追更《\(detail.drama.title)》？", isPresented: $confirming) {
-                    Button("取消追更", role: .destructive) {
-                        if model.followingEntry(for: detail.drama.id) != nil {
-                            model.toggleFollowing(detail)
+                .confirmationDialog("《\(detail.drama.title)》追更设置", isPresented: $confirming, titleVisibility: .visible) {
+                    if pending {
+                        Button("核对账号追更") { change(nil, owner: owner) }
+                        Button("停止核对", role: .destructive) {
+                            account.discardFollowingCheck(detail.drama.id, expectedOwner: owner)
                         }
+                    } else if unavailable {
+                        Button("重新读取账号追更") { change(nil, owner: owner) }
+                        if !local { Button("仅在本机追更") { model.setLocalFollowing(detail, enabled: true) } }
+                    } else if sync && eligible && local && !remote {
+                        Button("同步到红果账号") { change(true, owner: owner) }
+                    } else if remote && eligible && !local {
+                        Button("在本机也追更") { model.setLocalFollowing(detail, enabled: true) }
                     }
-                    Button("保留追更", role: .cancel) {}
+                    if !pending && remote {
+                        Button(local ? "取消本机和账号追更" : "取消账号追更", role: .destructive) { change(false, owner: owner) }
+                    } else if !pending && local {
+                        Button("取消本机追更", role: .destructive) { model.setLocalFollowing(detail, enabled: false) }
+                    }
+                    Button("取消", role: .cancel) {}
                 } message: {
-                    Text("收藏和观看历史会保留。")
+                    if pending { Text("停止核对只清除本机待核对记录，无法撤回已提交的操作。") }
                 }
             }
+            .task(id: detail.drama.id + (sync ? owner.uuidString : "")) {
+                guard sync, !pending else { return }
+                await model.syncFollowing(detail, target: nil, owner: owner)
+            }
         }
+    }
+
+    private func scope(local: Bool, remote: Bool) -> String {
+        if remote { return local ? "本机和账号已追更" : "仅账号已追更" }
+        return local ? "仅本机已追更" : "同步到红果账号"
+    }
+
+    private func change(_ target: Bool?, owner: UUID) {
+        Task { await model.syncFollowing(detail, target: target, owner: owner) }
     }
 }
 

@@ -354,10 +354,18 @@ extension AppModel {
         }
     }
 
-    func toggleFollowing(_ detail: DramaDetail) {
-        guard follows.owner == AccountService.shared.historyOwner else { return }
+    func setLocalFollowing(_ detail: DramaDetail, enabled: Bool) {
+        guard follows.owner == AccountService.shared.historyOwner,
+              (followingEntry(for: detail.drama.id) != nil) != enabled else { return }
         follows.toggle(detail)
         if follows.entries.isEmpty { followingRefreshError = nil }
+    }
+
+    func syncFollowing(_ detail: DramaDetail, target: Bool?, owner: UUID) async {
+        let account = AccountService.shared
+        guard let confirmed = await account.syncFollowing(detail, target: target, expectedOwner: owner),
+              account.authenticated, account.playbackToken == owner else { return }
+        setLocalFollowing(detail, enabled: confirmed)
     }
 
     func updateFollowingDetail(_ detail: DramaDetail) {

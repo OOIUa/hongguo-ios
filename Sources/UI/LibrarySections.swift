@@ -280,7 +280,7 @@ struct FollowingSection: View {
         ScrollView {
             LazyVStack(spacing: 14) {
                 if following.isEmpty {
-                    EmptyStateView(symbol: "bell", title: "还没有追更的剧", message: "在连载剧的详情页或选集面板点击「追更」。")
+                    EmptyStateView(symbol: "bell", title: "还没有追更的剧", message: "在连载剧的详情页或选集面板追更。")
                 }
                 ForEach(sections, id: \.self) { group in
                     if let entries = groups[group] {
@@ -314,7 +314,7 @@ struct FollowingSection: View {
                 editing = false
             }
             Button("保留追更", role: .cancel) {}
-        } message: { Text("收藏和观看历史会保留。") }
+        } message: { Text("只移除本机追更，不影响账号追更、收藏和观看历史。") }
         .onChange(of: editing) { _ in
             selected.removeAll()
             confirming = false
