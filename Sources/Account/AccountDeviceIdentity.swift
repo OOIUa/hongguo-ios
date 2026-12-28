@@ -107,6 +107,56 @@ actor AccountDeviceStore {
     }
 }
 
+/// The account cache and the SMS device have independent keys. An existing snapshot must
+/// never cause a new key to be created, even if the Keychain is temporarily unavailable.
+struct AccountSnapshotFile {
+    let url: URL
+    let key: (Bool) throws -> SymmetricKey
+    let clearKey: () throws -> Void
+    private static let limit = 8 * 1024 * 1024
+
+    func save(_ snapshot: some Encodable) throws {
+        let plaintext = try JSONEncoder().encode(snapshot)
+        let create: Bool
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            create = false
+        } catch CocoaError.fileReadNoSuchFile { create = true }
+        guard let data = try AES.GCM.seal(plaintext, using: key(create)).combined else {
+            throw HGError.message("账号加密失败")
+        }
+        // Include the GCM nonce and tag in the same limit that the next launch will enforce.
+        guard data.count <= Self.limit else { throw HGError.message("账号缓存文件过大，已保留上次保存的资料") }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(iOS)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: url, options: .atomic)
+        #endif
+        var file = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? file.setResourceValues(values)
+    }
+
+    func load<T: Decodable>(_ type: T.Type) throws -> T? {
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        guard data.count <= Self.limit else { throw HGError.message("账号缓存文件过大") }
+        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key(false))
+        return try JSONDecoder().decode(type, from: clear)
+    }
+
+    func clear() throws {
+        // fileExists also returns false on access errors. Delete the key only after a
+        // successful removal or an explicit file-not-found response.
+        do { try FileManager.default.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile { }
+        try clearKey()
+    }
+}
+
 enum AccountStorageKey {
     private static func query(service: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,

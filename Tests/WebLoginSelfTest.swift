@@ -353,7 +353,45 @@ struct WebLoginSelfTest {
             _ = try await unavailableStore.identity { throw HGError.message("unexpected registration") }
         }; pass()
 
+        try await snapshotRecovery(in: storeDirectory)
         print("PASS web login: \(cases) offline cases (phone rules, mix encoding, error codes, QR decode/expiry, redirects, CSRF, one-shot SMS codes, App passport channel)")
+    }
+
+    private static func snapshotRecovery(in root: URL) async throws {
+        let file = root.appendingPathComponent("cache/account-v1.enc")
+        let key = SymmetricKey(size: .bits256)
+        var allowCreate = [Bool]()
+        var cleared = false
+        var available = true
+        let vault = AccountSnapshotFile(url: file, key: { create in
+            allowCreate.append(create)
+            guard available else { throw HGError.message("locked") }
+            return key
+        }, clearKey: { cleared = true })
+        try vault.save("saved")
+        let original = try Data(contentsOf: file)
+        available = false
+        try await fails("locked-read") { _ = try vault.load(String.self) }
+        try await fails("locked-write") { try vault.save("replacement") }
+        try check(allowCreate == [true, false, false] && !cleared, "existing-file-keeps-original-key")
+        available = true
+        let restored = try vault.load(String.self)
+        try check(restored == "saved", "unlocked-read")
+        try await fails("oversized-envelope", containing: "过大") {
+            try vault.save(String(repeating: "a", count: 8 * 1024 * 1024 - 8))
+        }
+        let preserved = try Data(contentsOf: file)
+        try check(original == preserved, "oversized-save-preserves-account")
+        var damaged = original
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: file)
+        try await fails("invalid-snapshot-rejected") { _ = try vault.load(String.self) }
+        let unchanged = try Data(contentsOf: file)
+        try check(unchanged == damaged && !cleared, "read-failure-never-clears")
+        try vault.clear()
+        try check(cleared && !FileManager.default.fileExists(atPath: file.path), "explicit-clear")
+        try vault.clear()
+        print("PASS account snapshot: locked key, unlock recovery, size limit, integrity and explicit clear")
     }
 }
 

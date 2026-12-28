@@ -39,6 +39,11 @@ struct RootView: View {
             if phase != .active { model.recommendationPreloads.clear(); library.flush() }
             else { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            // A locked launch can outlast both timed retries. An explicit clear or successful
+            // read in the meantime makes retrySavedAccount a no-op.
+            Task { await AccountService.shared.retrySavedAccount() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             model.recommendationPreloads.clear()
         }

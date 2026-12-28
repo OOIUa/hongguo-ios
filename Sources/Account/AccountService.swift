@@ -2,7 +2,6 @@
 // Protocol behavior adapted from hongguo-android 72d5531 / tsukiyo-zero/hongguoTV.
 import Foundation
 import Combine
-import CryptoKit
 import Network
 
 private struct AccountSnapshot: Codable {
@@ -51,44 +50,18 @@ private final class AccountTransport: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private enum AccountVault {
-    static let keyService = "com.ooiua.hongguo.ios.account-key"
-    static var url: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Hongguo/account-v1.enc")
-    }
-    static func save(_ snapshot: AccountSnapshot) throws {
-        let plaintext = try JSONEncoder().encode(snapshot)
-        let key = try AccountStorageKey.key(service: keyService, create: true)
-        guard let data = try AES.GCM.seal(plaintext, using: key).combined else { throw HGError.message("账号加密失败") }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
-        var file = url; var values = URLResourceValues(); values.isExcludedFromBackup = true
-        try? file.setResourceValues(values)
-        #if os(iOS)
-        try? FileManager.default.setAttributes([.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
-        #endif
-    }
-    static func load() throws -> AccountSnapshot? {
-        let data: Data
-        do { data = try Data(contentsOf: url) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
-        guard data.count <= 8 * 1024 * 1024 else { throw HGError.message("账号缓存文件过大") }
-        let key = try AccountStorageKey.key(service: keyService, create: false)
-        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key)
-        return try JSONDecoder().decode(AccountSnapshot.self, from: clear)
-    }
-    static func clear() throws {
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        try AccountStorageKey.clear(service: keyService)
-    }
-}
-
 @MainActor
 final class AccountService: ObservableObject {
     static let shared = AccountService()
+    private static let keyService = "com.ooiua.hongguo.ios.account-key"
+    private static let vault = AccountSnapshotFile(
+        url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Hongguo/account-v1.enc"),
+        key: { try AccountStorageKey.key(service: keyService, create: $0) },
+        clearKey: { try AccountStorageKey.clear(service: keyService) }
+    )
     private static let smsDeviceStore = AccountDeviceStore(
-        file: AccountVault.url.deletingLastPathComponent().appendingPathComponent("AccountDevice/identity-v1.enc"),
+        file: vault.url.deletingLastPathComponent().appendingPathComponent("AccountDevice/identity-v1.enc"),
         key: { try AccountStorageKey.key(service: "com.ooiua.hongguo.ios.account-device-key", create: $0) }
     )
     static let website = URL(string: "https://hongguoduanju.com")!
@@ -157,7 +130,7 @@ final class AccountService: ObservableObject {
 
     private func readSavedAccount() {
         do {
-            let snapshot = try AccountVault.load()
+            let snapshot = try Self.vault.load(AccountSnapshot.self)
             localReadFailed = false
             message = nil
             progressUploadsEnabled = progressPreference.restore(savedOwner: snapshot?.profileID)
@@ -196,7 +169,7 @@ final class AccountService: ObservableObject {
     func clearUnreadableAccount() {
         guard localReadFailed, !busy else { return }
         do {
-            try AccountVault.clear()
+            try Self.vault.clear()
             localReadFailed = false
             _ = progressPreference.restore(savedOwner: nil)
             state = "未登录"
@@ -272,7 +245,7 @@ final class AccountService: ObservableObject {
                 ProtocolJSON.identifier(candidate.deviceID) != nil && ProtocolJSON.identifier(candidate.installID) != nil) else {
             message = "App 登录态需提供有效且对应的设备和安装标识。"; return
         }
-        do { try AccountVault.clear() } catch { message = "旧账号安全存储无法清理，请稍后重试。"; return }
+        do { try Self.vault.clear() } catch { message = "旧账号安全存储无法清理，请稍后重试。"; return }
         AccountTransport.shared.cancelAndReset()
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
@@ -370,7 +343,7 @@ final class AccountService: ObservableObject {
         waitingForNetwork = false; progressUploadsEnabled = false
         finishInitialVerificationWaiters()
         favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
-        do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
+        do { try Self.vault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
 
     func refresh(reloadFavoriteCounts: Bool = false) async {
@@ -1078,7 +1051,7 @@ final class AccountService: ObservableObject {
     }
     private func persist() throws {
         guard let credentials else { return }
-        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL,
+        try Self.vault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL,
                                               favorites: favorites, history: history, reservations: reservations,
                                               pendingProgress: Array(pendingProgress.values), likes: likes, favoriteFolders: folderCache.folders))
     }
@@ -1094,7 +1067,7 @@ final class AccountService: ObservableObject {
         waitingForNetwork = false; progressUploadsEnabled = false
         nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         message = "登录会话已失效，请重新登录。"
-        try? AccountVault.clear()
+        try? Self.vault.clear()
     }
     private func safeMessage(_ error: Error) -> String {
         if let error = error as? HGError { return error.localizedDescription }
