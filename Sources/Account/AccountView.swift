@@ -60,7 +60,7 @@ struct AccountView: View {
                         VStack(alignment: .leading, spacing: 16) {
                             profileHeader
                             profileStats
-                            if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted) }
+                            accountNotices
                             accountFootnote
                         }.padding(16)
                     }.frame(width: min(340, geometry.size.width * 0.4))
@@ -74,13 +74,26 @@ struct AccountView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         profileHeader
                         profileStats
-                        if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted) }
+                        accountNotices
                         AccountPosterLists(initialSection: initialSection)
                         accountFootnote
                     }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
                 }
             }
         }.appBackground(model.appearance)
+    }
+
+    @ViewBuilder private var accountNotices: some View {
+        if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted) }
+        if let error = account.progressUploadError {
+            HStack {
+                Text(error).font(.footnote).foregroundStyle(.orange)
+                if account.pendingProgressCount > 0 {
+                    Button("重试上报") { account.flushPendingUploads() }
+                        .font(.footnote).disabled(account.busy)
+                }
+            }
+        }
     }
 
     private var profileHeader: some View {

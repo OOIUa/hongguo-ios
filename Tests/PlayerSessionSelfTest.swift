@@ -31,7 +31,9 @@ struct PlaybackRequest {
     func progress(for id: String) -> LibraryEntry? { library.progress(for: id) }
     func updateFollowingDetail(_ detail: DramaDetail) {}
 }
+let AVAudioSessionInterruptionTypeKey = "test-interruption-type"
 struct AVAudioSession {
+    enum InterruptionType: UInt { case ended, began }
     enum Category { case playback }
     enum Mode { case moviePlayback }
     struct CategoryOptions: OptionSet {
@@ -49,7 +51,10 @@ struct AVAudioSession {
     static let shared = AccountService()
     let playbackToken = UUID()
     var historyOwner: String? { nil }
-    func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {}
+    var forcedSaves = 0
+    func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {
+        if force { forcedSaves += 1 }
+    }
 }
 enum Haptics { static func holdSpeedBegan() {} }
 func friendlyError(_ error: Error) -> String { error.localizedDescription }
@@ -272,7 +277,13 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(player.rate == 1.37 && app.speed == original)
         session.cancelSpeedPreview()
         precondition(player.rate == original)
-        session.pause()
+        let priorSaves = AccountService.shared.forcedSaves
+        for interruption in [AVAudioSession.InterruptionType.began, .ended] {
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil,
+                userInfo: [AVAudioSessionInterruptionTypeKey: interruption.rawValue])
+        }
+        try await until("audio interruption pauses once") { player.rate == 0 && AccountService.shared.forcedSaves > priorSaves }
+        precondition(AccountService.shared.forcedSaves == priorSaves + 1)
         session.previewSpeed(2.41)
         precondition(player.rate == 0 && app.speed == original)
         session.setSpeed(2.41)
@@ -290,6 +301,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(session.holding && player.rate == 2)
         session.endHold()
         precondition(player.rate == 1.37 && app.speed == 1.37)
+        precondition(AccountService.shared.forcedSaves == priorSaves + 1, "A speed change forced a progress write")
         session.previewSpeed(0.5)
         session.setSceneActive(false)
         precondition(player.rate == 1.37 && app.speed == 1.37 && player.currentItem === first)

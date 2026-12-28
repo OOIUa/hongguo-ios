@@ -104,7 +104,7 @@
 - 推荐、真人剧、漫剧三个频道各自记住最近 540 部作品，刷新或重开应用后继续去重；匿名与不同账号分别保存，不上传推荐浏览记录。超过窗口的旧作品仍可能再次出现。
 - 本机片单读取失败时保留原文件并暂停写入，可在片单页面重试读取，避免空记录覆盖原数据。
 - 账号收藏响应不确定时保留「待核对」状态，不会自动重发收藏请求。
-- 云进度上报需主动开启，只上报开启后实际观看的内容，待发送记录按账号隔离并加密保存。
+- 云进度上报需主动开启，只上报开启后实际观看的内容。待发送记录按账号隔离并加密保存，上报失败时可在账号页或设置里查看原因并重试。
 
 ## 源码构建
 
@@ -131,6 +131,7 @@ open Hongguo.xcodeproj
 
 ```sh
 bash scripts/test-account-rules.sh
+bash scripts/test-progress-uploads.sh
 bash scripts/test-library.sh
 bash scripts/test-watch-stats.sh
 bash scripts/test-network.sh

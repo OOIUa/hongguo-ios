@@ -673,8 +673,10 @@ struct AccountSettingsView: View {
             return "未连接云账号，播放进度仅保存在当前设备"
         }
         if account.pendingProgressCount > 0 {
-            return "还有 \(account.pendingProgressCount) 条观看进度待确认上报"
+            let pending = "还有 \(account.pendingProgressCount) 条观看进度待确认上报"
+            return [pending, account.progressUploadError].compactMap { $0 }.joined(separator: "\n")
         }
+        if let error = account.progressUploadError { return error }
         if let lastSyncAt = account.lastSyncAt {
             return "最近云端同步：\(Self.formatSyncTime(lastSyncAt))"
         }

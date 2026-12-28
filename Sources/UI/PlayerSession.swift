@@ -473,8 +473,11 @@ final class PlayerSession: ObservableObject {
                 self.prefetchIfReady()
             }
         }
-        interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.pause(); self?.saveProgress(flush: true) }
+        interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notice in
+            if let type = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+               type == AVAudioSession.InterruptionType.ended.rawValue { return }
+            // pause() already flushes the current position once.
+            Task { @MainActor in self?.pause() }
         }
         return next
     }

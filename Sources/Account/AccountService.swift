@@ -17,15 +17,6 @@ private struct AccountSnapshot: Codable {
     var favoriteFolders: [FavoriteFolder]?
 }
 
-private struct CloudProgressUpload: Codable {
-    let drama: Drama
-    let episode: Episode
-    let positionMS: Int64
-    let durationMS: Int64
-    let observedAtMS: Int64
-    let revision: UUID?
-}
-
 private final class AccountTransport: NSObject, URLSessionTaskDelegate {
     static let shared = AccountTransport()
     lazy var session: URLSession = {
@@ -87,6 +78,7 @@ final class AccountService: ObservableObject {
     @Published private(set) var pendingFavorites = Set<String>()
     @Published private(set) var favoriteBusyIDs = Set<String>()
     @Published private(set) var pendingProgressCount = 0
+    @Published private(set) var progressUploadError: String?
     @Published private(set) var lastSyncAt: Date?
     private let progressPreference = ProgressUploadPreference(defaults: .standard)
     private let networkMonitor = NWPathMonitor()
@@ -99,7 +91,7 @@ final class AccountService: ObservableObject {
         didSet {
             guard authenticated, !profileID.isEmpty else { return }
             progressPreference.set(progressUploadsEnabled, for: profileID)
-            if !progressUploadsEnabled { cancelUploads(); pendingProgress = [:]; try? persist() }
+            if !progressUploadsEnabled { clearUploads(); try? persist() }
         }
     }
     private var credentials: AccountCredentials?
@@ -107,14 +99,7 @@ final class AccountService: ObservableObject {
     private var generation = UUID()
     private var favoriteRevision = UUID()
     private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
-    private var pendingProgress = [String:CloudProgressUpload]() {
-        didSet { pendingProgressCount = pendingProgress.count }
-    }
-    private var uploadTask: Task<Void,Never>?
-    private var uploadEpoch = UUID()
-    private var uploadWaiting = false
-    private var forceUploadPending = false
-    private var lastUpload = Date.distantPast
+    private let uploads = ProgressUploadQueue()
     private var initialVerifyDone = false
     private var initialVerifyWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var session: URLSession { AccountTransport.shared.session }
@@ -139,8 +124,8 @@ final class AccountService: ObservableObject {
             avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
             favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
             folderCache.update(snapshot.favoriteFolders ?? [], on: Set(favorites.map(\.id)))
-            if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
-            pendingProgressCount = pendingProgress.count
+            uploads.restore(progressUploadsEnabled ? snapshot.pendingProgress ?? [] : [])
+            pendingProgressCount = uploads.pending.count
             state = "登录态待验证"
         } catch {
             localReadFailed = true
@@ -213,7 +198,7 @@ final class AccountService: ObservableObject {
         return "未登录"
     }
     func clearMessage() { message = nil }
-    func flushPendingUploads() { scheduleUploads(force: true) }
+    func flushPendingUploads() { scheduleUploads(force: true, manual: true) }
 
     /// Automatically refreshes when cached cloud favorites contain placeholder titles or missing posters.
     func backfillPlaceholderFavoritesIfNeeded() async {
@@ -247,7 +232,7 @@ final class AccountService: ObservableObject {
         }
         do { try Self.vault.clear() } catch { message = "旧账号安全存储无法清理，请稍后重试。"; return }
         AccountTransport.shared.cancelAndReset()
-        cancelUploads(); pendingProgress = [:]
+        clearUploads()
         generation = UUID(); authenticated = false
         folderCache = FavoriteFolderCache()
         profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
@@ -258,7 +243,7 @@ final class AccountService: ObservableObject {
 
     func verify() async {
         guard var candidate = credentials, !busy else { return }
-        cancelUploads(); authenticated = false
+        uploads.cancel(clear: false); authenticated = false
         let ticket = generation
         let initialRevision = networkRevision
         waitingForNetwork = false
@@ -335,7 +320,7 @@ final class AccountService: ObservableObject {
     }
 
     func logout() {
-        cancelUploads(); pendingProgress = [:]
+        clearUploads()
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
@@ -529,72 +514,62 @@ final class AccountService: ObservableObject {
         guard progressUploadsEnabled, authenticated, token == generation, position.isFinite, duration.isFinite,
               position >= 0, duration > 0, position < 1e10, duration < 1e10,
               ProtocolJSON.identifier(drama.id) != nil, ProtocolJSON.identifier(episode.id) != nil else { return }
-        pendingProgress[drama.id] = CloudProgressUpload(drama: drama, episode: episode,
+        let entry = CloudProgressUpload(drama: drama, episode: episode,
             positionMS: Int64(min(position, duration) * 1000), durationMS: Int64(duration * 1000),
             observedAtMS: Int64(Date().timeIntervalSince1970 * 1000), revision: UUID())
-        if pendingProgress.count > 200, let oldest = pendingProgress.values.min(by: { $0.observedAtMS < $1.observedAtMS }) {
-            pendingProgress.removeValue(forKey: oldest.drama.id)
-        }
-        try? persist()
+        if uploads.observe(entry) {
+            saveUploadQueue()
+        } else if !force { return }
         scheduleUploads(force: force)
     }
-    private func scheduleUploads(force: Bool) {
-        guard progressUploadsEnabled, authenticated, !pendingProgress.isEmpty else { return }
-        if force {
-            forceUploadPending = true
-            if uploadWaiting { cancelUploads(keepForce: true) }
-        }
-        // Keep one write in flight; a later acknowledgement may not discard newer observed progress.
-        guard uploadTask == nil else { return }
+
+    private func saveUploadQueue() {
+        pendingProgressCount = uploads.pending.count
+        do { try persist() }
+        catch { progressUploadError = "观看进度的本机缓存保存失败" }
+    }
+
+    private func clearUploads() {
+        uploads.cancel(clear: true)
+        pendingProgressCount = 0
+        progressUploadError = nil
+    }
+
+    private func scheduleUploads(force: Bool, manual: Bool = false) {
+        guard progressUploadsEnabled, authenticated, let candidate = credentials else { return }
         let ticket = generation
-        let epoch = UUID(); uploadEpoch = epoch
-        let sendNow = forceUploadPending || force
-        forceUploadPending = false
-        uploadWaiting = !sendNow
-        uploadTask = Task { [weak self] in
-            guard let self else { return }
-            var failed = false
-            defer {
-                if ticket == self.generation && epoch == self.uploadEpoch {
-                    self.uploadTask = nil; self.uploadWaiting = false
-                    if !failed && !self.pendingProgress.isEmpty { self.scheduleUploads(force: self.forceUploadPending) }
-                }
+        uploads.schedule(force: force, manual: manual) { [weak self] entry in
+            guard let self, ticket == self.generation, self.authenticated, self.progressUploadsEnabled else {
+                throw CancellationError()
             }
-            if !sendNow {
-                let delay = max(0, 15 - Date().timeIntervalSince(self.lastUpload))
-                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
-            }
-            guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
-            self.uploadWaiting = false
-            guard let candidate = self.credentials else { return }
-            let entries = self.pendingProgress.values.sorted { $0.observedAtMS < $1.observedAtMS }
-            for entry in entries {
-                guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated, self.progressUploadsEnabled else { return }
-                do {
-                    let record: [String:Any] = ["book_id":entry.drama.id,"item_id":entry.episode.id,
-                        "vid_index":entry.episode.index,"current_play_time":entry.positionMS,"current_total_time":entry.durationMS,
-                        "episode_count":entry.drama.episodeCount,"read_timestamp_ms":entry.observedAtMS,"book_type":2,
-                        "progress_rate":String(Double(entry.positionMS) / Double(max(1,entry.durationMS))),
-                        "player_cumulative_total_duration":entry.positionMS]
-                    self.lastUpload = Date()
-                    _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
-                    guard ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
-                    if self.pendingProgress[entry.drama.id]?.revision == entry.revision { self.pendingProgress.removeValue(forKey: entry.drama.id) }
-                    self.lastSyncAt = Date()
-                    try self.persist()
-                } catch {
-                    failed = true
-                    guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
-                    if !self.handleExpired(error) { self.message = "进度已保留，待联网后继续同步。" }
-                    return
+            let record: [String:Any] = ["book_id":entry.drama.id,"item_id":entry.episode.id,
+                "vid_index":entry.episode.index,"current_play_time":entry.positionMS,"current_total_time":entry.durationMS,
+                "episode_count":entry.drama.episodeCount,"read_timestamp_ms":entry.observedAtMS,"book_type":2,
+                "progress_rate":String(Double(entry.positionMS) / Double(max(1,entry.durationMS))),
+                "player_cumulative_total_duration":entry.positionMS]
+            _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/",
+                                       body:ProtocolJSON.data(["books":[record],"write_mode":1]))
+        } completion: { [weak self] result in
+            guard let self, ticket == self.generation, self.authenticated, self.progressUploadsEnabled else { return }
+            switch result {
+            case .success:
+                self.progressUploadError = nil
+                self.lastSyncAt = Date()
+                self.saveUploadQueue()
+            case .failure(let error):
+                // Background progress must not overwrite account actions or trigger the player's notice.
+                if self.handleExpired(error) { return }
+                if let refusal = error as? AccountFailure {
+                    self.progressUploadError = "云端拒绝上报（错误码 \(refusal.code)）"
+                } else if error is URLError {
+                    self.progressUploadError = "上报时网络连接失败"
+                } else {
+                    self.progressUploadError = "未收到有效的上报确认"
                 }
             }
         }
     }
-    private func cancelUploads(keepForce: Bool = false) {
-        uploadEpoch = UUID(); uploadTask?.cancel(); uploadTask = nil; uploadWaiting = false
-        if !keepForce { forceUploadPending = false }
-    }
+
     func isReserved(_ id: String) -> Bool { reservations.contains { $0.matches(id) } }
 
     /// Reserves an upcoming work. The write is followed by a separate read, because code 0 only acknowledges it; a failure is never retried.
@@ -1053,14 +1028,14 @@ final class AccountService: ObservableObject {
         guard let credentials else { return }
         try Self.vault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL,
                                               favorites: favorites, history: history, reservations: reservations,
-                                              pendingProgress: Array(pendingProgress.values), likes: likes, favoriteFolders: folderCache.folders))
+                                              pendingProgress: Array(uploads.pending.values), likes: likes, favoriteFolders: folderCache.folders))
     }
     private func handleExpired(_ error: Error) -> Bool {
         guard let failure = error as? AccountFailure, failure.expired else { return false }
         expire(); return true
     }
     private func expire() {
-        cancelUploads(); pendingProgress = [:]
+        clearUploads()
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
         folderCache = FavoriteFolderCache()
