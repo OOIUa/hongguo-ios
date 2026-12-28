@@ -17,8 +17,9 @@ final class DanmakuLoader: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = DanmakuBuffer()
     private var loading = false
-    private var frontier: Int64 = 0
-    private var exhausted = false
+    // IndexSet coalesces adjacent half-open millisecond ranges. A resumed episode may
+    // already have a fully buffered tail while gaps remain near the beginning.
+    private var loaded = IndexSet()
     private var failures = 0
     private var retryAfter: TimeInterval = 0
     /// Set from the host whenever the episode duration becomes known.
@@ -44,48 +45,44 @@ final class DanmakuLoader: @unchecked Sendable {
 
     /// Fetch windows until buffered past positionMs + lead. No-op while another load runs.
     func loadUpTo(_ positionMs: Int64) async {
+        let position = max(0, positionMs)
         let shouldLoad = lock.withLock {
-            guard duration > 0, !loading else { return false }
+            guard !loading, position < duration, failures < Self.maxFailures, clock() >= retryAfter else { return false }
             loading = true
             return true
         }
         guard shouldLoad else { return }
         defer { lock.withLock { loading = false } }
-        while true {
-            let start = lock.withLock { () -> Int64? in
-                if exhausted || clock() < retryAfter { return nil }
-                if frontier >= duration { exhausted = true; return nil }
-                if positionMs > frontier {
-                    // A forward seek skips windows that will never be watched.
-                    frontier = positionMs / DanmakuRepository.windowMs * DanmakuRepository.windowMs
-                    if frontier > positionMs + leadMs { return nil }
-                } else if frontier > positionMs + leadMs { return nil }
-                return frontier
+        let aligned = position - position % DanmakuRepository.windowMs
+        while !Task.isCancelled {
+            let start = lock.withLock {
+                let end = loaded.rangeView.last { $0.lowerBound <= Int(position) }?.upperBound ?? 0
+                return max(aligned, Int64(end))
             }
-            guard let start else { return }
-            let window: DanmakuWindow
+            let duration = durationMs
+            guard start < duration, start - position <= leadMs else { return }
             do {
-                window = try await repository.window(seriesID: seriesID, vid: vid, durationMs: durationMs, startMs: start)
+                let window = try await repository.window(seriesID: seriesID, vid: vid, durationMs: duration, startMs: start) { [self] page in
+                    lock.withLock { buffer.append(page) }
+                }
+                lock.withLock {
+                    failures = 0
+                    loaded.insert(integersIn: Int(start)..<Int(window.nextStartMs))
+                }
+            } catch is CancellationError {
+                return
             } catch {
                 lock.withLock {
                     failures += 1
-                    // Back off instead of retrying in a tight loop: the first request can trip
-                    // risk control and a retry a second later usually goes through. Ten consecutive
-                    // failures mean something is really wrong, so stop instead of hammering the API.
                     retryAfter = clock() + Self.backoffSeconds(failures)
-                    if failures >= Self.maxFailures { exhausted = true }
                 }
                 onFailure(error)
                 return
             }
-            lock.withLock {
-                failures = 0
-                buffer.append(window.comments)
-                frontier = window.nextStartMs > start ? window.nextStartMs : start + DanmakuRepository.windowMs
-                if frontier >= duration { exhausted = true }
-            }
         }
     }
+
+    var bufferedCount: Int { lock.withLock { buffer.count } }
 
     /// Reads a frame interval plus newly downloaded comments that should still be on screen.
     func read(fromMs: Int64, toMs: Int64, lateFromMs: Int64, previousCount: Int, mergeDuplicates: Bool) -> DanmakuFrame {
@@ -103,7 +100,7 @@ final class DanmakuLoader: @unchecked Sendable {
 }
 
 /// The suffix belongs to the presentation only. Filters and like badges use the original comment.
-struct DanmakuDisplay {
+struct DanmakuDisplay: Equatable {
     let source: Danmaku
     let repetitions: Int
     var text: String {
@@ -129,6 +126,7 @@ struct DanmakuBuffer {
         var changedAt: Int
     }
     private var rows: [Row] = []
+    var count: Int { rows.count }
     private var seen = Set<String>()
     private var groupHeads: [String: Int] = [:]
 

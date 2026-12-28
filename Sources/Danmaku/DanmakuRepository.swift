@@ -55,7 +55,7 @@ struct DanmakuWindow: Sendable {
 /// Pulls the platform's official time-anchored comments (弹幕) for one episode, one 30-second
 /// window per request. Requests are serialized and throttled because the endpoint is
 /// gateway-policed; a risk-control reply carries a server-dictated cooldown that is honored
-/// before retrying. Empty or censored replies degrade to an empty window instead of failing.
+/// before retrying. An invalid reply leaves the window eligible for a later retry.
 ///
 /// 遇到空正文或传输失败时换下一个主机重试；签名形态固定为 App 形态（评论接口只认这一种，
 /// v5 形态固定返回 110001）。进程内首次遇到稀疏弹幕窗口时做一次候选身份择优。
@@ -109,8 +109,9 @@ actor DanmakuRepository {
         return profile
     }
 
-    /// Fetches the window starting at startMs, following in-window pagination (bounded).
-    func window(seriesID: String, vid: String, durationMs: Int64, startMs: Int64) async throws -> DanmakuWindow {
+    /// Expose each page immediately so a later failure cannot hide rows already received.
+    func window(seriesID: String, vid: String, durationMs: Int64, startMs: Int64,
+                onPage: @Sendable ([Danmaku]) -> Void = { _ in }) async throws -> DanmakuWindow {
         var comments: [Danmaku] = []
         var cursor = ""
         var nextStart: Int64 = -1
@@ -120,6 +121,7 @@ actor DanmakuRepository {
             if pages == 0 {
                 page = await maybeImproveIdentity(seriesID: seriesID, vid: vid, durationMs: durationMs, startMs: startMs, cursor: cursor, page: page)
             }
+            onPage(page.comments)
             comments += page.comments
             if nextStart < 0 { nextStart = page.nextStartMs }
             cursor = page.cursor
@@ -255,18 +257,16 @@ actor DanmakuRepository {
     }
 
     private func parse(_ raw: String, startMs: Int64) throws -> DanmakuPage {
-        let deadWindow = DanmakuPage(comments: [], nextStartMs: startMs + Self.windowMs, cursor: "", hasMore: false)
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return deadWindow }
-        // Risk-control interceptions sometimes answer plain text; treat them as a dead window.
-        guard let payload = try? ProtocolJSON.object(Data(trimmed.utf8)) else { return deadWindow }
+        guard let payload = try? ProtocolJSON.object(Data(raw.utf8)) else {
+            throw HGError.message("弹幕响应无效")
+        }
         if ProtocolJSON.integer(payload["code"]) != 0 {
             let cooldown = Self.cooldownSeconds(ProtocolJSON.text(payload["message"] ?? payload["msg"]))
             if cooldown > 0 { throw Cooldown(seconds: cooldown) }
             throw HGError.message("弹幕接口暂不可用")
         }
-        guard let data = ProtocolJSON.dictionary(payload["data"]) as [String: Any]? else { return deadWindow }
-        let rows = ProtocolJSON.array(data["data_list"])
+        let data = ProtocolJSON.dictionary(payload["data"])
+        guard let rows = data["data_list"] as? [Any] else { throw HGError.message("弹幕响应缺少列表") }
         let comments = rows.compactMap(Self.decodeComment)
         let listInfo = ProtocolJSON.dictionary(data["common_list_info"])
         var nextStart = Int64(ProtocolJSON.integer(ProtocolJSON.dictionary(data["extra"])["next_query_danmaku_list_time"]))

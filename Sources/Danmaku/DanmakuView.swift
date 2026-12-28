@@ -19,7 +19,7 @@ final class DanmakuView: UIView {
     private var positionMs: () -> Int64 = { 0 }
     private var needMore: (Int64) -> Void = { _ in }
     private var lastPumpAt: TimeInterval = 0
-    private var nextTrack = 0
+    private var trackPicker = DanmakuTracks()
     private var lastEmitMs: Int64 = 0
     private var earliestAnchorMs: Int64 = 0
     private var bufferedCount = 0
@@ -207,13 +207,7 @@ final class DanmakuView: UIView {
             }
             let left = x(item, now)
             guard left + item.width >= 0 else { continue }
-            if let track = (0..<tracks).first(where: { track in
-                !active.contains { other in
-                    let otherLeft = x(other, now)
-                    return other.track == track && otherLeft < left + item.width + minimumGap
-                        && left < otherLeft + other.width + minimumGap
-                }
-            }) {
+            if let track = freeTrack(left: left, width: item.width, at: now, preferring: item.track) {
                 item.track = track
                 active.append(item)
             }
@@ -312,7 +306,9 @@ final class DanmakuView: UIView {
             seek(to: now)
             return
         }
-        if now > lastEmitMs {
+        // A page may arrive after playback has paused. Show still-visible comments at
+        // their original anchors without redrawing unchanged frames while paused.
+        if now > lastEmitMs || (now == lastEmitMs && loader.bufferedCount != bufferedCount) {
             let wasVisible = !active.isEmpty
             active.removeAll { x($0, now) + $0.width < 0 }
             showFrame(loader, from: lastEmitMs, to: now)
@@ -330,8 +326,14 @@ final class DanmakuView: UIView {
         let frame = loader.read(fromMs: from, toMs: now, lateFromMs: earliest, previousCount: bufferedCount,
                                 mergeDuplicates: settings.mergeDuplicates)
         bufferedCount = frame.count
-        if frame.replaceVisible { active.removeAll(keepingCapacity: true) }
-        for display in frame.comments { emit(display, at: now) }
+        if frame.replaceVisible {
+            // A late page may change a merged group. Preserve unaffected tracks and anchors.
+            active.removeAll { !frame.comments.contains($0.display) }
+        }
+        for display in frame.comments {
+            if frame.replaceVisible && active.contains(where: { $0.display == display }) { continue }
+            emit(display, at: now)
+        }
         lastEmitMs = now
     }
 
@@ -344,20 +346,21 @@ final class DanmakuView: UIView {
         let badge = DanmakuBadge.label(comment.diggCount)
         let width = totalWidth(textWidth: textWidth, badge: badge)
         let left = DanmakuLayout.left(width: bounds.width, positionMs: now, anchorMs: comment.offsetMs, crossingMs: crossMs)
-        for offset in 0..<tracks {
-            let track = (nextTrack + offset) % tracks
-            let collides = active.contains { item in
+        guard let track = freeTrack(left: left, width: width, at: now) else { return }
+        active.append(Active(display: display, text: text, textImage: rasterized(text, size: size),
+                             badge: badge, textWidth: textWidth, width: width, track: track, anchorMs: comment.offsetMs))
+    }
+
+    private func freeTrack(left: CGFloat, width: CGFloat, at now: Int64, preferring preferred: Int? = nil) -> Int? {
+        func available(_ track: Int) -> Bool {
+            !active.contains { item in
                 guard item.track == track else { return false }
                 let otherLeft = x(item, now)
                 return otherLeft < left + width + minimumGap && left < otherLeft + item.width + minimumGap
             }
-            guard !collides else { continue }
-            active.append(Active(display: display, text: text, textImage: rasterized(text, size: size),
-                                 badge: badge, textWidth: textWidth,
-                                 width: width, track: track, anchorMs: comment.offsetMs))
-            nextTrack = (track + 1) % tracks
-            return
         }
+        if let preferred, preferred < tracks, available(preferred) { return preferred }
+        return trackPicker.pick(count: tracks, available: available)
     }
 
     override func draw(_ rect: CGRect) {

@@ -183,3 +183,27 @@ enum DanmakuLayout {
         max(1, Int((band / pitch + 0.05).rounded()))
     }
 }
+
+/// Spread a round across the entire band in a different order each time. A busy track
+/// stays eligible for later comments, even if all the unused tracks are currently full.
+struct DanmakuTracks {
+    private var order: [Int] = []
+    private var cursor = 0
+
+    mutating func pick(count: Int, available: (Int) -> Bool) -> Int? {
+        if order.count != count {
+            order = Array(0..<count)
+            cursor = count
+        }
+        if cursor == count {
+            order.shuffle()
+            cursor = 0
+        }
+        for index in cursor..<count where available(order[index]) {
+            order.swapAt(cursor, index)
+            cursor += 1
+            return order[cursor - 1]
+        }
+        return order.prefix(cursor).first(where: available)
+    }
+}

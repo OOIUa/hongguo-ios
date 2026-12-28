@@ -262,6 +262,7 @@ func checkDanmakuLogic(signer: ProtocolSigner) async throws {
     }, clock: { 0 }, nowMs: { 1_792_016_000_000 }, sleeper: { _ in })
     let denseWindow = try await denseRepo.window(seriesID: "123", vid: "999", durationMs: 120_000, startMs: 0)
     precondition(denseWindow.comments.count == 25 && denseRecorder.requests.count == 1)
+    await checkDanmakuWindows(signer: signer)
     var buffer = DanmakuBuffer()
     let opening = Danmaku(id: "zero", offsetMs: 0, text: "开场", diggCount: 0)
     let later = Danmaku(id: "later", offsetMs: 500, text: "稍后", diggCount: 100)
@@ -287,6 +288,17 @@ func checkDanmakuLogic(signer: ProtocolSigner) async throws {
     precondition(DanmakuPrefs.gap(0) == 36 && DanmakuPrefs.gap(1) == 24)
     precondition(DanmakuLayout.trackCount(band: 100, pitch: 18 * DanmakuPrefs.linePitch(0)) == 4)
     precondition(DanmakuLayout.trackCount(band: 100, pitch: 18 * DanmakuPrefs.linePitch(1)) == 5)
+    var tracks = DanmakuTracks()
+    for _ in 0..<4 {
+        let round = (0..<8).compactMap { _ in tracks.pick(count: 8) { _ in true } }
+        precondition(Set(round) == Set(0..<8), "Each shuffle must use every free track before reuse")
+    }
+    for _ in 0..<3 { precondition(tracks.pick(count: 6) { $0 == 3 } == 3) }
+    precondition(tracks.pick(count: 6) { _ in false } == nil)
+    let remaining = (0..<5).compactMap { _ in tracks.pick(count: 6) { _ in true } }
+    precondition(Set(remaining) == [0, 1, 2, 4, 5], "Occupied tracks stay eligible after clearing")
+    precondition(tracks.pick(count: 1) { _ in true } == 0)
+    precondition(tracks.pick(count: 1) { _ in false } == nil)
     precondition(DanmakuSettings(density: 9).normalized().density == DanmakuPrefs.densityDefault)
     let domain = "HongguoTests.Danmaku." + UUID().uuidString
     let defaults = UserDefaults(suiteName: domain)!
@@ -309,6 +321,83 @@ func checkDanmakuLogic(signer: ProtocolSigner) async throws {
 
     print("PASS danmaku badges, density, clock units, late opening comments, resize progress and preferences")
     print("PASS danmaku logic: emoji expansion and clusters, dedupe order, cooldown parsing, backoff ladder, settings clamps, permille round trip")
+}
+
+private func checkDanmakuWindows(signer: ProtocolSigner) async {
+    // Only accessed by one loader at a time. Every transport is synthetic.
+    final class Fixture: @unchecked Sendable {
+        var starts: [Int64] = []
+        var cursors: [String] = []
+        var now: TimeInterval = 0
+        var failures = 0
+        var reply: @Sendable (Int64, String) -> Data
+
+        init(reply: @escaping @Sendable (Int64, String) -> Data) { self.reply = reply }
+
+        func loader(_ signer: ProtocolSigner, duration: Int64) -> DanmakuLoader {
+            let repo = DanmakuRepository(signer: signer, transport: { [self] request in
+                let payload = try ProtocolJSON.object(request.httpBody!)
+                let start = ProtocolJSON.int64(ProtocolJSON.dictionary(payload["business_param"])["start_offset_time"])
+                let cursor = ProtocolJSON.text(payload["cursor"])
+                starts.append(start)
+                cursors.append(cursor)
+                return reply(start, cursor)
+            }, clock: { 0 }, sleeper: { _ in })
+            return DanmakuLoader(repository: repo, seriesID: "123", vid: "999", durationMs: duration,
+                                 clock: { self.now }, onFailure: { _ in self.failures += 1 })
+        }
+    }
+    @Sendable func emptyPage(_ next: Int64) -> Data {
+        Data(#"{"code":0,"data":{"data_list":[],"extra":{"next_query_danmaku_list_time":\#(next)}}}"#.utf8)
+    }
+
+    let resume = Fixture { start, _ in emptyPage(start + 30_000) }
+    let resumed = resume.loader(signer, duration: 120_000)
+    for position: Int64 in [95_000, 36_000, 0, 95_000] { await resumed.loadUpTo(position) }
+    precondition(resume.starts == [90_000, 30_000, 60_000, 0], "Only fetch missing intervals on rewind")
+
+    let duration = Fixture { start, _ in emptyPage(start + 20_000) }
+    let growing = duration.loader(signer, duration: 0)
+    await growing.loadUpTo(0)
+    precondition(duration.starts.isEmpty)
+    growing.durationMs = 35_000
+    await growing.loadUpTo(0)
+    growing.durationMs = 100_000
+    await growing.loadUpTo(37_000)
+    await growing.loadUpTo(38_000)
+    precondition(duration.starts == [0, 20_000, 40_000, 60_000, 80_000])
+
+    let invalid = Fixture { _, _ in Data() }
+    let retry = invalid.loader(signer, duration: 30_000)
+    await retry.loadUpTo(0)
+    await retry.loadUpTo(500)
+    precondition(invalid.starts == [0, 0] && invalid.failures == 1)
+    for (instant, value) in [(1.0, "<html>"), (5.0, "{}"), (20.0, #"{"code":0,"data":null}"#)] {
+        invalid.now = instant
+        invalid.reply = { _, _ in Data(value.utf8) }
+        await retry.loadUpTo(1_000)
+    }
+    invalid.now = 35
+    invalid.reply = { _, _ in emptyPage(30_000) }
+    await retry.loadUpTo(1_000)
+    await retry.loadUpTo(2_000)
+    precondition(invalid.starts == Array(repeating: 0, count: 6) && invalid.failures == 4,
+                 "An invalid response backs off; only a valid empty page marks the window loaded")
+
+    let first = Data(#"{"code":0,"data":{"data_list":[{"comment":{"comment_id":"a","common":{"content":{"text":"第一条"}},"expand":{"offset_time":1100}}}],"common_list_info":{"cursor":"p2","has_more":true}}}"#.utf8)
+    let second = Data(#"{"code":0,"data":{"data_list":[{"comment":{"comment_id":"b","common":{"content":{"text":"第二条"}},"expand":{"offset_time":1600}}}]}}"#.utf8)
+    let partial = Fixture { _, cursor in cursor.isEmpty ? first : Data("invalid".utf8) }
+    let pages = partial.loader(signer, duration: 30_000)
+    await pages.loadUpTo(1_000)
+    let paused = pages.read(fromMs: 1_850, toMs: 1_850, lateFromMs: 1_000, previousCount: 0, mergeDuplicates: false)
+    precondition(paused.comments.map(\.text) == ["第一条"] && partial.failures == 1)
+    partial.now = 1
+    partial.reply = { _, cursor in cursor.isEmpty ? first : second }
+    await pages.loadUpTo(1_850)
+    let late = pages.read(fromMs: 1_850, toMs: 1_850, lateFromMs: 1_000, previousCount: paused.count, mergeDuplicates: false)
+    precondition(late.comments.map(\.text) == ["第二条"] && late.count == 2)
+    precondition(partial.cursors == ["", "p2", "", "p2"])
+    print("PASS danmaku rewind, corrected duration, failed windows, partial pages and late arrivals while paused")
 }
 
 private func checkDanmakuMerging() {
