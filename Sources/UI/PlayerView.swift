@@ -1249,6 +1249,7 @@ struct LibraryEpisodeSheet: View {
 
 private struct EpisodeSelectionGrid: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var library = LibraryStore.shared
     let detail: DramaDetail
     let selected: Int
     let inPlayer: Bool
@@ -1262,6 +1263,7 @@ private struct EpisodeSelectionGrid: View {
         let colors = inPlayer ? AppTheme.immersive.colors(dark: true) : model.appearance
         let unselectedBackground = inPlayer ? Color.white.opacity(0.08) : colors.surface
         let baseline = model.followingEntry(for: detail.drama.id)?.baseline
+        let history = library.visibleHistory(owner: account.historyOwner, cloud: account.history).first { $0.id == detail.drama.id }
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
@@ -1281,14 +1283,15 @@ private struct EpisodeSelectionGrid: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
                     ForEach(Array(detail.episodes.enumerated()), id: \.element.id) { index, episode in
                         let current = index == selected
+                        let played = !current && history?.hasPlayed(episode) == true
                         Button { select(index) } label: {
                             Text("\(episode.index)").font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity).frame(height: 48)
-                                .foregroundStyle(current ? Color.white : colors.ink)
+                                .foregroundStyle(current ? Color.white : (played ? colors.muted : colors.ink))
                                 .background(current ? Color(hex: 0xC94426) : unselectedBackground, in: RoundedRectangle(cornerRadius: 11))
                         }
                         .buttonStyle(.plain)
-                        .episodeMarker(episode, newAfter: baseline, color: current ? .white : colors.accent)
+                        .episodeMarker(episode, played: played, newAfter: baseline, color: current ? .white : colors.accent)
                     }
                 }
             }

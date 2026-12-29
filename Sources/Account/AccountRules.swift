@@ -149,7 +149,7 @@ enum AccountRules {
     }
 
     /// Progress timestamps choose the resume point; older read records can still supply missing metadata.
-    static func mergingHistory(_ values: [LibraryEntry], limit: Int = 200) -> [LibraryEntry] {
+    static func mergingHistory(_ values: [LibraryEntry], limit: Int = 200, mergePlayed: Bool = false) -> [LibraryEntry] {
         var byID = [String: LibraryEntry](), order = [String]()
         for entry in values {
             guard let old = byID[entry.id] else { byID[entry.id] = entry; order.append(entry.id); continue }
@@ -158,9 +158,11 @@ enum AccountRules {
             let drama = mergingMetadata(other.drama, update: latest.drama)
             let sameObservation = !latest.episodeID.isEmpty && latest.episodeID == other.episodeID &&
                 latest.updatedAt == other.updatedAt && latest.position == other.position
-            byID[entry.id] = LibraryEntry(drama: drama, episodeID: latest.episodeID, episodeIndex: latest.episodeIndex,
-                                         position: latest.position, updatedAt: latest.updatedAt,
-                                         completed: latest.completed || (sameObservation && other.completed))
+            var merged = latest
+            merged.drama = drama
+            merged.completed = latest.completed || (sameObservation && other.completed)
+            if mergePlayed { merged.includePlays(from: other) }
+            byID[entry.id] = merged
         }
         return Array(order.compactMap { byID[$0] }.sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
     }

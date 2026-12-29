@@ -551,6 +551,24 @@ struct LibraryEntry: Identifiable, Codable, Hashable, Sendable {
     var position: Double
     var updatedAt: Date
     var completed = false
+    // Earlier first frames, newest first. Old snapshots already identify their latest played episode.
+    var previousEpisodeIDs: [String]?
+
+    func hasPlayed(_ episode: Episode) -> Bool {
+        !episode.id.isEmpty && (episode.id == episodeID || previousEpisodeIDs?.contains(episode.id) == true)
+    }
+
+    mutating func includePlays(from older: LibraryEntry) {
+        guard older.id == id else { return }
+        var seen: Set<String> = [episodeID, ""]
+        var earlier = [String]()
+        for value in (previousEpisodeIDs ?? []) + [older.episodeID] + (older.previousEpisodeIDs ?? []) {
+            guard value.utf8.count <= 128, seen.insert(value).inserted else { continue }
+            earlier.append(value)
+            if earlier.count == 512 { break }
+        }
+        previousEpisodeIDs = earlier.isEmpty ? nil : earlier
+    }
 
     var seriesCompleted: Bool { completed && drama.episodeCount > 0 && episodeIndex >= drama.episodeCount }
 
@@ -605,5 +623,6 @@ extension LibraryEntry {
         position = try fields.decode(Double.self, forKey: .position)
         updatedAt = try fields.decode(Date.self, forKey: .updatedAt)
         completed = try fields.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+        previousEpisodeIDs = try fields.decodeIfPresent([String].self, forKey: .previousEpisodeIDs)
     }
 }

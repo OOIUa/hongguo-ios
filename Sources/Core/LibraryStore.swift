@@ -13,6 +13,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var storageError: String?
     @Published private(set) var storageLocked = false
     private let fileURL: URL
+    private static let maxSnapshotSize = 4 * 1024 * 1024
     private var lastWrite = Date.distantPast
     private var accountStore: (id: String, store: LibraryStore)?
     private var accountChanges: AnyCancellable?
@@ -49,7 +50,7 @@ final class LibraryStore: ObservableObject {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 let data = try Data(contentsOf: fileURL)
-                guard data.count <= 4 * 1024 * 1024 else { throw HGError.message("本机片单文件过大") }
+                guard data.count <= Self.maxSnapshotSize else { throw HGError.message("本机片单文件过大") }
                 let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
                 favorites = normalized(snapshot.favorites)
                 history = normalized(snapshot.history)
@@ -82,11 +83,16 @@ final class LibraryStore: ObservableObject {
         let inputs = HistoryInputs(guest: history, account: scoped.history, cloud: cloud,
                                    hiddenThrough: scoped.hiddenThrough, clearedThrough: scoped.clearedThrough)
         if let cached = scoped.visibleHistoryCache, cached.inputs == inputs { return cached.entries }
-        let other = (history + cloud).filter {
-            $0.updatedAt > max(scoped.clearedThrough ?? .distantPast, scoped.hiddenThrough[$0.id] ?? .distantPast)
+        let other = (history + cloud).compactMap { entry -> LibraryEntry? in
+            let cutoff = max(scoped.clearedThrough ?? .distantPast, scoped.hiddenThrough[entry.id] ?? .distantPast)
+            guard entry.updatedAt > cutoff else { return nil }
+            // No individual timestamps for older guest plays. Do not bring them back after a scoped deletion.
+            var visible = entry
+            if cutoff != .distantPast { visible.previousEpisodeIDs = nil }
+            return visible
         }
         // Stable sorting gives the scoped observation priority on ties. Each source retains its own storage limit.
-        let entries = AccountRules.mergingHistory(scoped.history + other, limit: scoped.history.count + other.count)
+        let entries = AccountRules.mergingHistory(scoped.history + other, limit: scoped.history.count + other.count, mergePlayed: true)
         scoped.visibleHistoryCache = (inputs, entries)
         return entries
     }
@@ -150,8 +156,10 @@ final class LibraryStore: ObservableObject {
         guard !drama.id.isEmpty, !episode.id.isEmpty, position.isFinite else { return }
         let entry = LibraryEntry(drama: drama, episodeID: episode.id, episodeIndex: episode.index,
                                  position: max(0, position), updatedAt: Date())
+        var watched = entry
+        if let prior = history.first(where: { $0.id == drama.id }) { watched.includePlays(from: prior) }
         history.removeAll { $0.id == drama.id }
-        history.insert(entry, at: 0)
+        history.insert(watched, at: 0)
         history = normalized(history)
         if let index = favorites.firstIndex(where: { $0.id == drama.id }) { favorites[index] = entry }
         if Date().timeIntervalSince(lastWrite) >= 2 { save() }
@@ -194,9 +202,20 @@ final class LibraryStore: ObservableObject {
     private func save() {
         guard !storageLocked else { return }
         do {
-            let data = try JSONEncoder().encode(Snapshot(favorites: favorites, history: history,
-                hiddenThrough: hiddenThrough.isEmpty ? nil : hiddenThrough, clearedThrough: clearedThrough))
+            var snapshot = Snapshot(favorites: favorites, history: history,
+                hiddenThrough: hiddenThrough.isEmpty ? nil : hiddenThrough, clearedThrough: clearedThrough)
+            var data = try JSONEncoder().encode(snapshot)
+            // Preserve checkpoints and favorites ahead of optional marks when approaching the reader's limit.
+            while data.count > Self.maxSnapshotSize && snapshot.history.contains(where: { $0.previousEpisodeIDs != nil }) {
+                for index in snapshot.history.indices {
+                    guard let ids = snapshot.history[index].previousEpisodeIDs else { continue }
+                    snapshot.history[index].previousEpisodeIDs = ids.count > 1 ? Array(ids.prefix(ids.count / 2)) : nil
+                }
+                data = try JSONEncoder().encode(snapshot)
+            }
+            guard data.count <= Self.maxSnapshotSize else { throw HGError.message("本机片单文件过大") }
             try data.write(to: fileURL, options: .atomic)
+            if history != snapshot.history { history = snapshot.history }
             lastWrite = Date()
             storageError = nil
         } catch { storageError = "本机记录暂未保存，请检查剩余存储空间。" }

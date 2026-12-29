@@ -289,6 +289,8 @@ import SwiftUI
 struct TVPlaybackView: View {
     let session: PlayerSession
     @StateObject private var control: TVPlayback
+    @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var account = AccountService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var scrubbing = false
@@ -313,6 +315,7 @@ struct TVPlaybackView: View {
                     }
                 }
                 if let tv = control.selected {
+                    let history = library.visibleHistory(owner: account.historyOwner, cloud: account.history).first { $0.id == session.detail.drama.id }
                     Section(tv.name) {
                         if control.length > 0 {
                             Slider(value: Binding(get: { scrubbing ? preview : min(control.seconds, control.length) }, set: { preview = $0 }),
@@ -323,7 +326,11 @@ struct TVPlaybackView: View {
                             Text("\(clock(scrubbing ? preview : control.seconds)) / \(clock(control.length))").font(.caption.monospacedDigit())
                         }
                         Picker("选集", selection: Binding(get: { control.index }, set: { control.connect(tv, episode: $0) })) {
-                            ForEach(session.detail.episodes.indices, id: \.self) { i in Text("第 \(session.detail.episodes[i].index) 集").tag(i) }
+                            ForEach(session.detail.episodes.indices, id: \.self) { i in
+                                let episode = session.detail.episodes[i]
+                                let played = i != control.index && history?.hasPlayed(episode) == true
+                                Text(played ? "第 \(episode.index) 集 · 已播放" : "第 \(episode.index) 集").tag(i)
+                            }
                         }
                         Button(control.playing ? "暂停" : "继续播放") { control.control() }
                     }.disabled(control.busy)

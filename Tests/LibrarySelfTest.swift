@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Offline tests use isolated temporary directories and synthetic identities/content only.
 import Foundation
+import Combine
 import zlib
 
 private struct TestFailure: Error, CustomStringConvertible {
@@ -38,12 +39,15 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
             try persistenceAndRealProgress(root.appendingPathComponent("persistence"))
             try listIndependenceAndLateCallbacks(root.appendingPathComponent("independence"))
             try completionAndAccounts(root.appendingPathComponent("scoped"))
+            try playedEpisodeMarks(root.appendingPathComponent("played"))
+            print("PASS: Episode marks survive skips, replays, restart and cloud merges without reviving deleted or cross-account plays.")
             print("PASS: Completed-episode resume, finale replay, legacy history decoding, account isolation, local-only removal and merged favorites.")
             try followingProgress(root.appendingPathComponent("following"))
             try followingPersistence(root.appendingPathComponent("following-scoped"))
             try overviewAndChannels()
             print("PASS: Follow eligibility, playable updates and progress, per-account undo, corruption recovery, overview previews and channel order.")
             try boundedLists(root.appendingPathComponent("bounded"))
+            try boundedEpisodeMarks(root.appendingPathComponent("bounded-marks"))
             try corruptFiles(root.appendingPathComponent("corrupt"))
             try cryptoVectorsAndRoundTrips()
             try await cacheStorageChecks(root.appendingPathComponent("cache-storage"))
@@ -121,6 +125,46 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
         let restarted = LibraryStore(directory: root)
         try expect(restarted.history.isEmpty && restarted.favorites.isEmpty, "Cleared lists must remain empty after callbacks, flush and restart")
         try expect(restarted.progress(for: a.id) == nil, "Removed entry must not be available through progress fallback")
+    }
+
+    @MainActor private static func playedEpisodeMarks(_ root: URL) throws {
+        let store = LibraryStore(directory: root)
+        let drama = fixtureDrama(32)
+        let first = fixtureEpisode(1), third = fixtureEpisode(3), eighth = fixtureEpisode(8)
+        store.toggleFavorite(drama)
+        store.record(drama: drama, episode: third, position: 0)
+        store.record(drama: drama, episode: eighth, position: 0)
+        store.record(drama: drama, episode: third, position: 10)
+        store.updatePosition(dramaID: drama.id, episodeID: third.id, position: 20)
+        store.flush()
+        let reopened = LibraryStore(directory: root)
+        let row = reopened.history[0]
+        try expect(row.hasPlayed(third) && row.hasPlayed(eighth) && !row.hasPlayed(first), "Do not mark skipped episodes")
+        try expect(row.previousEpisodeIDs == [eighth.id] && row.episodeID == third.id && row.position == 20, "Stable replay and resume checkpoint")
+        try expect(!row.hasPlayed(Episode(id: "replacement", index: 8, title: "")), "Match stable episode IDs even after reordering")
+        try expect(reopened.favorites.first?.previousEpisodeIDs == nil, "Favorites should not duplicate local play sets")
+        let account = reopened.historyStore(for: "alice")
+        var notified = false
+        let observation = reopened.objectWillChange.sink { notified = true }
+        _ = reopened.visibleHistory(owner: "alice", cloud: [])
+        account.record(drama: drama, episode: first, position: 1)
+        observation.cancel()
+        try expect(notified && reopened.visibleHistory(owner: "alice", cloud: []).first?.hasPlayed(first) == true,
+                   "Open pickers must see scoped plays without reopening the history page")
+        var remote = watched(32, 11)
+        remote.updatedAt = Date().addingTimeInterval(60)
+        let merged = reopened.visibleHistory(owner: "alice", cloud: [remote])[0]
+        try expect(merged.episodeIndex == 11 && merged.hasPlayed(first) && merged.hasPlayed(third) && merged.hasPlayed(eighth),
+                   "Resuming a cloud checkpoint should keep visible local marks")
+        try expect(reopened.visibleHistory(owner: "bob", cloud: []) == [row], "Another account's plays are private")
+        reopened.removeFromVisibleHistory(merged, owner: "alice")
+        try expect(reopened.visibleHistory(owner: "alice", cloud: [remote]).isEmpty, "Cloud refresh resurrected deleted marks")
+        reopened.historyStore(for: "alice").record(drama: drama, episode: fixtureEpisode(4), position: 1)
+        let fresh = reopened.visibleHistory(owner: "alice", cloud: [remote]).first
+        try expect(fresh?.episodeIndex == 4 && fresh?.previousEpisodeIDs == nil, "Deleted local marks returned")
+        reopened.clearHistory()
+        reopened.record(drama: drama, episode: first, position: 1)
+        try expect(reopened.history[0].previousEpisodeIDs == nil, "Cleared marks returned via favorite")
     }
 
     @MainActor private static func completionAndAccounts(_ root: URL) throws {
@@ -309,6 +353,24 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
         let restarted = LibraryStore(directory: root)
         try expect(restarted.favorites.count == 200 && restarted.history.count == 200 && restarted.progress(for: newest.id)?.position == 123,
                    "Restart must preserve bounded normalized lists and most recent progress")
+    }
+
+    @MainActor private static func boundedEpisodeMarks(_ root: URL) throws {
+        let store = LibraryStore(directory: root)
+        let drama = fixtureDrama(33)
+        for index in 1...100 {
+            store.record(drama: drama, episode: fixtureEpisode(index), position: 0)
+        }
+        let full = Drama(id: drama.id, title: drama.title, coverURL: "",
+                         summary: String(repeating: "a", count: 4 * 1024 * 1024 - 2000), episodeCount: 200)
+        store.record(drama: full, episode: fixtureEpisode(101), position: 42)
+        store.flush()
+        let reopened = LibraryStore(directory: root)
+        let row = reopened.history.first
+        try expect(reopened.storageError == nil && row?.episodeIndex == 101 && row?.position == 42,
+                   "The latest checkpoint must fit the reader's size limit")
+        try expect(row?.hasPlayed(fixtureEpisode(100)) == true && row?.hasPlayed(fixtureEpisode(1)) == false,
+                   "When space runs out trim only older marks")
     }
 
     @MainActor private static func corruptFiles(_ root: URL) throws {

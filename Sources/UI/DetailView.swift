@@ -116,15 +116,16 @@ struct FollowSeriesRow: View {
 }
 
 extension View {
-    func episodeMarker(_ episode: Episode, newAfter baseline: Int?, color: Color) -> some View {
+    func episodeMarker(_ episode: Episode, played: Bool, newAfter baseline: Int?, color: Color) -> some View {
         let isNew = baseline.map { episode.index > $0 } ?? false
+        let label = "播放第 \(episode.index) 集" + (played ? "，已播放" : "") + (isNew ? "，新集" : "")
         return overlay(alignment: .topLeading) {
             if isNew {
                 Circle().fill(color).frame(width: 6, height: 6).padding(5)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
-        .accessibilityLabel(isNew ? "播放第 \(episode.index) 集，新集" : "播放第 \(episode.index) 集")
+        .accessibilityLabel(label)
     }
 }
 
@@ -383,6 +384,7 @@ struct DetailView: View {
             let indexed = Array(detail.episodes.enumerated())
             let displayed = reverseEpisodes ? Array(indexed.reversed()) : indexed
             let baseline = model.followingEntry(for: detail.drama.id)?.baseline
+            let history = library.visibleHistory(owner: account.historyOwner, cloud: account.history).first { $0.id == detail.drama.id }
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     SectionHeading(title: "选集", subtitle: detail.episodeCountLabel())
@@ -414,12 +416,13 @@ struct DetailView: View {
                 if detail.episodes.isEmpty { EmptyStateView(symbol: "film", title: "暂无可播放剧集", message: "可以稍后重试获取选集。") }
                 let grid = LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
                     ForEach(displayed, id: \.element.id) { index, episode in
+                        let played = selected != index && history?.hasPlayed(episode) == true
                         Button { selected = index; play(detail, index: index) } label: {
                             Text("\(episode.index)").font(.subheadline.weight(selected == index ? .bold : .regular)).frame(maxWidth: .infinity).frame(height: 46)
-                                .foregroundStyle(selected == index ? .white : model.appearance.ink)
+                                .foregroundStyle(selected == index ? .white : (played ? model.appearance.muted : model.appearance.ink))
                                 .background(selected == index ? model.appearance.accent : model.appearance.surface, in: RoundedRectangle(cornerRadius: 11))
                         }.buttonStyle(.plain)
-                            .episodeMarker(episode, newAfter: baseline, color: selected == index ? .white : model.appearance.accent)
+                            .episodeMarker(episode, played: played, newAfter: baseline, color: selected == index ? .white : model.appearance.accent)
                             .id(episode.id)
                     }
                 }
