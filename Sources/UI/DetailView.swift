@@ -142,6 +142,7 @@ struct DetailView: View {
     @State private var reverseEpisodes = false
     @State private var showFullSummary = false
     @State private var related: [RelatedWork] = []
+    @State private var relatedShelfWidth: CGFloat = 0
     @State private var studioLookup: (id: String, name: String)?
     @State private var reservationChange: ReservationChange?
     @ObservedObject private var localReservations = LocalReservations.shared
@@ -488,25 +489,29 @@ struct DetailView: View {
 
     /// Other seasons and same-IP works. An on-line work opens; an upcoming one can be reserved.
     private var relatedSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let spacing: CGFloat = 12
+        let columns = max(1, floor((relatedShelfWidth + spacing) / (100 + spacing)))
+        let cardWidth = relatedShelfWidth > 0 ? (relatedShelfWidth + spacing) / columns - spacing : 104
+        return VStack(alignment: .leading, spacing: 12) {
             SectionHeading(title: "相关作品")
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: spacing) {
                     ForEach(related) { work in
-                        if work.upcoming { relatedCard(work) }
-                        else { NavigationLink { DetailView(drama: work.drama) } label: { relatedCard(work) }.buttonStyle(.plain) }
+                        if work.upcoming { relatedCard(work, width: cardWidth) }
+                        else { NavigationLink { DetailView(drama: work.drama) } label: { relatedCard(work, width: cardWidth) }.buttonStyle(.plain) }
                     }
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { relatedShelfWidth = $0 }
         }
     }
 
-    private func relatedCard(_ work: RelatedWork) -> some View {
+    private func relatedCard(_ work: RelatedWork, width: CGFloat) -> some View {
         let reserved = account.authenticated ? account.isReserved(work.id) : localReservations.contains(work.id)
         return VStack(alignment: .leading, spacing: 6) {
             ZStack {
                 PosterView(drama: work.drama)
-                    .frame(width: 104)
+                    .frame(width: width)
                 VStack {
                     HStack {
                         Text(work.season.isEmpty ? "相关" : work.season)
@@ -534,20 +539,17 @@ struct DetailView: View {
                     }
                 }
             }
-            .frame(width: 104)
+            .frame(width: width)
             .clipShape(RoundedRectangle(cornerRadius: 13))
 
-            Text(work.drama.title)
+            PosterTextLine(text: work.drama.title)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(model.appearance.ink)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
 
             if work.upcoming {
-                Text(work.releaseText.isEmpty ? "待上线" : work.releaseText)
+                PosterTextLine(text: work.releaseText.isEmpty ? "待上线" : work.releaseText)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(model.appearance.accent)
-                    .lineLimit(1)
             } else {
                 Text("全 \(work.drama.episodeCount) 集")
                     .font(.caption2)
@@ -555,7 +557,7 @@ struct DetailView: View {
                     .lineLimit(1)
             }
         }
-        .frame(width: 104, alignment: .topLeading)
+        .frame(width: width, alignment: .topLeading)
     }
 
     @ViewBuilder private func reserveCapsule(_ work: RelatedWork, reserved: Bool) -> some View {

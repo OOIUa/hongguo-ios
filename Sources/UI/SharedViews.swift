@@ -55,8 +55,46 @@ struct SeriesScoreBadge: View {
     }
 }
 
+/// Keep the controls below a row of posters aligned. Only an overflowing label moves.
+struct PosterTextLine: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var direction
+    @State private var textWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+
+    var body: some View {
+        let label = Text(text).lineLimit(1)
+        if reduceMotion {
+            label
+        } else {
+            label.hidden().frame(maxWidth: .infinity, alignment: .leading)
+                .overlay {
+                    GeometryReader { viewport in
+                        let travel = max(0, textWidth - viewport.size.width)
+                        label.fixedSize()
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
+                            .offset(x: direction == .leftToRight ? -offset : offset)
+                            .task(id: travel) {
+                                offset = 0
+                                guard travel > 0 else { return }
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                guard !Task.isCancelled else { return }
+                                withAnimation(.linear(duration: max(1, Double(travel) / 28)).delay(1).repeatForever(autoreverses: true)) {
+                                    offset = travel
+                                }
+                            }
+                    }.clipped()
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(text)
+        }
+    }
+}
+
 struct DramaPoster: View {
     let drama: Drama
+    var scrollingTitle = false
     @EnvironmentObject private var model: AppModel
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -65,7 +103,12 @@ struct DramaPoster: View {
                 .overlay(alignment: .bottomTrailing) {
                     if drama.episodeCount > 0 { Text("全 \(drama.episodeCount) 集").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 4).background(.black.opacity(0.62), in: Capsule()).padding(7) }
                 }
-            Text(drama.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(model.appearance.ink).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if scrollingTitle { PosterTextLine(text: drama.title) }
+                else { Text(drama.title).lineLimit(2) }
+            }
+            .font(.system(size: 14, weight: .semibold)).foregroundStyle(model.appearance.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -80,8 +123,8 @@ struct LibraryPosterCell: View {
     @EnvironmentObject private var model: AppModel
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            DramaPoster(drama: drama)
-            if let subtitle { Text(subtitle).font(.caption2).foregroundStyle(model.appearance.accent).lineLimit(1) }
+            DramaPoster(drama: drama, scrollingTitle: true)
+            if let subtitle { PosterTextLine(text: subtitle).font(.caption2).foregroundStyle(model.appearance.accent) }
         }
     }
 }
