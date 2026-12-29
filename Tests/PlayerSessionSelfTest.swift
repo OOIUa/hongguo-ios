@@ -116,10 +116,16 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     var resident = true
     func hasCachedBlocks() -> Bool { resident }
     func trimForFeed() async -> Int { 512 }
-    func resume() {}
-    func pause() {}
+    static var pausedStreams = 0
+    private var paused = false
+    func resume() {
+        if paused { paused = false; Self.pausedStreams -= 1 }
+    }
+    func pause() {
+        if !paused { paused = true; Self.pausedStreams += 1 }
+    }
     func metrics() -> (length: Int, availableBytes: Int) { (100, Int(Self.initialProgress * 100)) }
-    func close() { Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
+    func close() { resume(); Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
 }
 
 @main @MainActor enum PlayerSessionSelfTest {
@@ -355,20 +361,45 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         pip.surfaceDisplayChanged(false)
         try await until("PiP next stream") { inline.items().count == 2 }
         precondition(audioTap(inline.currentItem) !== audioTap(inline.items()[1]))
-        await inline.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        try await until("PiP continued without inline surface") {
-            pip.index == 1 && pip.isPlaying && pip.rendered && inline.items().count == 2
+        app.backgroundPlayback = false
+        pip.preferencesChanged()
+        let pipItem = inline.currentItem
+        for event in [AVAudioSession.InterruptionType.began, .ended] {
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil,
+                userInfo: [AVAudioSessionInterruptionTypeKey: event.rawValue])
         }
+        try await until("interrupted PiP stopped") {
+            inline.rate == 0 && !pip.isPlaying && ProgressivePlayback.pausedStreams == 1
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(inline.rate == 0 && inline.currentItem === pipItem, "Interruption end must not start playback")
+        // The system PiP button plays the AVPlayer directly, bypassing PlayerSession.toggle().
+        inline.play()
+        try await until("system PiP resumed") { pip.isPlaying && inline.currentItem === pipItem }
+        precondition(ProgressivePlayback.pausedStreams == 0 && inline.rate == app.speed)
+        await inline.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("interrupted PiP continued onto next episode without inline surface") {
+            pip.index == 1 && pip.isPlaying && pip.rendered && inline.items().count == 2 && inline.currentTime().seconds > 0.1
+        }
+        precondition(inline.rate == app.speed)
         precondition(inline === pip.player && MediaPreparer.shared.downloads == downloads)
         app.autoNext = false
         pip.preferencesChanged()
         precondition(inline.items().count == 1 && inline.actionAtItemEnd == .pause)
+        pip.pause()
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(inline.rate == 0 && !pip.isPlaying)
+        inline.play()
+        try await until("PiP resumed with automatic advance disabled") { pip.isPlaying }
+        await inline.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("PiP respected disabled automatic advance") { pip.endMessage != nil && inline.rate == 0 }
+        precondition(pip.index == 1)
         pip.setPictureInPicture(false)
         pip.stop()
         precondition(inline.audiovisualBackgroundPlaybackPolicy == .automatic)
         app.backgroundPlayback = false
         try await until("stream releases") { ProgressivePlayback.openStreams == 0 }
-        print("PASS PiP queue with inline surface detached, no full-file preload, autoplay disabled")
+        print("PASS interrupted PiP, direct system resume, stream and speed recovery, next episode and disabled autoplay")
 
         app.autoNext = true
         app.preloadNext = true

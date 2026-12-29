@@ -490,6 +490,14 @@ final class PlayerSession: ObservableObject {
               !preparing, error == nil, !finished else { return }
         let playing = qp.timeControlStatus == .playing
         let waiting = qp.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        // PiP's Play button can start AVPlayer directly after an audio interruption.
+        // Restore the stream and the intent used by both queued and ordinary handoffs.
+        // Read the live rate: a delayed status callback must never undo a pause.
+        if pictureInPicture, !desiredAutoPlay, qp.rate > 0, playing || waiting,
+           !initialSeekPending, !scrubbing, !resumeAfterGesture {
+            resumePlaybackIntent()
+            applyPlaybackRate()
+        }
         if playing != isPlaying { isPlaying = playing }
         if waiting != buffering { buffering = waiting }
         if !playing { endHold() }
@@ -625,11 +633,17 @@ final class PlayerSession: ObservableObject {
         }
     }
 
+    private func resumePlaybackIntent() {
+        endMessage = nil
+        desiredAutoPlay = true
+        currentStream?.resume()
+    }
+
     func toggle() {
         if error != nil { retry() }
         else if finished { load(index: index, startAt: 0, autoPlay: true, seamless: true) }
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
-        else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: playbackRate) }
+        else { endHold(); resumePlaybackIntent(); player?.playImmediately(atRate: playbackRate) }
     }
     func pause() {
         cancelAutomaticRetry()
