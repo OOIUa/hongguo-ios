@@ -132,6 +132,7 @@ extension View {
 struct DetailView: View {
     let drama: Drama
     var resume: LibraryEntry? = nil
+    var fromRanking = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
@@ -153,6 +154,10 @@ struct DetailView: View {
     @State private var showPosterPreview = false
     @StateObject private var reviews = SeriesReviewsModel()
 
+    private var reviewRating: Double? {
+        SeriesMetricFormat.displayRating(for: drama, detail: detail, fromRanking: fromRanking)
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let wide = geometry.size.width >= 640 || (geometry.size.width >= 600 && geometry.size.width > geometry.size.height)
@@ -169,7 +174,7 @@ struct DetailView: View {
                 if showReviews {
                     Color.black.opacity(0.28).ignoresSafeArea().onTapGesture { showReviews = false }
                         .accessibilityHidden(true)
-                    SeriesReviewsPanel(reviews: reviews, title: drama.title, close: { showReviews = false })
+                    SeriesReviewsPanel(reviews: reviews, title: drama.title, rating: reviewRating, close: { showReviews = false })
                         .frame(width: wide ? min(430, geometry.size.width * 0.55) : geometry.size.width,
                                height: wide ? geometry.size.height : geometry.size.height * 0.8)
                         .background(model.appearance.background, in: RoundedRectangle(cornerRadius: 18))
@@ -298,7 +303,7 @@ struct DetailView: View {
                     SeriesReviewStats(
                         detail: detail,
                         reviewCount: reviews.total,
-                        averageScore: reviews.averageScore ?? current.score ?? drama.score,
+                        rating: reviewRating,
                         onReviews: { showReviews = true }
                     )
                 }

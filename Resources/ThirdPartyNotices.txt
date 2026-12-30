@@ -126,6 +126,11 @@ https://github.com/Amor5207/lvguo-core/commit/98e13a601012d70a87ef0aaf409e4c25f7
 https://github.com/jackotom/hongguo-drama/blob/v9.9.2/src/native/app-source.js#L282-L300
 https://github.com/jackotom/hongguo-drama/blob/v9.9.2/src/native/app-race-source.js#L341-L366
 
+## iOS 整剧剧评
+
+红果官网整剧剧评的请求参数和分页字段参考 Amor5207/lvguo-core 1e6a8c4a（GPL-3.0）。iOS 端使用本项目的网络组件匿名读取剧评。
+https://github.com/Amor5207/lvguo-core/blob/1e6a8c4a619482305b40068b88f8f59debc98d50/core/src/upstream/content.rs#L2015-L2103
+
 ## iOS 本集评论
 
 普通分集评论的读取、文本发布和回执字段参考 Amor5207/lvguo-core faa878c3（GPL-3.0），游标与分集匹配规则参考 tsukiyo-zero/hongguoTV（GPL-3.0-only）。iOS 端沿用本项目的账号会话和本机签名。发表请求只发送一次，并通过服务器回执确认结果。

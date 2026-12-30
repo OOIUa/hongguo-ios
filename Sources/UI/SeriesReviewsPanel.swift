@@ -5,7 +5,6 @@ import SwiftUI
 final class SeriesReviewsModel: ObservableObject {
     @Published private(set) var reviews: [SeriesReview] = []
     @Published private(set) var total: Int?
-    @Published private(set) var averageScore: Double?
     @Published private(set) var nextOffset: Int? = 0
     @Published private(set) var loading = false
     @Published private(set) var error: String?
@@ -18,7 +17,6 @@ final class SeriesReviewsModel: ObservableObject {
             requestID = UUID()
             reviews = []
             total = nil
-            averageScore = nil
             nextOffset = 0
             loading = false
             error = nil
@@ -39,8 +37,7 @@ final class SeriesReviewsModel: ObservableObject {
             guard requestID == ticket else { return }
             let known = Set(reviews.map(\.id))
             reviews += page.reviews.filter { !known.contains($0.id) }
-            total = page.total ?? total
-            averageScore = page.averageScore ?? averageScore
+            total = total ?? page.total
             nextOffset = page.nextOffset
         } catch {
             if !Task.isCancelled, requestID == ticket { self.error = friendlyError(error) }
@@ -51,6 +48,7 @@ final class SeriesReviewsModel: ObservableObject {
 struct SeriesReviewsPanel: View {
     @ObservedObject var reviews: SeriesReviewsModel
     let title: String
+    let rating: Double?
     let close: () -> Void
     @EnvironmentObject private var model: AppModel
     @State private var request: Task<Void, Never>?
@@ -66,9 +64,9 @@ struct SeriesReviewsPanel: View {
                 Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44) }
                     .accessibilityLabel("关闭剧评")
             }
-            if reviews.total != nil || reviews.averageScore != nil {
+            if reviews.total != nil || rating != nil {
                 HStack {
-                    if let score = reviews.averageScore { Label("\(score.formatted(.number.precision(.fractionLength(0...1)))) 分", systemImage: "star.fill") }
+                    if let score = rating { Label("\(score.formatted(.number.precision(.fractionLength(0...1)))) 分", systemImage: "star.fill") }
                     if let total = reviews.total { Text("共 \(total) 条") }
                 }.font(.subheadline).foregroundStyle(model.appearance.accent).padding(.bottom, 8)
             }
@@ -114,7 +112,7 @@ struct SeriesReviewsPanel: View {
 struct SeriesReviewStats: View {
     let detail: DramaDetail?
     let reviewCount: Int?
-    let averageScore: Double?
+    let rating: Double?
     let onReviews: () -> Void
     @EnvironmentObject private var model: AppModel
 
@@ -130,7 +128,7 @@ struct SeriesReviewStats: View {
 
     private var reviewLabel: String {
         let count = reviewCount.map { "\($0) 条剧评" } ?? "剧评"
-        guard let score = averageScore, score > 0, score <= 10 else { return count }
+        guard let score = rating else { return count }
         return "\(score.formatted(.number.precision(.fractionLength(0...1)))) 分 · \(count)"
     }
 
@@ -166,26 +164,29 @@ struct SeriesReviewStats: View {
             }
 
             Button(action: onReviews) {
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "text.bubble.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(model.appearance.accent)
-                        Text(reviewLabel)
-                            .font(.caption.bold())
-                            .foregroundStyle(model.appearance.accent)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
+                let label = Text(reviewLabel).font(.caption.bold())
+                let chevron = Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "text.bubble.fill").font(.system(size: 12, weight: .semibold))
+                            label
+                        }
+                        Spacer(minLength: 4)
+                        HStack(spacing: 2) {
+                            Text("查看").font(.caption2.weight(.semibold))
+                            chevron
+                        }
                     }
-                    Spacer(minLength: 4)
-                    HStack(spacing: 2) {
-                        Text("查看")
-                            .font(.caption2.weight(.semibold))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
+                    HStack(spacing: 4) {
+                        label
+                        Spacer(minLength: 0)
+                        chevron
                     }
-                    .foregroundStyle(model.appearance.accent)
+                    label.minimumScaleFactor(0.72).allowsTightening(true)
                 }
+                .lineLimit(1)
+                .foregroundStyle(model.appearance.accent)
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, minHeight: 36)
                 .background(model.appearance.soft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -196,6 +197,7 @@ struct SeriesReviewStats: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("查看剧评，\(reviewLabel)")
             .accessibilityIdentifier("detail.reviews")
         }
     }

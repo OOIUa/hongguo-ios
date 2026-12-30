@@ -74,23 +74,78 @@ private func checkCommunityCatalog() throws {
     let refusal = try? CommunityCatalog.actorPage(["code": 403, "data": [:]], board: .drama, cursor: nil)
     precondition(refusal == nil)
 
-    let seriesID = "7111111"
-    let review: [String: Any] = ["comment_id": "101", "group_id": seriesID, "text": #"[{"text":"好"},{"content":"看"}]"#,
-                                 "score": 8.5, "digg_count": 2, "create_timestamp": 1_700_000_000_000]
+    try checkSeriesReviews()
+    print("PASS catalog: actor boards, rank cursors, public series reviews, scores, pagination and service errors")
+}
+
+private func checkSeriesReviews() throws {
+    let seriesID = "7719494300257504318"
+    let request = try CommunityCatalog.reviewRequest(seriesID: seriesID, offset: 20)
+    let expected = "https://hongguoduanju.com/api/pc/comments?series_id=\(seriesID)&group_id=\(seriesID)&scope=series&offset=20&count=20"
+    precondition(request.url?.absoluteString == expected && request.httpMethod == "GET")
+    precondition(request.value(forHTTPHeaderField: "User-Agent") == WebsiteCatalog.userAgent)
+    precondition(request.value(forHTTPHeaderField: "Referer") == WebsiteCatalog.base + "/")
+    precondition(request.value(forHTTPHeaderField: "Accept") == "application/json")
+    precondition(!request.httpShouldHandleCookies && request.value(forHTTPHeaderField: "Cookie") == nil)
+    precondition((try? CommunityCatalog.reviewRequest(seriesID: "bad", offset: 0)) == nil)
+    precondition((try? CommunityCatalog.reviewRequest(seriesID: seriesID, offset: -1)) == nil)
+
+    let review: [String: Any] = ["id": "7777777777777777777", "content": " 好看 ", "user_name": "林夏",
+                                 "rating": 9, "digg_count": "2", "create_time": "1700000000"]
     var other = review
-    other["comment_id"] = "102"
+    other["id"] = "7777777777777777778"
     other["group_id"] = "7222222"
-    var hidden = review
-    hidden["status"] = 2
-    let data: [String: Any] = ["comment": [review, review, other, hidden], "comment_cnt": "24",
-                               "book_info": ["score": "9.3"], "has_more": true, "next_offset": 20]
-    let page = try CommunityCatalog.reviewPage(["code": 0, "data": data], seriesID: seriesID, offset: 0)
-    precondition(page.reviews.count == 1 && page.reviews[0].text == "好看" && page.reviews[0].likes == 2)
-    precondition(page.reviews[0].date?.timeIntervalSince1970 == 1_700_000_000 && page.reviews[0].score == 8.5)
-    precondition(page.total == 24 && page.averageScore == 9.3 && page.nextOffset == 20)
-    let stale = try CommunityCatalog.reviewPage(["code": 0, "data": data], seriesID: seriesID, offset: 20)
+    let imageOnly = ["id": "123103", "content": "  "]
+    let data: [String: Any] = ["items": [review, review, other, imageOnly], "total_count": "1479",
+                               "rating_count": "5061", "comment_cnt": "266", "book_info": ["score": "8.2"],
+                               "has_more": true, "next_offset": 20]
+    func page(_ payload: [String: Any], offset: Int = 0) throws -> SeriesReviewPage {
+        try CommunityCatalog.reviewPage(["isSuccess": true, "data": payload], seriesID: seriesID, offset: offset)
+    }
+    let first = try page(data)
+    precondition(first.reviews.count == 1 && first.total == 1479 && first.nextOffset == 20)
+    let item = first.reviews[0]
+    precondition(item.id == "7777777777777777777" && item.author == "林夏" && item.text == "好看" && item.likes == 2)
+    precondition(item.date?.timeIntervalSince1970 == 1_700_000_000 && item.score == 9)
+    let noRating = try page(["items": [["id": "123104", "content": "不错"]], "rating_count": "1234", "has_more": false])
+    precondition(noRating.total == nil && noRating.reviews.count == 1 && noRating.reviews[0].score == nil)
+    let empty = try page(["total_count": 0, "has_more": false, "items": []])
+    precondition(empty.total == 0 && empty.nextOffset == nil && empty.reviews.isEmpty)
+    let filtered = try page(["items": [imageOnly, imageOnly], "has_more": true], offset: 20)
+    precondition(filtered.reviews.isEmpty && filtered.nextOffset == 22)
+    let nullCursor = try page(["items": [review, review], "has_more": true, "next_offset": NSNull()], offset: 20)
+    precondition(nullCursor.reviews.count == 1 && nullCursor.nextOffset == 22)
+    let stale = try page(data, offset: 20)
     precondition(stale.nextOffset == nil)
-    let malformed = try? CommunityCatalog.reviewPage(["code": 0, "data": [:]], seriesID: seriesID, offset: 0)
-    precondition(malformed == nil)
-    print("PASS catalog: actor boards, rank cursors, reviews, scores, pagination and service errors")
+    let invalid = try page(["items": [review], "total_count": false, "has_more": true, "next_offset": "oops"])
+    precondition(invalid.total == nil && invalid.nextOffset == nil)
+    let oversized = try page(["items": [review], "total_count": "-1", "has_more": true, "next_offset": 1_000_001])
+    precondition(oversized.total == nil && oversized.nextOffset == nil)
+    precondition((try? page(["items": [review], "series_id": "7222222", "has_more": false])) == nil)
+    precondition((try? page(["items": [review], "scope": "episode", "has_more": false])) == nil)
+    precondition((try? page(["items": "not a list", "total_count": 0, "has_more": false])) == nil)
+    precondition((try? page(["comment_cnt": "266", "comment": [review], "has_more": false])) == nil)
+    precondition((try? CommunityCatalog.reviewPage(["isSuccess": false, "data": data], seriesID: seriesID, offset: 0)) == nil)
+
+    precondition((try? page(["items": [review]])) == nil)
+    precondition((try? page(["items": Array(repeating: review, count: 51), "has_more": true])) == nil)
+    for badFlag: Any in [NSNumber(value: 1), NSNumber(value: 0), "true", NSNull()] {
+        precondition((try? CommunityCatalog.reviewPage(["isSuccess": badFlag, "data": data], seriesID: seriesID, offset: 0)) == nil)
+        precondition((try? page(["items": [review], "has_more": badFlag])) == nil)
+    }
+
+    // The public series rating comes from the card or the same series' catalogue, never a user's rating.
+    let ranked = Drama(id: seriesID, title: "同名剧", coverURL: "", summary: "", episodeCount: 341, score: 9)
+    var unranked = ranked
+    unranked.score = nil
+    var catalogue = ranked
+    catalogue.score = 8.9
+    let detail = DramaDetail(drama: catalogue, episodes: [])
+    let otherDrama = Drama(id: "7222222", title: ranked.title, coverURL: "", summary: "", episodeCount: 341)
+    precondition(SeriesMetricFormat.displayRating(for: ranked, detail: nil, fromRanking: true) == 9)
+    precondition(SeriesMetricFormat.displayRating(for: ranked, detail: detail, fromRanking: true) == 9)
+    precondition(SeriesMetricFormat.displayRating(for: ranked, detail: detail, fromRanking: false) == 8.9)
+    precondition(SeriesMetricFormat.displayRating(for: unranked, detail: detail, fromRanking: true) == 8.9)
+    precondition(SeriesMetricFormat.displayRating(for: unranked, detail: nil, fromRanking: false) == nil)
+    precondition(SeriesMetricFormat.displayRating(for: otherDrama, detail: detail, fromRanking: false) == nil)
 }

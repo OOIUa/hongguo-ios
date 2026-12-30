@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Read-only catalog formats from hongguo-android v0.8.2, ActorRankCatalog and SeriesReviewPages.
+// Actor boards from hongguo-android v0.8.2. Public series review protocol documented
+// in Amor5207/lvguo-core content.rs at 1e6a8c4a and checked against the website.
 import Foundation
+import CoreFoundation
 
 enum ActorBoard: String, CaseIterable, Identifiable {
     case drama = "ranklist_series_actor"
@@ -41,7 +43,6 @@ struct SeriesReview: Identifiable, Sendable {
 struct SeriesReviewPage: Sendable {
     let reviews: [SeriesReview]
     let total: Int?
-    let averageScore: Double?
     let nextOffset: Int?
 }
 
@@ -64,32 +65,49 @@ enum CommunityCatalog {
             "background_selected_items": "", "panel_selected_items": "", "filter_ids": "",
             "unlimited_selector_change_type": "0"
         ]
-        let result = try await get("/reading/bookapi/bookmall/cell/change/v", query: query)
+        var address = URLComponents(string: "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/bookmall/cell/change/v")
+        address?.queryItems = [URLQueryItem(name: "aid", value: "8662")] + query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = address?.url else { throw HGError.message("内容地址无效") }
+        var request = URLRequest(url: url)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let result = try await get(request)
         return try actorPage(result, board: board, cursor: cursor)
     }
 
     static func reviews(seriesID: String, offset: Int) async throws -> SeriesReviewPage {
-        guard ProtocolJSON.identifier(seriesID) == seriesID, seriesID.count >= 6, (0...1_000_000).contains(offset) else {
-            throw HGError.message("剧评分页信息无效")
-        }
-        let result = try await get("/reading/ugc/novel_comment/book/v1/", query: [
-            "book_id": seriesID, "group_id": seriesID, "offset": String(offset), "count": "20", "sort": "1"
-        ])
+        let request = try reviewRequest(seriesID: seriesID, offset: offset)
+        let result = try await get(request)
         return try reviewPage(result, seriesID: seriesID, offset: offset)
     }
 
-    private static func get(_ path: String, query: [String: String]) async throws -> [String: Any] {
-        var address = URLComponents()
-        address.scheme = "https"
-        address.host = "api5-normal-sinfonlinea.fqnovel.com"
-        address.path = path
-        address.queryItems = [URLQueryItem(name: "aid", value: "8662")] + query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = address.url else { throw HGError.message("内容地址无效") }
+    private static func validateReviewPage(seriesID: String, offset: Int) throws {
+        guard ProtocolJSON.identifier(seriesID) == seriesID, seriesID.count >= 6, (0...1_000_000).contains(offset) else {
+            throw HGError.message("剧评分页信息无效")
+        }
+    }
+
+    static func reviewRequest(seriesID: String, offset: Int) throws -> URLRequest {
+        try validateReviewPage(seriesID: seriesID, offset: offset)
+        // The website distinguishes whole-series reviews from episode discussions by scope and group.
+        var address = URLComponents(string: WebsiteCatalog.base + "/api/pc/comments")
+        address?.queryItems = [
+            URLQueryItem(name: "series_id", value: seriesID), URLQueryItem(name: "group_id", value: seriesID),
+            URLQueryItem(name: "scope", value: "series"), URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(name: "count", value: "20")
+        ]
+        guard let url = address?.url else { throw HGError.message("剧评地址无效") }
         var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        request.setValue(WebsiteCatalog.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(WebsiteCatalog.base + "/", forHTTPHeaderField: "Referer")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    private static func get(_ request: URLRequest) async throws -> [String: Any] {
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 200 else {
+        guard let http = response as? HTTPURLResponse, http.url == request.url, http.statusCode == 200 else {
             throw HGError.message("平台暂未提供这项内容，请稍后重试")
         }
         let limit = 2 * 1024 * 1024
@@ -154,55 +172,61 @@ enum CommunityCatalog {
     }
 
     static func reviewPage(_ root: [String: Any], seriesID: String, offset: Int) throws -> SeriesReviewPage {
-        let data = try payload(root)
-        let total = Int(ProtocolJSON.text(data["comment_cnt"])).flatMap { $0 >= 0 ? $0 : nil }
-        let book = ProtocolJSON.dictionary(data["book_info"])
-        if let bookID = ProtocolJSON.identifier(book["book_id"]), bookID != seriesID { throw HGError.message("平台返回了其他剧集的剧评") }
-        let rows: [[String: Any]]
-        if let comments = data["comment"] as? [[String: Any]] { rows = comments }
-        else if total == 0, !ProtocolJSON.bool(data["has_more"]) { rows = [] }
+        try validateReviewPage(seriesID: seriesID, offset: offset)
+        guard jsonBoolean(root["isSuccess"]) == true, let data = root["data"] as? [String: Any] else {
+            throw HGError.message("平台暂未提供剧评，请稍后重试")
+        }
+        func matchesSeries(_ object: [String: Any]) -> Bool {
+            if let scope = object["scope"], !(scope is NSNull), ProtocolJSON.text(scope) != "series" { return false }
+            for key in ["series_id", "group_id"] {
+                if let id = object[key], !(id is NSNull), ProtocolJSON.identifier(id) != seriesID { return false }
+            }
+            return true
+        }
+        guard matchesSeries(root), matchesSeries(data) else { throw HGError.message("平台返回了其他剧集的剧评") }
+
+        let total = nonnegativeInteger(data["total_count"])
+        guard let more = jsonBoolean(data["has_more"]) else { throw HGError.message("剧评分页状态无效") }
+        let rows: [Any]
+        if let items = data["items"] as? [Any] { rows = items }
+        else if total == 0, !more, data["items"] == nil || data["items"] is NSNull { rows = [] }
         else { throw HGError.message("剧评格式已变化") }
+        guard rows.count <= 50 else { throw HGError.message("剧评列表超出单页上限") }
         var seen = Set<String>()
-        let reviews = rows.compactMap { row -> SeriesReview? in
-            if let status = row["status"], ProtocolJSON.text(status) != "1" { return nil }
-            let group = ProtocolJSON.text(row["group_id"])
-            guard group.isEmpty || group == seriesID else { return nil }
-            let id = ProtocolJSON.text(row["comment_id"])
-            let text = ["text", "content", "comment_text", "comment_content"].lazy.map { richText(row[$0]) }.first { !$0.isEmpty } ?? ""
-            guard !id.isEmpty, id.count <= 120, !text.isEmpty, seen.insert(id).inserted else { return nil }
-            let author = ProtocolJSON.text(ProtocolJSON.dictionary(row["user_info"])["user_name"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let timestamp = ProtocolJSON.integer(row["create_timestamp"])
+        let reviews = rows.compactMap { item -> SeriesReview? in
+            guard let row = item as? [String: Any], matchesSeries(row),
+                  let id = ProtocolJSON.identifier(row["id"]), id.count >= 6,
+                  let content = row["content"] as? String else { return nil }
+            let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(id).inserted else { return nil }
+            let author = ((row["user_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let timestamp = nonnegativeInteger(row["create_time"]) ?? 0
             return SeriesReview(id: id, author: author.isEmpty ? "红果用户" : String(author.prefix(60)), text: String(text.prefix(2000)),
                                 date: timestamp > 0 ? Date(timeIntervalSince1970: Double(timestamp > 10_000_000_000 ? timestamp / 1000 : timestamp)) : nil,
-                                score: score(row["score"]), likes: max(0, ProtocolJSON.integer(row["digg_count"])))
+                                score: score(row["rating"]), likes: nonnegativeInteger(row["digg_count"]) ?? 0)
         }
-        let next = data["next_offset"].map { ProtocolJSON.integer($0) } ?? offset + rows.count
-        // A page may contain only moderated or image-only reviews. Keep its valid continuation available.
-        let hasMore = ProtocolJSON.bool(data["has_more"]) && !rows.isEmpty && next > offset && next <= 1_000_000
-        return SeriesReviewPage(reviews: reviews, total: total, averageScore: score(book["score"]), nextOffset: hasMore ? next : nil)
+        // Filtered and duplicate rows still occupy positions in the upstream page.
+        let cursor = data["next_offset"]
+        let next = cursor == nil || cursor is NSNull ? offset + rows.count : nonnegativeInteger(cursor)
+        let nextOffset = next.flatMap { more && !rows.isEmpty && $0 > offset && $0 <= 1_000_000 ? $0 : nil }
+        return SeriesReviewPage(reviews: reviews, total: total, nextOffset: nextOffset)
     }
 
-    private static func score(_ input: Any?) -> Double? {
-        guard let value = Double(ProtocolJSON.text(input)), value > 0, value <= 10 else { return nil }
+    // NSNumber values 0 and 1 also bridge to Bool. Paging flags must be JSON booleans.
+    private static func jsonBoolean(_ input: Any?) -> Bool? {
+        guard let number = input as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    private static func nonnegativeInteger(_ input: Any?) -> Int? {
+        guard jsonBoolean(input) == nil else { return nil }
+        guard let value = Int(ProtocolJSON.text(input)), value >= 0 else { return nil }
         return value
     }
 
-    private static func richText(_ value: Any?, depth: Int = 0) -> String {
-        guard depth < 12 else { return "" }
-        if let string = value as? String {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[{")), let object = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
-                return richText(object, depth: depth + 1)
-            }
-            return trimmed
-        }
-        if let parts = value as? [Any] { return parts.map { richText($0, depth: depth + 1) }.joined() }
-        if let object = value as? [String: Any] {
-            for key in ["text", "content", "description"] {
-                let result = richText(object[key], depth: depth + 1)
-                if !result.isEmpty { return result }
-            }
-        }
-        return ""
+    private static func score(_ input: Any?) -> Double? {
+        guard jsonBoolean(input) == nil else { return nil }
+        guard let value = Double(ProtocolJSON.text(input)), (1...10).contains(value) else { return nil }
+        return value
     }
 }

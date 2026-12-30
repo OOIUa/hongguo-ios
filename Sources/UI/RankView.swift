@@ -120,14 +120,14 @@ private struct DramaRankList: View {
                 if entries.count >= 3 {
                     dramaPodium(Array(entries.prefix(3)))
                     ForEach(entries.dropFirst(3)) { entry in
-                        NavigationLink { DetailView(drama: entry.drama) } label: { row(entry) }
+                        NavigationLink { DetailView(drama: entry.drama, fromRanking: true) } label: { row(entry) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("rank.series.\(entry.id)")
                             .onAppear { if entry.id == entries.last?.id { loadMore() } }
                     }
                 } else {
                     ForEach(entries) { entry in
-                        NavigationLink { DetailView(drama: entry.drama) } label: { row(entry) }
+                        NavigationLink { DetailView(drama: entry.drama, fromRanking: true) } label: { row(entry) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("rank.series.\(entry.id)")
                             .onAppear { if entry.id == entries.last?.id { loadMore() } }
@@ -155,7 +155,7 @@ private struct DramaRankList: View {
                 let entry = slot.value
                 let isFirst = slot.rank == 1
                 let medal = EditorialPalette.rankMedalColor(slot.rank, dark: model.appearance.dark)
-                NavigationLink { DetailView(drama: entry.drama) } label: {
+                NavigationLink { DetailView(drama: entry.drama, fromRanking: true) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         PosterView(drama: entry.drama)
                             .overlay(alignment: .bottom) {

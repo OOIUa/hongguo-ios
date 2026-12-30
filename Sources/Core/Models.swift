@@ -143,6 +143,14 @@ enum SeriesMetricFormat {
         return value
     }
 
+    /// Keep the visible ranking score. Saved library cards may predate the current catalogue.
+    static func displayRating(for card: Drama, detail: DramaDetail?, fromRanking: Bool) -> Double? {
+        let cardScore = card.score.flatMap { $0 > 0 && $0 <= 10 ? $0 : nil }
+        guard let drama = detail?.drama, drama.id == card.id,
+              let score = drama.score, score > 0, score <= 10 else { return cardScore }
+        return fromRanking ? (cardScore ?? score) : score
+    }
+
     /// Detail-page counters: `8480 万`, `59 万`, `1 亿`; returns empty string for non-positive values.
     static func compactWan(_ value: Int64) -> String {
         guard value > 0 else { return "" }
