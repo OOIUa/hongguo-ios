@@ -34,7 +34,7 @@
 
 ### 手动下载
 
-[v0.2.3-beta.3](https://github.com/OOIUa/hongguo-ios/releases/tag/v0.2.3-beta.3) 为最新测试版，支持 iPad 原生布局、收藏夹同步、视频默认静音和与其他应用同时播放。全能签订阅中可按版本选择，默认应用内更新仍指向正式版。
+[v0.2.3-beta.4](https://github.com/OOIUa/hongguo-ios/releases/tag/v0.2.3-beta.4) 为最新测试版，支持单剧追更同步、已看分集标记和缓冲进度显示，修复详情页评分跳变及剧评数量偏少的问题。全能签订阅中可按版本选择，默认应用内更新仍指向正式版。
 
 在 [GitHub Releases](https://github.com/OOIUa/hongguo-ios/releases/latest) 下载 `Hongguo-iOS-<版本>-unsigned.ipa`，同页附有 SHA-256 校验文件和对应源码。
 
