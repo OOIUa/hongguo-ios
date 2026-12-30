@@ -6,6 +6,23 @@
   "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.2/distribution/icon.png",
   "apps": [
     {
+      "name": "有个果（测试版 v0.2.3-beta.4）",
+      "type": "1",
+      "bundleIdentifier": "com.ooiua.hongguo.ios",
+      "version": "0.2.3-beta.4",
+      "build": 47,
+      "minimumOSVersion": "16.0",
+      "versionDate": "2026-12-30T13:07:13Z",
+      "versionDescription": "测试版 v0.2.3-beta.4，供手动安装验证。\n支持单剧追更同步到红果账号，选集面板会标记看过的分集。\n优化播放器底栏和弹幕分布，统一横竖屏进度条颜色，增加缓冲进度显示。\n修复榜单和详情页评分不一致、剧评数量偏少及续播时部分弹幕缺失的问题。\n修复画中画中断后下一集卡在开头、观看进度重复上报和账号读取异常的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "lock": "0",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.2.3-beta.4/Hongguo-iOS-0.2.3-beta.4-unsigned.ipa",
+      "isLanZouCloud": "0",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.2.3-beta.4/distribution/icon.png",
+      "tintColor": "E8463F",
+      "size": "5296634",
+      "sha256": "bdfbb590437827d1c5c5e62572a199866a85d0794a8c79bb0393c95fb990c13e"
+    },
+    {
       "name": "有个果（测试版 v0.2.3-beta.3）",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
