@@ -35,71 +35,89 @@ struct RoundedPlayIcon: View {
     }
 }
 
-/// Ultra-thin 2pt portrait progress bar that thickens to 4pt with a thumb while dragging.
-struct ThinPortraitSeekBar: View {
-    let value: Double
-    let duration: Double
-    let enabled: Bool
-    let onScrubChanged: (Double) -> Void
-    let onScrubEnded: (Double) -> Void
+extension Color {
+    static let playerControlAccent = Color(hex: 0xFF805F)
+}
 
-    @State private var dragging = false
+/// Both orientations use the same played, buffered and remaining layers.
+struct PlayerSeekBar: View {
+    @ObservedObject var session: PlayerSession
+    let landscape: Bool
 
-    private var fraction: Double {
-        guard duration > 0 else { return 0 }
-        return min(max(value / duration, 0), 1)
+    @Environment(\.scenePhase) private var scenePhase
+    @GestureState private var dragging = false
+    @State private var dragTicket: UUID?
+
+    private var enabled: Bool {
+        session.player != nil && session.duration > 0 && session.error == nil
+    }
+
+    private func fraction(_ time: Double) -> Double {
+        guard session.duration > 0, time.isFinite else { return 0 }
+        return min(max(time / session.duration, 0), 1)
     }
 
     var body: some View {
+        let played = fraction(session.scrubbing ? session.previewPosition : session.position)
+        let buffered = fraction(session.bufferedPosition)
+        let height: CGFloat = landscape ? (dragging ? 5 : 3) : (dragging ? 4 : 2)
+        let thumb: CGFloat = landscape ? (dragging ? 16 : 12) : (dragging ? 12 : 6)
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let fillWidth = width * fraction
-            let trackHeight: CGFloat = dragging ? 4 : 2
             ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.24))
-                    .frame(height: trackHeight)
-                Capsule()
-                    .fill(dragging ? Color(hex: 0xF08058) : Color.white.opacity(enabled ? 0.92 : 0.35))
-                    .frame(width: max(0, fillWidth), height: trackHeight)
-                if dragging {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 12, height: 12)
-                        .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
-                        .offset(x: min(max(0, fillWidth - 6), max(0, width - 12)))
+                Capsule().fill(.white.opacity(landscape ? 0.22 : 0.24)).frame(height: height)
+                Capsule().fill(.white.opacity(landscape ? 0.42 : 0.38))
+                    .frame(width: width * buffered, height: height)
+                Capsule().fill(Color.playerControlAccent)
+                    .frame(width: width * played, height: height)
+                if enabled {
+                    Circle().fill(.white).frame(width: thumb, height: thumb)
+                        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+                        .offset(x: width * played - thumb / 2)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        guard enabled, duration > 0 else { return }
-                        if !dragging { dragging = true }
-                        let ratio = min(max(Double(gesture.location.x / width), 0), 1)
-                        onScrubChanged(ratio * duration)
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($dragging) { _, active, _ in active = true }
+                .onChanged { gesture in
+                    guard enabled else { return }
+                    if dragTicket == nil {
+                        guard !session.scrubbing else { return }
+                        dragTicket = session.playID
+                        session.setSeeking(true)
                     }
-                    .onEnded { gesture in
-                        guard dragging else { return }
-                        let ratio = min(max(Double(gesture.location.x / width), 0), 1)
-                        dragging = false
-                        onScrubEnded(ratio * duration)
-                    }
-            )
-            .animation(.easeOut(duration: 0.14), value: dragging)
+                    guard dragTicket == session.playID else { return }
+                    session.previewPosition = min(max(gesture.location.x / width, 0), 1) * session.duration
+                }
+                .onEnded { gesture in
+                    defer { dragTicket = nil }
+                    guard dragTicket == session.playID, session.scrubbing, enabled else { return }
+                    session.previewPosition = min(max(gesture.location.x / width, 0), 1) * session.duration
+                    session.setSeeking(false)
+                })
         }
-        .frame(height: 24)
-        .accessibilityElement()
-        .accessibilityLabel("播放进度")
-        .accessibilityValue(duration > 0 ? "\(Int(fraction * 100))%" : "0%")
-        .accessibilityAdjustableAction { direction in
-            guard enabled, duration > 0 else { return }
-            let step = max(5, duration * 0.05)
-            let next = direction == .increment ? min(duration, value + step) : max(0, value - step)
-            onScrubChanged(next)
-            onScrubEnded(next)
+        .frame(height: landscape ? 48 : 28)
+        .padding(.horizontal, landscape ? 8 : 6)
+        .onChange(of: dragging) { if !$0 { cancelDrag() } }
+        .onChange(of: enabled) { if !$0 { cancelDrag() } }
+        .onChange(of: scenePhase) { if $0 != .active { cancelDrag() } }
+        .onDisappear(perform: cancelDrag)
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { played }, set: { target in
+                guard enabled, !session.scrubbing else { return }
+                session.previewPosition = target * session.duration
+                session.setSeeking(false)
+            }))
+            .accessibilityLabel("播放进度")
         }
+        .disabled(!enabled)
+    }
+
+    private func cancelDrag() {
+        defer { dragTicket = nil }
+        guard dragTicket == session.playID else { return }
+        session.endDragSeek(from: session.position, commit: false)
     }
 }
 

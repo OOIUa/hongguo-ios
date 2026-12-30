@@ -245,7 +245,21 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(player.isMuted && !sound.isMuted && !PlaybackSound(defaults: defaults).defaultMuted)
     }
 
+    static func verifyBufferedPosition() {
+        func range(_ start: Int64, _ length: Int64) -> NSValue {
+            NSValue(timeRange: CMTimeRange(start: CMTime(value: start, timescale: 1),
+                                           duration: CMTime(value: length, timescale: 1)))
+        }
+        let ranges = [range(0, 5), range(12, 7)]
+        precondition(PlayerSession.bufferedPosition(at: 0, ranges: []) == 0)
+        precondition(PlayerSession.bufferedPosition(at: 3, ranges: ranges) == 5)
+        precondition(PlayerSession.bufferedPosition(at: 6, ranges: ranges) == 0)
+        precondition(PlayerSession.bufferedPosition(at: 12, ranges: ranges) == 19)
+        precondition(PlayerSession.bufferedPosition(at: 19, ranges: ranges) == 0)
+    }
+
     static func main() async throws {
+        verifyBufferedPosition()
         verifyAspectModes()
         verifyPlaybackSound()
         print("PASS startup mute, temporary sound, volume changes, output route and foreground checks")

@@ -336,6 +336,42 @@ final class HongguoQATests: XCTestCase {
         capture("tablet-detail-portrait")
     }
 
+    private func checkPortraitPlayerBar(_ app: XCUIApplication) {
+        let title = app.buttons["player.dramaTitle"].frame
+        let seek = app.sliders["播放进度"].frame
+        let episodes = app.buttons["player.episodes"].frame
+        let danmaku = app.buttons["player.danmaku"].frame
+        let speed = app.buttons["player.speed"].frame
+        XCTAssertLessThanOrEqual(title.maxY, seek.minY + 1)
+        XCTAssertLessThanOrEqual(seek.maxY, episodes.minY + 1)
+        XCTAssertEqual(speed.width, danmaku.width, accuracy: 1)
+        XCTAssertEqual(speed.height, danmaku.height, accuracy: 1)
+        XCTAssertEqual(speed.midY, danmaku.midY, accuracy: 1)
+        XCTAssertEqual(speed.height, 48, accuracy: 1)
+        XCTAssertEqual(speed.width, min(64, max(48, (app.frame.width - 32) / 4)), accuracy: 1)
+        XCTAssertEqual(danmaku.minX - episodes.maxX, 8, accuracy: 1)
+        XCTAssertEqual(speed.minX - danmaku.maxX, 8, accuracy: 1)
+        XCTAssertLessThanOrEqual(speed.maxX - episodes.minX, 529)
+        XCTAssertEqual((episodes.minX + speed.maxX) / 2, app.frame.midX, accuracy: 1)
+    }
+
+    private func checkLandscapePlayerBar(_ app: XCUIApplication) {
+        let seek = app.sliders["播放进度"].frame
+        XCTAssertLessThan(app.buttons["player.episodes"].frame.maxY, seek.minY)
+        let actions = ["下一集", "player.danmaku", "player.danmakuSettings",
+                       "player.quality", "player.speed", "player.exitFullScreen"]
+        var edge = app.frame.minX
+        for name in actions {
+            let frame = app.buttons[name].frame
+            XCTAssertGreaterThanOrEqual(frame.minY, seek.maxY - 1, name)
+            XCTAssertGreaterThanOrEqual(frame.minX, edge - 1, name)
+            XCTAssertLessThanOrEqual(frame.maxX, app.frame.maxX + 1, name)
+            // The quality menu must not consume the spacer between the two control groups.
+            if name == "player.quality" { XCTAssertLessThanOrEqual(frame.width, 121) }
+            edge = frame.maxX
+        }
+    }
+
     func testPlayerTrailingPanels() {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -355,6 +391,7 @@ final class HongguoQATests: XCTestCase {
             XCTAssertTrue(dismissButton.waitForNonExistence(timeout: 5))
         }
         XCTAssertTrue(more.waitForExistence(timeout: 15))
+        checkPortraitPlayerBar(app)
         let title = app.buttons["player.dramaTitle"].label
         tap(more)
         if app.frame.width >= 640 {
@@ -377,6 +414,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(backdrop.exists)
         capture("player-more-landscape")
         tap(app.buttons["关闭更多设置"])
+        checkLandscapePlayerBar(app)
         tap(app.buttons["player.danmakuSettings"])
         checkRight(app.navigationBars["弹幕设置"])
         tapOutside(backdrop)

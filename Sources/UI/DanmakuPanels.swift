@@ -3,33 +3,6 @@
 // player's bottom bar and the upgraded two-tab settings sheet (style + blocklist).
 import SwiftUI
 
-/// 弹幕开关与设置的图标入口，尺寸贴在倍速左边，横竖屏一致。
-struct DanmakuControl: View {
-    let enabled: Bool
-    let onToggle: () -> Void
-    let onSettings: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onToggle) {
-                DanmakuGlyph(enabled: enabled, tint: enabled ? Color(hex: 0xF08058) : .white.opacity(0.6))
-                    .frame(width: 34, height: 44)
-                    .background(enabled ? Color(hex: 0xF08058).opacity(0.22) : .white.opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: 9))
-            }
-            .accessibilityLabel(enabled ? "关闭弹幕" : "开启弹幕")
-            .accessibilityIdentifier("player.danmaku")
-            Button(action: onSettings) {
-                DanmakuGlyph(enabled: true, tint: .white.opacity(0.82), settings: true)
-                    .frame(width: 34, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("弹幕设置")
-            .accessibilityIdentifier("player.danmakuSettings")
-        }.buttonStyle(.plain)
-    }
-}
-
 private enum DanmakuPanelTab: Hashable {
     case style
     case blocklist
@@ -627,25 +600,36 @@ private extension DanmakuSettings {
     }
 }
 
-/// 弹幕开关的「弹」字形图标（带/不带设置齿轮），与 Android 的 DanmakuGlyph 同一形状语义。
+/// Leave the lower-right corner open for the same status badge as the Android controls.
 struct DanmakuGlyph: View {
     let enabled: Bool
-    let tint: Color
     var settings = false
 
+    private var badge: String {
+        if settings { return "gearshape.fill" }
+        return enabled ? "checkmark.circle.fill" : "nosign"
+    }
+
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 5).strokeBorder(tint, lineWidth: enabled ? 2 : 1.4)
-                .background(RoundedRectangle(cornerRadius: 5).fill(enabled ? tint.opacity(0.16) : .clear))
-                .frame(width: 22, height: 20)
-            Text("弹").font(.system(size: 12, weight: .bold)).foregroundStyle(tint)
-            if settings {
-                Image(systemName: "gearshape.fill").font(.system(size: 8)).foregroundStyle(.white.opacity(0.85))
-                    .offset(x: 9, y: 9)
-            } else if enabled {
-                Image(systemName: "checkmark").font(.system(size: 7, weight: .bold)).foregroundStyle(.white)
-                    .offset(x: 8, y: 9)
-            }
+        let tint = enabled && !settings ? Color.playerControlAccent : .white
+        ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 3.5)
+                .strokeBorder(tint, lineWidth: 1.6)
+                .frame(width: 19, height: 17)
+                .overlay { Text("弹").font(.system(size: 11, weight: .bold)).foregroundStyle(tint) }
+                .mask {
+                    Rectangle().overlay(alignment: .bottomTrailing) {
+                        Circle().frame(width: 14, height: 14).offset(x: 5, y: 5).blendMode(.destinationOut)
+                    }.compositingGroup()
+                }
+                .offset(x: 1, y: 2)
+            Image(systemName: badge)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 12, height: 12)
+                .offset(x: 12, y: 11)
         }
+        .frame(width: 24, height: 24, alignment: .topLeading)
+        .accessibilityHidden(true)
     }
 }

@@ -40,6 +40,7 @@ struct PlayerScreen: View {
     /// 竖屏沉浸: hides top status bar in portrait (pinch-out to enter, pinch-in to exit); stays active across episode swipes.
     @State private var portraitImmersive: Bool
     @State private var landscape = false
+    @ScaledMetric(relativeTo: .subheadline) private var controlScale: CGFloat = 1
     @State private var orientationBeforeTouchLock: UIInterfaceOrientationMask?
     @State private var loadingAllowedFor: PlayerLoadingPhase?
     /// Where the progress was when a hold-then-drag began; set while that drag moves the progress.
@@ -237,7 +238,7 @@ struct PlayerScreen: View {
                 // The insets keep touches near the controls from reaching the picture; with the controls gone the whole screen responds.
                 Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 58 : 64)).allowsHitTesting(false)
                 videoGestures
-                Color.clear.frame(height: cleanScreen ? 0 : (landscape ? 112 : 118)).allowsHitTesting(false)
+                Color.clear.frame(height: cleanScreen ? 0 : (landscape ? 104 : 124)).allowsHitTesting(false)
             }.ignoresSafeArea(edges: cleanScreen ? .all : []).allowsHitTesting(!touchLocked).accessibilityHidden(touchLocked).zIndex(1)
             if let start = seekDragStart, session.duration > 0 {
                 SeekDragBadge(target: session.previewPosition, duration: session.duration, delta: session.previewPosition - start)
@@ -282,7 +283,11 @@ struct PlayerScreen: View {
                 }.ignoresSafeArea().zIndex(1.5).transition(.opacity)
             }
             LinearGradient(colors: [.black.opacity(0.52), .clear], startPoint: .top, endPoint: .bottom).frame(height: 128).frame(maxHeight: .infinity, alignment: .top).ignoresSafeArea().opacity(chromeHidden ? 0 : 1).allowsHitTesting(false)
-            LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom).frame(height: landscape ? min(geometry.size.height * 0.45, 280) : 220).frame(maxHeight: .infinity, alignment: .bottom).ignoresSafeArea().opacity(chromeHidden ? 0 : 1).allowsHitTesting(false)
+            LinearGradient(colors: landscape ? [.clear, .black.opacity(0.74)] : [.clear, .black.opacity(0.68), .black.opacity(0.94)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: landscape ? min(geometry.size.height * 0.45, 280) : 154 + geometry.safeAreaInsets.bottom)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .ignoresSafeArea().opacity(chromeHidden ? 0 : 1).allowsHitTesting(false)
             VStack(spacing: 0) {
                 chrome { topBar }
                     .padding(.horizontal, landscape ? 20 : 14)
@@ -308,8 +313,8 @@ struct PlayerScreen: View {
                 if let end = session.endMessage { chrome { Text(end).font(.caption).foregroundStyle(.white.opacity(0.82)).padding(.bottom, 10) } }
                 chrome {
                     if landscape {
-                        landscapeBottomBar(compact: geometry.size.height < 420)
-                            .padding(.horizontal, 20)
+                        landscapeBottomBar(width: geometry.size.width)
+                            .padding(.horizontal, 12)
                     } else {
                         portraitBottomBar
                     }
@@ -616,9 +621,9 @@ struct PlayerScreen: View {
             }
             // 弹幕在画面之上、手势层之下：开关和设置都不影响单击、双击与长按手势。
             // 带子从顶部开始（竖屏让出顶栏和底部控制，横屏保留窄顶距），底部信息区不受影响。
-            if model.danmaku.enabled, !surface.pipActive, session.duration > 0 {
+            if model.danmaku.enabled, !session.offlineOnly, !surface.pipActive, session.duration > 0 {
                 let headerPad: CGFloat = landscape ? 5 : max(80, playerInsets.top + 48)
-                let footerPad: CGFloat = landscape || commentsVisible ? 0 : max(116, playerInsets.bottom + 98)
+                let footerPad: CGFloat = landscape || commentsVisible ? 0 : playerInsets.bottom + 124
                 let usableHeight = max(0, height - headerPad - footerPad)
                 let band = usableHeight * CGFloat(DanmakuPrefs.coverageFraction(model.danmaku.coverage))
                 let slack = CGFloat(18 * DanmakuPrefs.fontScale(model.danmaku.font)) * 0.8
@@ -742,18 +747,12 @@ struct PlayerScreen: View {
             }
             .accessibilityLabel("关闭播放器")
 
-            Button(action: openDetail) {
-                HStack(spacing: 5) {
-                    Text(session.detail.drama.title).font(.headline).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.8))
-                }
+            Text("第 \(visibleEpisode.index) 集")
+                .font(.system(size: 16, weight: .semibold))
+                .lineLimit(1).minimumScaleFactor(0.75)
                 .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("\(session.detail.drama.title)，第 \(visibleEpisode.index) 集")
-            .accessibilityHint("打开短剧详情")
-            .accessibilityIdentifier("player.dramaTitle")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("player.episodeLabel")
 
             SleepTimerBadge(timer: session.sleepTimer) {
                 moreSubview = .timer
@@ -790,7 +789,7 @@ struct PlayerScreen: View {
     }
 
     private var landscapeTopBar: some View {
-        HStack(alignment: .center, spacing: 13) {
+        HStack(alignment: .center, spacing: 8) {
             Button { if manuallyFullScreen { exitFullScreen() } else { session.stop(); dismiss() } } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 40, height: 44).background(.black.opacity(0.18), in: Circle()) }.accessibilityLabel(manuallyFullScreen ? "退出全屏" : "关闭播放器")
             Button(action: openDetail) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -802,7 +801,15 @@ struct PlayerScreen: View {
             PlaybackSoundButton(identifier: "player.sound", hidden: chromeHidden) { symbol in
                 Image(systemName: symbol).font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            landscapeQuality
+            Button { showMenu(.episodes) } label: {
+                HStack(spacing: 3) {
+                    Text("选集").font(.subheadline.weight(.semibold))
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 48, minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("player.episodes")
             if surface.pipPossible {
                 Button { if surface.pipActive { surface.stopPictureInPicture() } else { surface.startPictureInPicture() } } label: { Image(systemName: surface.pipActive ? "pip.exit" : "pip.enter").font(.title3).frame(width: 40, height: 44) }.accessibilityLabel(surface.pipActive ? "退出小窗" : "小窗播放").accessibilityIdentifier("player.pip")
             }
@@ -820,35 +827,33 @@ struct PlayerScreen: View {
         }.buttonStyle(.plain)
     }
 
-    private var landscapeQuality: some View {
-        let label = Text(session.qualityLabel)
-            .font(.footnote.weight(.semibold))
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .padding(.horizontal, 10).frame(minHeight: 32)
-            .background(.black.opacity(0.24), in: Capsule())
-            .frame(minHeight: 44).contentShape(Rectangle())
-        return Group {
-            if session.offlineOnly {
-                label
-            } else {
-                Menu {
-                    if session.downloadedDefinition != nil {
-                        Section("切换到在线播放") {
-                            ForEach(PlaybackQuality.options, id: \.self) { quality in
-                                Button(PlaybackQuality.label(quality)) { session.setQuality(quality) }
-                            }
-                        }
-                    } else {
-                        Picker("清晰度", selection: Binding(get: { model.playbackQuality }, set: { session.setQuality($0) })) {
-                            ForEach(PlaybackQuality.options, id: \.self) { quality in
-                                Text(PlaybackQuality.label(quality)).tag(quality)
-                            }
-                        }
+    private func landscapeQuality(compact: Bool) -> some View {
+        let automatic = session.downloadedDefinition == nil && model.playbackQuality.isEmpty
+        return Menu {
+            if session.downloadedDefinition != nil {
+                Section("切换到在线播放") {
+                    ForEach(PlaybackQuality.options, id: \.self) { quality in
+                        Button(PlaybackQuality.label(quality)) { session.setQuality(quality) }
                     }
-                } label: { label }
+                }
+            } else {
+                Picker("清晰度", selection: Binding(get: { model.playbackQuality }, set: { session.setQuality($0) })) {
+                    ForEach(PlaybackQuality.options, id: \.self) { quality in
+                        Text(PlaybackQuality.label(quality)).tag(quality)
+                    }
+                }
             }
+        } label: {
+            HStack(spacing: 4) {
+                Text(automatic ? "清晰度" : session.qualityLabel)
+                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                Image(systemName: "chevron.up").font(.system(size: 11, weight: .semibold))
+            }
+            .frame(minHeight: 48).contentShape(Rectangle())
         }
+        .menuIndicator(.hidden)
+        .frame(width: session.downloadedDefinition == nil ? (compact ? 64 : 78) : (compact ? 98 : 120))
         .accessibilityLabel("清晰度")
         .accessibilityValue(session.qualityLabel)
         .accessibilityIdentifier("player.quality")
@@ -924,103 +929,136 @@ struct PlayerScreen: View {
         }.padding(25).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
     }
 
-    private var portraitBottomBar: some View {
-        let detail = session.detail
-        let count = detail.serializing == true ? detail.latestEpisodeIndex : max(detail.latestEpisodeIndex, detail.episodes.count)
-        let current = visibleEpisode.index
-        let enabled = model.danmaku.enabled
-        let accent = Color(hex: 0xF08058)
-        return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button { showMenu(.episodes) } label: {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "list.bullet.rectangle.fill").foregroundStyle(accent)
-                            Text("选集").fontWeight(.semibold)
-                            Text("\(current) / \(count)").foregroundStyle(.white.opacity(0.85))
-                            Spacer(minLength: 2)
-                            Image(systemName: "chevron.up").font(.caption.weight(.semibold))
-                        }
-                        Text("选集 \(current) / \(count)")
-                        Text("选集 \(current)").minimumScaleFactor(0.75)
-                    }
-                    .lineLimit(1)
-                    .padding(.horizontal, 13)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .playerCapsule().contentShape(Capsule())
-                }
-                .accessibilityLabel("选集，第 \(current) 集，\(detail.episodeCountLabel())")
-                .accessibilityIdentifier("player.episodes")
-
-                HStack(spacing: 0) {
-                    Button {
-                        var next = model.danmaku
-                        next.enabled.toggle()
-                        session.app.setDanmaku(next)
-                    } label: {
-                        DanmakuGlyph(enabled: enabled, tint: enabled ? accent : .white)
-                            .frame(width: 24, height: 24)
-                            .frame(width: 56, height: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(enabled ? "关闭弹幕" : "开启弹幕")
-                    .accessibilityIdentifier("player.danmaku")
-
-                    Rectangle().fill(.white.opacity(0.24)).frame(width: 1, height: 18)
-                    Button { speedsVisible = true } label: {
-                        Text(PlaybackSpeed.label(model.speed))
-                            .fontWeight(.semibold).monospacedDigit()
-                            .lineLimit(1)
-                            .padding(.horizontal, 12)
-                            .frame(minWidth: 58, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("播放倍速")
-                    .accessibilityValue(PlaybackSpeed.label(model.speed))
-                    .accessibilityIdentifier("player.speed")
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .playerCapsule()
-            }
-            .buttonStyle(.plain)
-            .font(.subheadline)
-            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-            .frame(maxWidth: 560)
-            ThinPortraitSeekBar(
-                value: session.scrubbing ? session.previewPosition : session.position,
-                duration: session.duration,
-                enabled: session.duration > 0 && session.error == nil,
-                onScrubChanged: { next in
-                    if !session.scrubbing { session.setSeeking(true) }
-                    session.previewPosition = next
-                },
-                onScrubEnded: { next in
-                    session.previewPosition = next
-                    if session.scrubbing { session.setSeeking(false) }
-                }
-            )
+    private var danmakuButton: some View {
+        Button {
+            var next = model.danmaku
+            next.enabled.toggle()
+            session.app.setDanmaku(next)
+        } label: {
+            DanmakuGlyph(enabled: model.danmaku.enabled)
         }
-        .padding(.horizontal, 16)
+        .accessibilityLabel(model.danmaku.enabled ? "关闭弹幕" : "开启弹幕")
+        .accessibilityIdentifier("player.danmaku")
     }
 
-    private func landscapeBottomBar(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 6 : 13) {
-            HStack(spacing: 10) {
-                Text(timeLabel(session.scrubbing ? session.previewPosition : session.position)).font(.caption.monospacedDigit()).frame(minWidth: 36)
-                Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position }, set: { session.previewPosition = $0 }), in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking).tint(Color(hex: 0xF08058)).disabled(session.duration <= 0).accessibilityLabel("播放进度")
-                Text(timeLabel(session.duration)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6)).frame(minWidth: 36)
-            }
-            HStack(spacing: 8) {
-                Button(action: session.previous) { Image(systemName: "backward.end.fill").frame(width: 38, height: 44).contentShape(Rectangle()) }.disabled(session.index == 0).accessibilityLabel("上一集")
-                Button(action: session.toggle) { Image(systemName: session.isPlaying ? "pause.fill" : "play.fill").frame(width: 38, height: 44).contentShape(Rectangle()) }.disabled(session.player == nil).accessibilityLabel(session.isPlaying ? "暂停" : "播放")
-                Button(action: session.next) { Image(systemName: "forward.end.fill").frame(width: 38, height: 44).contentShape(Rectangle()) }.disabled(session.index + 1 >= session.detail.episodes.count).accessibilityLabel("下一集")
-                Spacer(minLength: 0)
-                DanmakuControl(enabled: model.danmaku.enabled,
-                    onToggle: { var next = model.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
-                    onSettings: { showMenu(.danmaku) })
-                Button { speedsVisible = true } label: { Text(PlaybackSpeed.label(model.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(PlaybackSpeed.label(model.speed)).accessibilityIdentifier("player.speed")
-                Button { showMenu(.episodes) } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
-                Button(action: exitFullScreen) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
-            }.buttonStyle(.plain)
+    private var speedButton: some View {
+        let label = PlaybackSpeed.label(model.speed)
+        return Button { speedsVisible = true } label: {
+            Text(label).font(.subheadline.weight(.semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.6).padding(.horizontal, 3)
         }
+        .accessibilityLabel("播放倍速")
+        .accessibilityValue(label)
+        .accessibilityIdentifier("player.speed")
+    }
+
+    private func portraitEpisodePicker(width: CGFloat) -> some View {
+        let available = width / controlScale
+        let compact = available < 208
+        let count = session.detail.episodeCountLabel()
+        let label = compact ? count.replacingOccurrences(of: " ", with: "") : count
+        return Button { showMenu(.episodes) } label: {
+            HStack(spacing: 6) {
+                if !compact {
+                    Image(systemName: "list.bullet").foregroundStyle(Color.playerControlAccent)
+                }
+                Text(available < 106 ? "选集" : "选集 · \(label)")
+                    .font(.system(size: (compact ? 13 : 14) * controlScale, weight: .medium))
+                    .lineLimit(1).minimumScaleFactor(0.72)
+                Spacer(minLength: 0)
+                if available >= 156 || (available >= 70 && available < 106) {
+                    Image(systemName: "chevron.up").font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+            .padding(.horizontal, compact ? 8 : 12)
+        }
+        .accessibilityLabel("选集，第 \(visibleEpisode.index) 集，\(count)")
+        .accessibilityIdentifier("player.episodes")
+    }
+
+    private var portraitBottomBar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: openDetail) {
+                HStack(spacing: 5) {
+                    Text(session.detail.drama.title).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .shadow(color: .black.opacity(0.65), radius: 4)
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(session.detail.drama.title)，第 \(visibleEpisode.index) 集")
+            .accessibilityHint("打开短剧详情")
+            .accessibilityIdentifier("player.dramaTitle")
+            .padding(.leading, 16).padding(.trailing, 72)
+
+            PlayerSeekBar(session: session, landscape: false).padding(.horizontal, 10)
+            GeometryReader { geo in
+                let actionWidth = min(64, max(48, geo.size.width / 4))
+                let reserved = (actionWidth + 8) * (session.offlineOnly ? 1 : 2)
+                HStack(spacing: 8) {
+                    portraitEpisodePicker(width: geo.size.width - reserved)
+                    if !session.offlineOnly { danmakuButton.frame(width: actionWidth) }
+                    speedButton.frame(width: actionWidth)
+                }
+                .buttonStyle(PlayerActionStyle(portrait: true))
+            }
+            .frame(height: 48)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.bottom, 4)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+    }
+
+    private func landscapeBottomBar(width: CGFloat) -> some View {
+        let compact = width < 510
+        let hitSize: CGFloat = width < 400 ? 44 : 48
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(timeLabel(session.scrubbing ? session.previewPosition : session.position))
+                    .foregroundStyle(.white.opacity(0.9)).frame(minWidth: 40)
+                PlayerSeekBar(session: session, landscape: true)
+                Text(timeLabel(session.duration)).foregroundStyle(.white.opacity(0.62)).frame(minWidth: 40)
+            }
+            .font(.caption.monospacedDigit()).lineLimit(1).padding(.horizontal, 12)
+            HStack(spacing: 0) {
+                Button(action: session.toggle) {
+                    Image(systemName: session.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 22))
+                }
+                .frame(width: hitSize).disabled(session.player == nil)
+                .accessibilityLabel(session.isPlaying ? "暂停" : "播放")
+                Button(action: session.next) {
+                    Image(systemName: "forward.end.fill").font(.system(size: 20))
+                }
+                .frame(width: hitSize).disabled(session.index + 1 >= session.detail.episodes.count)
+                .accessibilityLabel("下一集")
+                Spacer(minLength: 0)
+                HStack(spacing: compact ? 2 : 5) {
+                    if !session.offlineOnly {
+                        danmakuButton.frame(width: hitSize)
+                        Button { showMenu(.danmaku) } label: { DanmakuGlyph(enabled: true, settings: true) }
+                            .frame(width: hitSize)
+                            .accessibilityLabel("弹幕设置")
+                            .accessibilityIdentifier("player.danmakuSettings")
+                        Rectangle().fill(.white.opacity(0.21)).frame(width: 1, height: 17)
+                        landscapeQuality(compact: compact)
+                    }
+                    speedButton.frame(width: 52)
+                }
+                Button(action: exitFullScreen) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left").font(.system(size: 20, weight: .medium))
+                }
+                .frame(width: hitSize)
+                .accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
+            }
+            .buttonStyle(PlayerActionStyle(portrait: false))
+        }
+        .padding(.bottom, 4)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
     // Choose the presentation at open time. Resizing an open drawer keeps its current subpage
@@ -1647,6 +1685,22 @@ private struct SleepTimerBadge: View {
             .accessibilityLabel("定时关闭，\(badge)")
             .accessibilityIdentifier("player.sleepTimerBadge")
         }
+    }
+}
+
+/// The visible portrait surface is inset inside the full 48-point tap target.
+private struct PlayerActionStyle: ButtonStyle {
+    let portrait: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background(.white.opacity(portrait ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .frame(height: 48)
+            .contentShape(Rectangle())
+            .opacity(enabled ? (configuration.isPressed ? 0.65 : 1) : 0.35)
     }
 }
 

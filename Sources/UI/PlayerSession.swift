@@ -658,6 +658,21 @@ final class PlayerSession: ObservableObject {
         endMessage = message
         showNotice(message)
     }
+    /// A seek can leave disjoint ranges. Do not paint across an unloaded gap.
+    var bufferedPosition: Double {
+        guard let item = player?.currentItem else { return 0 }
+        return Self.bufferedPosition(at: position, ranges: item.loadedTimeRanges)
+    }
+
+    nonisolated static func bufferedPosition(at position: Double, ranges: [NSValue]) -> Double {
+        for value in ranges {
+            let range = value.timeRangeValue
+            let end = range.end.seconds
+            if range.start.seconds <= position, position < end, end.isFinite { return end }
+        }
+        return 0
+    }
+
     /// A drag across the full width moves through the whole episode, or through this much of a longer one.
     nonisolated static let dragSeekSpan: Double = 180
     /// Where a sideways drag of `fraction` of the width (negative to the left) lands from `start`, held a second short of the end.
