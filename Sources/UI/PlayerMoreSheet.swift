@@ -49,7 +49,7 @@ struct PlayerSeekBar: View {
     @State private var dragTicket: UUID?
 
     private var enabled: Bool {
-        session.player != nil && session.duration > 0 && session.error == nil
+        session.player != nil && session.duration > 0 && session.error == nil && (landscape || session.rendered)
     }
 
     private func fraction(_ time: Double) -> Double {
@@ -84,15 +84,19 @@ struct PlayerSeekBar: View {
                     guard enabled else { return }
                     if dragTicket == nil {
                         guard !session.scrubbing else { return }
+                        if landscape { session.setSeeking(true) }
+                        else if !session.beginPortraitScrub() { return }
                         dragTicket = session.playID
-                        session.setSeeking(true)
                     }
-                    guard dragTicket == session.playID else { return }
-                    session.previewPosition = min(max(gesture.location.x / width, 0), 1) * session.duration
+                    guard dragTicket == session.playID, session.scrubbing else { return }
+                    let target = min(max(gesture.location.x / width, 0), 1) * session.duration
+                    if landscape { session.previewPosition = target }
+                    else { session.previewPortraitScrub(at: target) }
                 }
                 .onEnded { gesture in
                     defer { dragTicket = nil }
-                    guard dragTicket == session.playID, session.scrubbing, enabled else { return }
+                    guard dragTicket == session.playID, session.scrubbing else { return }
+                    guard enabled else { cancelDrag(); return }
                     session.previewPosition = min(max(gesture.location.x / width, 0), 1) * session.duration
                     session.setSeeking(false)
                 })
@@ -339,10 +343,10 @@ struct PlayerMoreSheet: View {
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
 
             VStack(alignment: .leading, spacing: 8) {
-                PlaybackSpeedControls(speed: model.speed, accent: accent, identifier: "player.more.speed",
+                PlaybackSpeedControls(speed: session.effectiveSpeed, accent: accent, identifier: "player.more.speed",
                                       preview: session.previewSpeed, cancelPreview: session.cancelSpeedPreview,
                                       commit: session.setSpeed)
-                Text("长按画面临时 \(PlaybackSpeed.label(session.holdSpeed))")
+                Text(holdHint)
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.55))
             }
@@ -394,8 +398,14 @@ struct PlayerMoreSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.07), lineWidth: 1))
     }
 
+    private var holdHint: String {
+        let speed = PlaybackSpeed.label(session.holdSpeed)
+        if !isPortrait { return "长按画面临时 \(speed)" }
+        return session.lockedSpeed == nil ? "长按画面临时 \(speed)，下滑锁定，横滑调进度" : "已锁定 \(speed)，长按画面下滑解除"
+    }
+
     private var headerSummary: String {
-        let base = "\(session.qualityLabel) · \(PlaybackSpeed.label(model.speed))"
+        let base = "\(session.qualityLabel) · \(PlaybackSpeed.label(session.effectiveSpeed))"
         if sleepTimer.isActive { return "\(base) · 定时" }
         return base
     }

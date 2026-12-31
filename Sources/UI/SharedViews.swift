@@ -200,11 +200,16 @@ struct ChoiceChip: View {
 /// 长按临时加速的屏幕提示，沉浸信息流与全屏播放器共用；按住期间显示，松手淡出。
 struct HoldSpeedBadge: View {
     var speed: Float = 2
+    var portraitPlayer = false
+    var locked = false
     var body: some View {
         let label = PlaybackSpeed.label(speed)
-        Label("\(label) 临时加速中", systemImage: "forward.fill").font(.caption.bold()).foregroundStyle(.white)
+        let hint = locked ? "已锁定 \(label)，下滑解除" : "\(label) 临时加速中 · 下滑锁定"
+        let message = portraitPlayer ? "\(hint) · 横滑调进度" : "\(label) 临时加速中"
+        Label(message, systemImage: "forward.fill").font(.caption.bold()).foregroundStyle(.white)
+            .lineLimit(1).minimumScaleFactor(0.75)
             .padding(.horizontal, 13).padding(.vertical, 8).background(.black.opacity(0.5), in: Capsule())
-            .accessibilityElement(children: .combine).accessibilityLabel("\(label) 临时加速播放中")
+            .accessibilityElement(children: .combine).accessibilityLabel(portraitPlayer ? message : "\(label) 临时加速播放中")
     }
 }
 

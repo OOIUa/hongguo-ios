@@ -1013,43 +1013,58 @@ final class HongguoQATests: XCTestCase {
     func testPlayerTapGestures() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["--live", "-autoNext", "NO", "-speed", "1.25", "-updates.checkOnLaunch", "NO"]
         app.launch()
         tap(app.buttons["片单"].firstMatch)
         selectChannel(app.buttons["library.history"])
         tap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "有间客栈")).firstMatch)
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         let video = app.buttons["视频画面"]
-        func point(_ x: CGFloat) -> XCUICoordinate { video.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)) }
+        func point(_ x: CGFloat, _ y: CGFloat = 0.4) -> XCUICoordinate {
+            video.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+        }
         let progress = app.sliders["播放进度"]
+        let resume = app.buttons["player.resume"]
+        let speed = app.buttons["player.speed"]
+        XCTAssertTrue(progress.waitForExistence(timeout: 10))
+        XCTAssertTrue(progress.wait(for: \.isEnabled, toEqual: true, timeout: 90))
         func percent() -> Double { Double((progress.value as? String ?? "0").filter { $0.isNumber || $0 == "." }) ?? 0 }
         point(0.5).doubleTap()
-        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 3), "double tap in the middle pauses")
+        XCTAssertTrue(resume.waitForExistence(timeout: 3), "double tap in the middle pauses")
         // No side skips: a double tap on either side also just plays or pauses.
         let start = percent()
         point(0.88).doubleTap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "double tap on the right resumes")
+        XCTAssertTrue(resume.waitForNonExistence(timeout: 5), "double tap on the right resumes")
         point(0.12).doubleTap()
-        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 5), "double tap on the left pauses")
+        XCTAssertTrue(resume.waitForExistence(timeout: 5), "double tap on the left pauses")
         XCTAssertLessThan(abs(percent() - start), 3, "side double taps do not jump")
         // A sideways swipe without holding never seeks; holding first and then dragging does.
         point(0.2).press(forDuration: 0.05, thenDragTo: point(0.8)); sleep(1)
         XCTAssertLessThan(abs(percent() - start), 3, "a quick sideways swipe does not seek")
-        point(0.2).press(forDuration: 0.8, thenDragTo: point(0.7)); sleep(1)
+        let forward = start < 50
+        point(forward ? 0.2 : 0.8).press(forDuration: 0.8, thenDragTo: point(forward ? 0.6 : 0.4)); sleep(1)
         capture("20-hold-drag-seek")
-        XCTAssertGreaterThan(percent(), start + 5, "holding and dragging right moves ahead")
+        XCTAssertGreaterThan((percent() - start) * (forward ? 1 : -1), 5, "hold then drag seeks in the chosen direction")
+        XCTAssertTrue(resume.exists)
         // Hidden controls stay in the tree at zero opacity; with them gone the picture's touch area fills the screen.
         point(0.85).tap(); sleep(1)
         capture("22-tap-hides")
         XCTAssertEqual(video.frame.minY, 0, "a tap hides the controls")
         point(0.15).tap(); sleep(1)
         XCTAssertGreaterThan(video.frame.minY, 0, "a second tap shows them")
-        point(0.5).doubleTap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "double tap in the middle resumes")
+        tap(resume)
+        XCTAssertTrue(resume.waitForNonExistence(timeout: 5))
+        for expected in ["2×", "1.25×"] {
+            point(0.3, 0.25).press(forDuration: 0.65, thenDragTo: point(0.3, 0.55))
+            XCTAssertTrue(speed.waitForExistence(timeout: 5))
+            XCTAssertEqual(speed.value as? String, expected)
+        }
         app.buttons["player.dramaTitle"].tap()
         XCTAssertTrue(app.navigationBars["剧集详情"].waitForExistence(timeout: 5))
         capture("21-detail-over-player")
         app.buttons["完成"].tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "closing the detail page resumes playback")
+        XCTAssertTrue(speed.waitForExistence(timeout: 5))
+        XCTAssertTrue(resume.waitForNonExistence(timeout: 5), "closing the detail page resumes playback")
     }
 
     private func capture(_ name: String) {

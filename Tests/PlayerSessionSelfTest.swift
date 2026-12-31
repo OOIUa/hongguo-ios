@@ -313,9 +313,11 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await until("resume at saved rate") { session.isPlaying && player.rate == 2.41 }
         session.beginHold()
         precondition(session.holding && player.rate == 2.41)
-        session.endHold()
+        precondition(session.toggleSpeedLock())
+        precondition(session.lockedSpeed == 2.41 && !session.holding && player.rate == 2.41)
         session.previewSpeed(1.37)
         session.setSpeed(1.37)
+        precondition(session.lockedSpeed == nil)
         session.cancelSpeedPreview()
         session.beginHold()
         precondition(session.holding && player.rate == 2)
@@ -328,6 +330,20 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         session.setSceneActive(true)
         print("PASS fine speed previews, cancel, paused commit, temporary hold and interruptions")
 
+        precondition(!session.toggleSpeedLock())
+        session.beginHold()
+        precondition(session.toggleSpeedLock())
+        precondition(!session.holding && session.lockedSpeed == 2 && player.rate == 2 && app.speed == 1.37)
+        session.previewSpeed(0.75)
+        precondition(player.rate == 0.75 && session.lockedSpeed == 2)
+        session.cancelSpeedPreview()
+        precondition(player.rate == 2)
+        session.pause()
+        session.beginHold()
+        precondition(!session.toggleSpeedLock() && player.rate == 0 && session.lockedSpeed == 2)
+        session.toggle()
+        try await until("resume at locked rate") { session.isPlaying && player.rate == 2 }
+
         // AVFoundation can deliver the end notification before it updates currentItem.
         // Keep the queued item intact until that update and ignore a duplicate late notification.
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
@@ -338,7 +354,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
             session.index == 1 && session.rendered && !session.buffering && player.currentTime().seconds > 0.1
         }
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
-        precondition(player.currentItem === second && player.rate == app.speed)
+        precondition(player.currentItem === second && player.rate == 2 && session.lockedSpeed == 2)
+        session.beginHold()
+        precondition(session.toggleSpeedLock())
+        precondition(!session.holding && session.lockedSpeed == nil && player.rate == app.speed && app.speed == 1.37)
         precondition(player.isMuted)
         sound.toggleSound()
         precondition(!player.isMuted)
@@ -351,7 +370,11 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(DramaAPI.shared.requests == ["1", "2", "3"])
         precondition(!player.isMuted && sound.defaultMuted)
         precondition(app.library.progress(for: detail.drama.id)?.episodeID == "3")
+        session.beginHold()
+        precondition(session.toggleSpeedLock())
         session.stop()
+        precondition(session.lockedSpeed == nil && session.effectiveSpeed == 1.37)
+        print("PASS speed lock, faster rates, preview, pause, queued advance, unlock and exit")
         session.stop()
         precondition(returnedProgress.count == 1 && returnedProgress.first?.episodeID == "3")
         precondition((returnedProgress.first?.position ?? 0) > 0)
@@ -482,6 +505,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         print("PASS timed retry, denial and cancellation, persistent timer and sleep priority over a queued next item")
         try await verifyWatchTime(detail: detail, root: root.appendingPathComponent("watch-time"))
         print("PASS timed preview at 2x, full player handoff, scrubbing, background audio and PiP")
+        try await verifyPortraitScrub(detail: detail, root: root.appendingPathComponent("portrait-scrub"))
+        print("PASS portrait slider frame preview, release, cancellation, pause and episode changes")
         try await verifyFeedPlaybackHandoff(detail: detail, root: root.appendingPathComponent("feed"), movie: movie)
         print("PASS immersive feed reuses the same item and stream and returns the saved episode position")
         try await verifyFeedPlaybackMismatches(detail: detail, root: root.appendingPathComponent("fallback"), movie: movie)
@@ -504,6 +529,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
         verifyPortraitEpisodeDirection()
+        verifyPortraitHold()
         print("PASS portrait episode swipe distance, direction and flick thresholds")
     }
 
@@ -531,12 +557,15 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
         let session = try await startFinale()
         let player = session.player!
+        session.beginHold()
+        precondition(session.toggleSpeedLock())
         session.sleepTimer.setPresetMinutes(15)
         let deadline = session.sleepTimer.mode
         session.setPictureInPicture(true)
         session.surfaceDisplayChanged(false)
         await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try await until("third season starting") { session.detail.drama.id == "83" && session.isPlaying && session.rendered }
+        precondition(session.lockedSpeed == nil && player.rate == app.speed)
         precondition(session.player === player && session.episode.id == "831" && player.currentTime().seconds >= 1.9)
         precondition(session.sleepTimer.mode == deadline && app.progress(for: "82")?.completed == true)
         precondition(app.progress(for: "83")?.episodeID == "831")
@@ -692,6 +721,60 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         session.stop()
         precondition(session.retrySeconds == nil && api.requests.count == beforeStop + 1)
         try await until("all retry resources released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+    }
+
+    private static func verifyPortraitScrub(detail: DramaDetail, root: URL) async throws {
+        let app = AppModel(root: root)
+        app.preloadNext = false
+        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        defer { session.stop() }
+        session.start()
+        session.surfaceDisplayChanged(true)
+        try await until("portrait slider ready") { session.rendered && session.isPlaying && session.duration > 8 }
+        let player = session.player!
+        session.pause()
+        let saved = app.progress(for: detail.drama.id)?.position
+        precondition(session.beginPortraitScrub())
+        for time in [1, 3, 5, session.duration] { session.previewPortraitScrub(at: time) }
+        try await until("latest preview near end") { player.currentTime().seconds > session.duration - 0.25 }
+        precondition(session.index == 0 && session.scrubbing && player.rate == 0)
+        precondition(app.progress(for: detail.drama.id)?.position == saved)
+        session.previewPosition = 3.25
+        session.setSeeking(false)
+        try await until("paused slider release") {
+            abs(player.currentTime().seconds - 3.25) < 0.01 && ProgressivePlayback.pausedStreams == 1
+        }
+        precondition(!session.scrubbing && player.rate == 0 && app.progress(for: detail.drama.id)?.position == 3.25)
+
+        precondition(session.beginPortraitScrub())
+        session.previewPortraitScrub(at: 6)
+        try await until("paused slider preview") { player.currentTime().seconds > 5.7 }
+        session.endDragSeek(from: session.position, commit: false)
+        try await until("cancelled slider restores playback position") {
+            abs(player.currentTime().seconds - 3.25) < 0.01 && ProgressivePlayback.pausedStreams == 1
+        }
+        session.toggle()
+        try await until("playing before slider drag") { session.isPlaying }
+        precondition(session.beginPortraitScrub())
+        session.previewPortraitScrub(at: 7)
+        session.previewPosition = 1
+        session.setSeeking(false)
+        try await until("playing release supersedes in-flight preview") {
+            player.rate == app.speed && (1.05...2.5).contains(player.currentTime().seconds)
+        }
+        precondition(session.beginPortraitScrub())
+        session.previewPortraitScrub(at: 5)
+        session.pause()
+        session.setSeeking(false)
+        try await until("pause during slider drag takes priority") {
+            abs(player.currentTime().seconds - 5) < 0.01 && ProgressivePlayback.pausedStreams == 1
+        }
+        precondition(player.rate == 0)
+        precondition(session.beginPortraitScrub())
+        session.previewPortraitScrub(at: 6)
+        session.load(index: 1, startAt: 0, autoPlay: false)
+        try await until("new episode ignores old preview") { session.rendered && session.index == 1 }
+        precondition(!session.scrubbing && player.currentTime().seconds < 0.1 && player.rate == 0)
     }
 
     private static func verifyWatchTime(detail: DramaDetail, root: URL) async throws {
@@ -1201,6 +1284,31 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
     }
 
+    private static func verifyPortraitHold() {
+        var hold = PlayerGestureRules.PortraitHold()
+        func move(_ x: Double, _ y: Double, canSeek: Bool = true) -> PlayerGestureRules.PortraitHold.Action? {
+            hold.move(dx: x, dy: y, width: 400, canSeek: canSeek)
+        }
+        precondition(move(15, 1) == nil)
+        precondition(move(116, 58) == .seek(0.25))
+        precondition(move(10, 90) == .seek(0))
+        precondition(move(-216, 160) == .seek(-0.5))
+        precondition(hold.seekFraction == -0.5)
+        precondition(PlayerSession.dragSeekTarget(start: 120, duration: 600, fraction: -0.5) == 30)
+        precondition(PlayerSession.dragSeekTarget(start: 100, duration: 120, fraction: 0.25) == 119)
+        precondition(PlayerSession.dragSeekTarget(start: 10, duration: 120, fraction: -0.25) == 0)
+        hold = .init()
+        precondition(move(10, 20) == nil && move(140, 50) == nil)
+        precondition(move(20, 56) == .toggleSpeedLock)
+        precondition(move(20, 100) == nil && move(120, 0) == nil && hold.seekFraction == nil)
+        for (dx, dy) in [(0.0, -20.0), (28.0, 18.0), (80.0, 0.0)] {
+            hold = .init()
+            precondition(move(dx, dy, canSeek: dx != 80) == nil)
+            precondition(move(120, 0) == nil && move(0, 100) == nil)
+        }
+        print("PASS portrait hold axis, seek offset, edge exclusion and one speed lock per gesture")
+    }
+
     private static func verifyPortraitEpisodeDirection() {
         // Slow swipes of 15–20% of the portrait page height should switch episodes.
         precondition(PlayerGestureRules.portraitEpisodeDirection(dx: 0, dy: -120, velocity: 0, height: 800) == 1)
@@ -1310,12 +1418,6 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(PlayerGestureRules.episodeDirection(translation: -30, velocity: -500, height: 400) == 1)
         precondition(PlayerGestureRules.episodeDirection(translation: 30, velocity: 500, height: 400) == -1)
         precondition(PlayerGestureRules.episodeDirection(translation: 150, velocity: -500, height: 400) == 0)
-        // Portrait sideways-seek release arbitration: sideways commits, clear vertical turn cancels seek and switches episodes, ambiguous cancels.
-        precondition(PlayerGestureRules.portraitSeekOutcome(dx: 120, dy: 20, height: 800) == .commitSeek)
-        precondition(PlayerGestureRules.portraitSeekOutcome(dx: -120, dy: -30, height: 800) == .commitSeek)
-        precondition(PlayerGestureRules.portraitSeekOutcome(dx: 40, dy: -160, height: 800) == .switchEpisode(1))
-        precondition(PlayerGestureRules.portraitSeekOutcome(dx: -30, dy: 140, height: 800) == .switchEpisode(-1))
-        precondition(PlayerGestureRules.portraitSeekOutcome(dx: 70, dy: -70, height: 800) == .cancelSeek)
 
         precondition(abs(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.5, totalDy: -65, containerHeight: 400, maxSpan: 360) - 0.75) < 0.001)
         precondition(abs(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.5, totalDy: 65, containerHeight: 400, maxSpan: 360) - 0.25) < 0.001)

@@ -127,7 +127,7 @@ struct PlayerScreen: View {
         .allowsHitTesting(!speedsVisible && drawer == nil)
         .accessibilityHidden(speedsVisible || drawer != nil)
         .overlay {
-            PlaybackSpeedPopup(isPresented: $speedsVisible, style: model.speedPopupStyle, speed: model.speed,
+            PlaybackSpeedPopup(isPresented: $speedsVisible, style: model.speedPopupStyle, speed: session.effectiveSpeed,
                                preview: session.previewSpeed, cancelPreview: session.cancelSpeedPreview,
                                commit: session.setSpeed)
         }
@@ -162,6 +162,8 @@ struct PlayerScreen: View {
             .onChange(of: landscape) { _ in
                 speedsVisible = false
                 dragCancelled()
+                seekDragCancelled()
+                session.endHold()
                 cleanScreen = false
                 clearLandscapeGestureHud()
             }
@@ -180,7 +182,7 @@ struct PlayerScreen: View {
             }
             // An episode that changes mid-drag (autoplay at the end of a 2× hold, for example) ends that drag. The
             // gesture view's own cancellation can arrive during a view update, where its state change is dropped.
-            .onChange(of: session.index) { _ in
+            .onChange(of: session.playID) { _ in
                 dragCancelled()
                 if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true }
             }
@@ -237,7 +239,7 @@ struct PlayerScreen: View {
             VStack(spacing: 0) {
                 // The insets keep touches near the controls from reaching the picture; with the controls gone the whole screen responds.
                 Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 58 : 64)).allowsHitTesting(false)
-                videoGestures
+                videoGestures.id(landscape).id(session.playID)
                 Color.clear.frame(height: cleanScreen ? 0 : (landscape ? 104 : 124)).allowsHitTesting(false)
             }.ignoresSafeArea(edges: cleanScreen ? .all : []).allowsHitTesting(!touchLocked).accessibilityHidden(touchLocked).zIndex(1)
             if let start = seekDragStart, session.duration > 0 {
@@ -259,7 +261,7 @@ struct PlayerScreen: View {
             }
             // 长按加速：控制栏淡出后，顶部中央提示加速进行中；开始拖动时由 SeekDragBadge 接管。
             if session.holding {
-                HoldSpeedBadge(speed: session.holdSpeed)
+                HoldSpeedBadge(speed: session.holdSpeed, portraitPlayer: !landscape, locked: session.lockedSpeed != nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 8)
                     .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
             } else if let notice = session.qualityNotice {
@@ -293,7 +295,7 @@ struct PlayerScreen: View {
                     .padding(.horizontal, landscape ? 20 : 14)
                     .padding(.top, 6)
                 Spacer(minLength: 10)
-                if dragging || sliding { EmptyView() }
+                if dragging || sliding || (!landscape && session.scrubbing) { EmptyView() }
                 else if let error = session.error { errorPanel(error) }
                 else if session.preparing {
                     if showsLoading { preparationPanel.allowsHitTesting(false) }
@@ -372,7 +374,9 @@ struct PlayerScreen: View {
 
     private var videoGestures: some View {
         VideoGestureView(
-            enabled: !touchLocked && !sliding && !playerPanelOpen && !usingLevelControl && (!session.scrubbing || seekDragStart != nil),
+            enabled: !touchLocked && !sliding && !playerPanelOpen && !usingLevelControl
+                && (landscape || (scenePhase == .active && !surface.pipActive && !surface.pipStarting))
+                && (!session.scrubbing || seekDragStart != nil),
             landscape: landscape,
             canSeek: session.player != nil && session.rendered && session.duration > 0 && session.error == nil,
             gestureSettings: model.playerGestures,
@@ -380,6 +384,7 @@ struct PlayerScreen: View {
             doubleTap: videoDoubleTapped,
             holdBegan: { seekDragAbandoned = false; session.beginHold() },
             holdEnded: session.endHold,
+            toggleSpeedLock: session.toggleSpeedLock,
             dragChanged: dragChanged,
             dragEnded: dragEnded,
             dragCancelled: dragCancelled,
@@ -387,10 +392,6 @@ struct PlayerScreen: View {
             seekChanged: seekDragChanged,
             seekEnded: seekDragEnded,
             seekCancelled: seekDragCancelled,
-            portraitEpisodeDirection: { direction in
-                guard !landscape, !touchLocked, !surface.pipActive else { return }
-                if direction > 0 { session.next() } else if direction < 0 { session.previous() }
-            },
             landscapeVerticalBegan: landscapeVerticalBegan,
             landscapeVerticalChanged: landscapeVerticalChanged,
             landscapeVerticalEnded: landscapeVerticalEnded,
@@ -429,7 +430,8 @@ struct PlayerScreen: View {
     private func seekDragChanged(_ fraction: CGFloat) {
         guard !seekDragAbandoned else { return }
         if seekDragStart == nil {
-            let start = session.position
+            // At hold speed, the last half-second progress tick can be a full second behind.
+            let start = landscape ? session.position : session.currentPlaybackPosition
             guard session.beginDragSeek() else { return }
             seekDragStart = start
         }
@@ -942,7 +944,7 @@ struct PlayerScreen: View {
     }
 
     private var speedButton: some View {
-        let label = PlaybackSpeed.label(model.speed)
+        let label = PlaybackSpeed.label(session.effectiveSpeed)
         return Button { speedsVisible = true } label: {
             Text(label).font(.subheadline.weight(.semibold)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.6).padding(.horizontal, 3)
@@ -1366,6 +1368,25 @@ private struct EpisodePlaceholder: View {
     }
 }
 
+/// Use the original touch in window coordinates even when the controls fade or the finger drifts.
+private final class PortraitHoldRecognizer: UILongPressGestureRecognizer {
+    private(set) var origin: CGPoint?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard origin == nil, touches.count == 1, let finger = touches.first else {
+            state = state == .possible ? .failed : .cancelled
+            return
+        }
+        origin = finger.location(in: nil)
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func reset() {
+        origin = nil
+        super.reset()
+    }
+}
+
 private struct VideoGestureView: UIViewRepresentable {
     let enabled: Bool
     let landscape: Bool
@@ -1376,6 +1397,7 @@ private struct VideoGestureView: UIViewRepresentable {
     let doubleTap: (CGFloat) -> Void
     let holdBegan: () -> Void
     let holdEnded: () -> Void
+    let toggleSpeedLock: () -> Bool
     let dragChanged: (CGFloat, Bool) -> Void
     let dragEnded: (CGFloat, CGFloat, CGFloat, Bool) -> Void
     let dragCancelled: () -> Void
@@ -1384,7 +1406,6 @@ private struct VideoGestureView: UIViewRepresentable {
     let seekChanged: (CGFloat) -> Void
     let seekEnded: (CGFloat) -> Void
     let seekCancelled: () -> Void
-    let portraitEpisodeDirection: (Int) -> Void
     /// Landscape vertical swipe for brightness or volume.
     let landscapeVerticalBegan: (LandscapeGestureKind) -> Void
     let landscapeVerticalChanged: (LandscapeGestureKind, CGFloat) -> Void
@@ -1395,7 +1416,12 @@ private struct VideoGestureView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UIView {
         let view = UIView(); view.backgroundColor = .clear
-        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))); hold.minimumPressDuration = 0.35; hold.allowableMovement = 18; hold.delegate = context.coordinator
+        let hold = landscape
+            ? UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:)))
+            : PortraitHoldRecognizer(target: context.coordinator, action: #selector(Coordinator.portraitHeld(_:)))
+        hold.minimumPressDuration = 0.35
+        hold.allowableMovement = landscape ? 18 : 8
+        hold.delegate = context.coordinator
         // A single tap waits for the double tap to fail (about a quarter second), so a double tap does not also toggle the controls.
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:))); doubleTap.numberOfTapsRequired = 2; doubleTap.require(toFail: hold)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold); tap.require(toFail: doubleTap)
@@ -1424,7 +1450,8 @@ private struct VideoGestureView: UIViewRepresentable {
         /// Where the finger was when the hold began, then where the seek began once it moved past the threshold.
         private var holdAnchorX: CGFloat?
         private var holdSeeking = false
-        private var portraitSeeking = false
+        private var portraitHold = PlayerGestureRules.PortraitHold()
+        private var portraitPaging = false
         private var activeLandscapeKind: LandscapeGestureKind?
         init(_ parent: VideoGestureView) { self.parent = parent }
         @objc func pinchChanged(_ gesture: UIPinchGestureRecognizer) {
@@ -1439,7 +1466,41 @@ private struct VideoGestureView: UIViewRepresentable {
             guard let view = gesture.view, view.bounds.width > 0 else { return nil }
             return gesture.location(in: view).x / view.bounds.width
         }
-        /// Holding plays at 2×; moving sideways past a small threshold while still holding ends the 2× and moves the progress.
+        @objc func portraitHeld(_ gesture: PortraitHoldRecognizer) {
+            switch gesture.state {
+            case .began:
+                portraitHold = PlayerGestureRules.PortraitHold()
+                parent.holdBegan()
+            case .changed:
+                guard let origin = gesture.origin, let view = gesture.view, let window = view.window else { return }
+                let point = gesture.location(in: window)
+                let safe = window.safeAreaInsets
+                let awayFromEdges = origin.y >= max(safe.top + 16, 48) && origin.y <= window.bounds.height - max(safe.bottom + 8, 32)
+                let starting = portraitHold.seekFraction == nil
+                let action = portraitHold.move(dx: point.x - origin.x, dy: point.y - origin.y,
+                                               width: view.bounds.width, canSeek: awayFromEdges && parent.canSeek)
+                switch action {
+                case .seek(let fraction):
+                    if starting {
+                        parent.holdEnded()
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                    parent.seekChanged(fraction)
+                case .toggleSpeedLock:
+                    if parent.toggleSpeedLock() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+                case nil: break
+                }
+            case .ended, .cancelled, .failed:
+                if let fraction = portraitHold.seekFraction {
+                    if gesture.state == .ended { parent.seekEnded(fraction) } else { parent.seekCancelled() }
+                }
+                parent.holdEnded()
+                portraitHold = PlayerGestureRules.PortraitHold()
+            default: break
+            }
+        }
+
+        /// Landscape retains its existing hold-then-seek threshold and anchor.
         @objc func hold(_ gesture: UILongPressGestureRecognizer) {
             guard let view = gesture.view, view.bounds.width > 0 else { return }
             let x = gesture.location(in: view).x
@@ -1511,34 +1572,12 @@ private struct VideoGestureView: UIViewRepresentable {
                 }
                 return
             }
-            if portraitSeeking {
-                let width = max(view.bounds.width, 1)
-                let height = max(view.bounds.height, 1)
+            // A sideways start can turn into a page swipe. Leave the player alone until it does.
+            if !portraitPaging {
                 let translation = gesture.translation(in: view)
-                switch gesture.state {
-                case .began:
-                    gesture.setTranslation(.zero, in: view)
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    parent.seekBegan()
-                case .changed:
-                    parent.seekChanged(translation.x / width)
-                case .ended:
-                    portraitSeeking = false
-                    switch PlayerGestureRules.portraitSeekOutcome(dx: Double(translation.x), dy: Double(translation.y), height: Double(height)) {
-                    case .commitSeek:
-                        parent.seekEnded(translation.x / width)
-                    case .cancelSeek:
-                        parent.seekCancelled()
-                    case .switchEpisode(let direction):
-                        parent.seekCancelled()
-                        parent.portraitEpisodeDirection(direction)
-                    }
-                case .cancelled, .failed:
-                    portraitSeeking = false
-                    parent.seekCancelled()
-                default: break
-                }
-                return
+                guard gesture.state == .began || gesture.state == .changed,
+                      abs(translation.y) > abs(translation.x) else { return }
+                portraitPaging = true
             }
             pageDrag(gesture, in: view, landscape: false)
         }
@@ -1565,25 +1604,9 @@ private struct VideoGestureView: UIViewRepresentable {
             let translation = pan.translation(in: view)
             if !parent.landscape {
                 activeLandscapeKind = nil
-                let velocity = pan.velocity(in: view)
-                let motion = max(abs(translation.x), abs(translation.y)) > 1 ? translation : velocity
-                if abs(motion.y) > abs(motion.x) {
-                    portraitSeeking = false
-                    return true
-                }
-                // Deliberate sideways swipe in portrait enters seek preview (avoiding top/bottom system edge zones).
-                guard holdState == .possible, parent.canSeek, abs(velocity.x) >= abs(velocity.y) * 1.5 else {
-                    portraitSeeking = false
-                    return false
-                }
-                let boundsView = view.window ?? view
-                let loc = view.convert(pan.location(in: view), to: boundsView)
-                let safe = boundsView.safeAreaInsets
-                let allowedY = loc.y >= max(safe.top + 12, 44) && loc.y <= boundsView.bounds.height - max(safe.bottom + 8, 32)
-                portraitSeeking = allowedY
-                return allowedY
+                portraitPaging = false
+                return true
             }
-            portraitSeeking = false
             let location = pan.location(in: view)
             let startInView = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
             let boundsView = view.window ?? view

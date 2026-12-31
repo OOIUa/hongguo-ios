@@ -850,18 +850,9 @@ private struct ImmersiveFeed: View {
 
     @ViewBuilder private var placeholder: some View {
         if loader.isLoading || !loader.hasLoaded {
-            VStack(spacing: 16) {
-                if let last = library.visibleHistory(owner: account.historyOwner, cloud: account.history).first {
-                    Button("继续观看 · \(last.drama.title)") {
-                        model.play(last.drama, resume: last)
-                    }
-                    .buttonStyle(.bordered).tint(.white).lineLimit(1)
-                    .accessibilityIdentifier("home.loading.continue")
-                }
-                HStack(spacing: 12) {
-                    ProgressView().tint(.white)
-                    Text(loader.error ?? "正在加载\(feed.title)…").font(.subheadline).foregroundStyle(.white.opacity(0.8))
-                }
+            HStack(spacing: 12) {
+                ProgressView().tint(.white)
+                Text(loader.error ?? "正在加载\(feed.title)…").font(.subheadline).foregroundStyle(.white.opacity(0.8))
             }.padding(24)
         } else {
             VStack(spacing: 12) {

@@ -425,24 +425,40 @@ enum LandscapeGestureKind: Equatable, Sendable {
 
 /// Pure gesture arbitration and scaling math shared between UIKit gesture handling and offline tests.
 enum PlayerGestureRules {
-    enum PortraitSeekRelease: Equatable, Sendable {
-        case commitSeek
-        case cancelSeek
-        case switchEpisode(Int)
-    }
+    /// One axis per long press. A diagonal tail cannot turn a seek into a speed lock.
+    struct PortraitHold {
+        enum Action: Equatable {
+            case seek(Double)
+            case toggleSpeedLock
+        }
+        private enum Axis { case undecided, horizontal, downward, finished }
+        private var axis = Axis.undecided
+        private(set) var seekFraction: Double?
 
-    /// Mirrors Android `PlayerInteractionLayer` portrait sideways-seek release arbitration:
-    /// a drag that turns into a clear vertical swipe cancels seek and switches episodes; an ambiguous diagonal cancels seek.
-    static func portraitSeekOutcome(dx: Double, dy: Double, height: Double, seekSlop: Double = 32) -> PortraitSeekRelease {
-        let absX = abs(dx)
-        let absY = abs(dy)
-        if absY >= max(seekSlop, height / 8.0), absY >= absX * 1.5 {
-            return .switchEpisode(dy < 0 ? 1 : -1)
+        mutating func move(dx: Double, dy: Double, width: Double, canSeek: Bool) -> Action? {
+            let slop = 16.0
+            if axis == .undecided {
+                if abs(dx) >= 2 * abs(dy) {
+                    guard abs(dx) >= slop else { return nil }
+                    axis = canSeek ? .horizontal : .finished
+                } else {
+                    guard abs(dy) >= slop else { return nil }
+                    axis = dy >= abs(dx) ? .downward : .finished
+                }
+            }
+            switch axis {
+            case .downward:
+                guard dy >= 56 else { return nil }
+                axis = .finished
+                return .toggleSpeedLock
+            case .horizontal:
+                let fraction = (dx - min(max(dx, -slop), slop)) / max(width, 1)
+                seekFraction = fraction
+                return .seek(fraction)
+            case .undecided, .finished:
+                return nil
+            }
         }
-        if absX > 0, absX >= absY * 1.3 {
-            return .commitSeek
-        }
-        return .cancelSeek
     }
 
     static func episodeDirection(translation: Double, velocity: Double, height: Double) -> Int {

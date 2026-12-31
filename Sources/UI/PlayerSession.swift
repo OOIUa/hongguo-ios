@@ -118,6 +118,8 @@ final class PlayerSession: ObservableObject {
     /// True during seamless auto-next or quality switch while keeping the previous frame visible.
     @Published private(set) var seamlessTransition = false
     @Published private(set) var holding = false
+    /// Session-only override shared by episodes of this drama. The saved preference stays intact.
+    @Published private(set) var lockedSpeed: Float?
     @Published private(set) var endMessage: String?
     /// Transient notice shown once when a manually selected quality fell back to the closest available track.
     @Published private(set) var qualityNotice: String?
@@ -167,6 +169,13 @@ final class PlayerSession: ObservableObject {
     private var queueRecovery: Task<Void, Never>?
     private var initialSeekPending = false
     private var latestSeekTicket: UUID?
+    private struct PortraitScrub {
+        let id = UUID()
+        let origin: Double
+        let resume: Bool
+        var seeking = false
+    }
+    private var portraitScrub: PortraitScrub?
     private var currentURL: URL?
     private var currentStream: ProgressivePlayback?
     private var currentQuality = ""
@@ -199,7 +208,8 @@ final class PlayerSession: ObservableObject {
     var episode: Episode { detail.episodes[index] }
     // Dragging changes the decoder only. A single commit at release updates the saved preference.
     private var speedPreview: Float?
-    private var playbackRate: Float { speedPreview ?? app.speed }
+    var effectiveSpeed: Float { lockedSpeed ?? app.speed }
+    private var playbackRate: Float { speedPreview ?? effectiveSpeed }
     var holdSpeed: Float { PlaybackSpeed.holdRate(for: playbackRate) }
 
     init(request: PlaybackRequest, app: AppModel, sound: PlaybackSound? = nil) {
@@ -455,7 +465,8 @@ final class PlayerSession: ObservableObject {
         periodic = next.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let item = self.activeItem, item === self.queuePlayer?.currentItem,
-                      !self.preparing, !self.initialSeekPending, !self.finished, self.error == nil else { return }
+                      !self.preparing, !self.initialSeekPending, self.portraitScrub == nil,
+                      !self.finished, self.error == nil else { return }
                 let now = item.currentTime().seconds
                 if now.isFinite, self.latestSeekTicket == nil { self.position = max(0, now) }
                 let total = self.queuePlayer?.currentItem?.duration.seconds ?? 0
@@ -486,7 +497,7 @@ final class PlayerSession: ObservableObject {
     // arrive after .playing and otherwise leave the new episode showing a spinner.
     private func refreshPlaybackState() {
         refreshWatchTime()
-        guard let qp = queuePlayer, let item = activeItem, qp.currentItem === item,
+        guard portraitScrub == nil, let qp = queuePlayer, let item = activeItem, qp.currentItem === item,
               !preparing, error == nil, !finished else { return }
         let playing = qp.timeControlStatus == .playing
         let waiting = qp.timeControlStatus == .waitingToPlayAtSpecifiedRate
@@ -680,16 +691,53 @@ final class PlayerSession: ObservableObject {
         guard duration > 0 else { return start }
         return min(max(0, start + min(duration, dragSeekSpan) * fraction), max(0, duration - 1))
     }
-    /// A sideways drag across the picture previews like the slider; releasing seeks only when the position really moved.
+    /// A sideways drag on the picture only previews the time until release.
     func beginDragSeek() -> Bool {
-        // A seek starts from a hold, so a hold speed in progress is ended (by setSeeking) rather than refused.
         guard player != nil, rendered, !scrubbing, duration > 0, error == nil else { return false }
         setSeeking(true); return true
     }
+    /// Pause the decoder for silent frame previews without changing the user's playback intent.
+    func beginPortraitScrub() -> Bool {
+        guard let player, let item = activeItem, player.currentItem === item, beginDragSeek() else { return false }
+        portraitScrub = PortraitScrub(origin: currentPlaybackPosition, resume: !finished && player.rate > 0)
+        latestSeekTicket = nil
+        player.pause()
+        // A paused stream may need to load a frame outside the buffered range.
+        if !desiredAutoPlay { currentStream?.resume() }
+        return true
+    }
+
+    /// Keep at most one preview seek in flight and skip superseded targets on slow streams.
+    func previewPortraitScrub(at seconds: Double) {
+        guard let scrub = portraitScrub, let player, let item = activeItem,
+              player.currentItem === item, error == nil else { return }
+        previewPosition = min(max(seconds, 0), duration)
+        guard !scrub.seeking else { return }
+        portraitScrub?.seeking = true
+        let requested = previewPosition
+        // Only the exact seek on release may reach the episode boundary.
+        let target = CMTime(seconds: min(requested, max(0, duration - 1.0 / 600)), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: CMTime(value: 1, timescale: 5), toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.portraitScrub?.id == scrub.id else { return }
+                self.portraitScrub?.seeking = false
+                if self.previewPosition != requested { self.previewPortraitScrub(at: self.previewPosition) }
+            }
+        }
+    }
+
     func endDragSeek(from start: Double, commit: Bool) {
         guard scrubbing else { return }
         if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) }
-        else { scrubbing = false; refreshWatchTime() }
+        else {
+            scrubbing = false
+            if let scrub = portraitScrub {
+                previewPosition = scrub.origin
+                if !finished { position = scrub.origin }
+                seekPlayer(to: scrub.origin)
+            }
+            refreshWatchTime()
+        }
     }
     func previewSpeed(_ speed: Float) {
         guard !stopped else { return }
@@ -708,6 +756,7 @@ final class PlayerSession: ObservableObject {
     func setSpeed(_ speed: Float) {
         let normalized = PlaybackSpeed.normalize(speed)
         speedPreview = nil
+        lockedSpeed = nil
         if app.speed != normalized { app.speed = normalized }
         applyPlaybackRate()
         updateNowPlayingInfo()
@@ -740,6 +789,18 @@ final class PlayerSession: ObservableObject {
     }
     func beginHold() { guard isPlaying, rendered, !scrubbing, !holding else { return }; holding = true; player?.rate = holdSpeed; Haptics.holdSpeedBegan() }
     func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = playbackRate } }
+
+    func toggleSpeedLock() -> Bool {
+        guard holding, sceneActive, !stopped, !pictureInPicture, !scrubbing, desiredAutoPlay, isPlaying,
+              let player, player.timeControlStatus == .playing, let activeItem, player.currentItem === activeItem else { return false }
+        lockedSpeed = lockedSpeed == nil ? holdSpeed : nil
+        endHold()
+        updateNowPlayingInfo()
+        let message = lockedSpeed.map { "已锁定 \(PlaybackSpeed.label($0))" } ?? "已取消倍速锁定"
+        showQualityNotice(message, duration: .milliseconds(1600))
+        return true
+    }
+
     func setSeeking(_ editing: Bool) {
         defer { refreshWatchTime() }
         endHold()
@@ -752,23 +813,35 @@ final class PlayerSession: ObservableObject {
         scrubbing = false
         finished = false
         endMessage = nil
-        if let player, let item = player.currentItem {
-            let target = CMTime(seconds: max(0, previewPosition), preferredTimescale: 600)
-            let ticket = UUID()
-            latestSeekTicket = ticket
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] completed in
-                Task { @MainActor in
-                    guard let self, let item, !self.stopped, self.latestSeekTicket == ticket,
-                          self.player?.currentItem === item else { return }
-                    self.latestSeekTicket = nil
-                    self.refreshWatchTime()
-                    guard completed else { return }
-                    NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
-                }
-            }
-        }
+        seekPlayer(to: previewPosition)
         position = previewPosition
         saveProgress()
+    }
+
+    private func seekPlayer(to seconds: Double) {
+        let scrub = portraitScrub
+        portraitScrub = nil
+        guard let player, let item = player.currentItem else { return }
+        if scrub != nil {
+            guard item === activeItem, !stopped, error == nil else { return }
+            // An interruption can pause the stream between preview and release.
+            if !desiredAutoPlay { currentStream?.resume() }
+        }
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        let ticket = UUID()
+        latestSeekTicket = ticket
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] completed in
+            Task { @MainActor in
+                guard let self, let item, !self.stopped, self.latestSeekTicket == ticket,
+                      self.player?.currentItem === item else { return }
+                self.latestSeekTicket = nil
+                if scrub != nil, !self.desiredAutoPlay { self.currentStream?.pause() }
+                self.refreshWatchTime()
+                guard completed else { return }
+                NotificationCenter.default.post(name: .hongguoPlaybackSeekCompleted, object: item)
+            }
+        }
+        if scrub?.resume == true, desiredAutoPlay { player.playImmediately(atRate: playbackRate) }
     }
     func next() { guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }; go(to: index + 1) }
     func previous() { guard index > 0 else { endMessage = "已经是第一集"; return }; go(to: index - 1) }
@@ -870,11 +943,11 @@ final class PlayerSession: ObservableObject {
         showQualityNotice(text)
     }
 
-    private func showQualityNotice(_ text: String) {
+    private func showQualityNotice(_ text: String, duration: Duration = .seconds(2.6)) {
         qualityNoticeTask?.cancel()
         qualityNotice = text
         qualityNoticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.6))
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.qualityNotice = nil
         }
@@ -968,6 +1041,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func ended() {
+        guard portraitScrub == nil else { return }
         if let qp = queuePlayer, let queued = queuedItem {
             if qp.currentItem === queued { adoptQueuedNext(); return }
             // The end notification and currentItem KVO have no guaranteed order.
@@ -1071,6 +1145,7 @@ final class PlayerSession: ObservableObject {
         recordsLocalHistory = true
         index = 0
         duration = 0
+        lockedSpeed = nil
         detail = loaded
         #if os(iOS)
         MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = loaded.episodes.count > 1
@@ -1251,7 +1326,8 @@ final class PlayerSession: ObservableObject {
         warmURL = nil; warmDownload = nil; warmDefinition = ""; warmEpisodeID = nil; warmQuality = ""
     }
 
-    private var currentPlaybackPosition: Double {
+    var currentPlaybackPosition: Double {
+        if let scrub = portraitScrub { return scrub.origin }
         let value = rendered && latestSeekTicket == nil ? (activeItem?.currentTime().seconds ?? position) : position
         return value.isFinite ? max(0, value) : position
     }
@@ -1282,6 +1358,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func detachActiveItemObservers() {
+        portraitScrub = nil
         queueRecovery?.cancel(); queueRecovery = nil
         itemObservations.removeAll()
         itemNotifications.forEach { NotificationCenter.default.removeObserver($0) }
@@ -1340,6 +1417,7 @@ final class PlayerSession: ObservableObject {
         WatchTimeTracker.shared.close(watchToken)
         watchToken = nil
         endHold()
+        lockedSpeed = nil
         queuePlayer?.pause()
         // The queue can advance before its observation reaches the main actor.
         if let queuedItem, queuePlayer?.currentItem === queuedItem {
