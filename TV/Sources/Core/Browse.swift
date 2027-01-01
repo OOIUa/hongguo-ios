@@ -11,6 +11,7 @@ enum Browse {
                 if TVArtwork.url(first.coverURL) == nil, TVArtwork.url(item.coverURL) != nil {
                     results[index] = AccountRules.mergingMetadata(item, update: first)
                 }
+                results[index].episodeCount = max(first.episodeCount, item.episodeCount)
             } else {
                 positions[item.id] = results.count
                 results.append(item)

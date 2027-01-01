@@ -265,7 +265,10 @@ actor DramaAPI {
             if let newer = cachedDetail(drama.id) {
                 if newer.latestEpisodeIndex > result.latestEpisodeIndex { return newer }
                 #if os(tvOS)
-                if newer.episodes.count > result.episodes.count { return newer }
+                if !TVShowRecovery.covers(result, previous: newer) {
+                    TVDiagnostics.log("catalogue", "retained=\(newer.episodes.count) received=\(result.episodes.count)")
+                    return newer
+                }
                 #endif
             }
             cacheDetail(result)
@@ -737,7 +740,7 @@ actor DramaAPI {
         detailOrder.removeAll { $0 == id }; detailOrder.append(id)
         var lifetime: TimeInterval = 6 * 3600
         #if os(tvOS)
-        if result.episodes.count < result.drama.episodeCount { lifetime = 60 }
+        lifetime = TVShowRecovery.cacheLifetime(result)
         #endif
         detailCache[id] = result
         detailExpiry[id] = Date().addingTimeInterval(lifetime)

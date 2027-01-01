@@ -72,25 +72,58 @@ enum TVDiagnostics {
 }
 
 enum TVShowRecovery {
+    static func covers(_ incoming: DramaDetail, previous: DramaDetail) -> Bool {
+        guard incoming.drama.id == previous.drama.id,
+              incoming.episodes.count >= previous.episodes.count else { return false }
+        let updated = Set(incoming.episodes.map(\.index))
+        return updated.isSuperset(of: previous.episodes.map(\.index))
+    }
+
+    // A link opened by ID can have no declared total. A successful response
+    // with five rows can look like 5/5. Only confirmed complete lists get 6 h.
+    static func cacheLifetime(_ detail: DramaDetail) -> TimeInterval {
+        guard detail.episodes.count >= detail.drama.episodeCount,
+              detail.serializing != true else { return 60 }
+        return detail.serializing == false ? 6 * 3600 : 300
+    }
+
     /// Retry only a read of the selected series. Mixed empty bodies and decoded empty lists
     /// count towards the same limit. Other calls to DramaAPI do not enter this policy.
     static func resolve(full: () async throws -> DramaDetail, publicListing: (() async throws -> DramaDetail)?,
+                        refreshing: Bool = false,
                         wait: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) async throws -> Show {
         let started = ProcessInfo.processInfo.systemUptime
+        var partial: Show?
         for attempt in 1...3 {
             try Task.checkCancellation()
             do {
                 let detail = try await TVCatalogueTransport.$attempt.withValue(attempt) {
-                    try await full()
+                    try await TVCatalogueTransport.$manual.withValue(refreshing) {
+                        try await full()
+                    }
                 }
                 try Task.checkCancellation()
                 guard !detail.episodes.isEmpty else { throw TVNetworkIssue.emptyListing }
                 TVDiagnostics.log("catalogue", "attempt=\(attempt) episodes=\(detail.episodes.count) announced=\(detail.drama.episodeCount)")
-                return Show(detail: detail)
+                let result = Show(detail: detail)
+                if let partial {
+                    return covers(detail, previous: partial.detail) ? result : partial
+                }
+                // Recheck an explicitly incomplete manual result once inside
+                // the same three-request budget. Never poll ongoing releases.
+                if refreshing, detail.serializing != true, detail.episodes.count < detail.drama.episodeCount,
+                   attempt < 3, ProcessInfo.processInfo.systemUptime - started < 6 {
+                    partial = result
+                    TVDiagnostics.log("catalogue", "partial=1 recheck=1")
+                    try await wait(400_000_000)
+                    continue
+                }
+                return result
             } catch {
                 try Task.checkCancellation()
                 TVDiagnostics.log("catalogue", "attempt=\(attempt) error=\(TVDiagnostics.code(error))")
                 guard TVNetworkIssue.transient(error) || error as? TVNetworkIssue == .emptyListing else { throw error }
+                if let partial { return partial }
                 if attempt < 3, ProcessInfo.processInfo.systemUptime - started < 6 {
                     try await wait(UInt64(attempt) * 400_000_000)
                     continue

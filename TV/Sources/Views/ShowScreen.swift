@@ -82,24 +82,20 @@ struct ShowScreen: View {
         let previous = show
         error = nil
         do {
-            let result = try await TVShowLoader.load(previous?.drama ?? card,
-                                                     allowPublic: previous == nil,
+            var query = previous?.drama ?? card
+            if let entry, entry.id == query.id {
+                query.episodeCount = max(query.episodeCount, entry.episodeIndex)
+            }
+            let result = try await TVShowLoader.load(query, allowPublic: previous?.isPublicListing ?? true,
                                                      forceRefresh: request > 0)
             guard !Task.isCancelled, request == attempt else { return }
-            if let previous, result.episodes.count <= previous.episodes.count {
-                let count = previous.episodes.count
-                guard result.episodes.count == count else {
-                    error = "本次仅返回 \(result.episodes.count) 集，已保留原目录的 \(count) 集。"
-                    return
-                }
-                error = "本次仍返回 \(count) 集，暂无新增分集。"
-                // Upgrade a public fallback to the primary catalogue even at the same length.
-                guard previous.isPublicListing, !result.isPublicListing else { return }
+            let update = previous?.refreshing(with: result)
+            let selected = update?.show ?? result
+            error = update?.notice
+            if previous == nil || (entry != nil && selected.episodes.count > (previous?.episodes.count ?? 0)) {
+                page = (selected.resume(entry)?.index ?? 0) / EpisodePages.size
             }
-            if previous == nil || entry != nil {
-                page = (result.resume(entry)?.index ?? 0) / EpisodePages.size
-            }
-            show = result
+            show = selected
             if result.isDemo && TestReel.smokeID != nil && !autoStarted {
                 autoStarted = true
                 playing = result.resume(nil)
@@ -135,20 +131,18 @@ struct ShowScreen: View {
                     Text(show.drama.summary).font(.system(size: 28)).lineSpacing(6)
                         .foregroundStyle(Palette.secondary).lineLimit(3)
                 }
-                if show.needsCatalogueRefresh {
+                if show.canRefreshCatalogue {
                     HStack(spacing: 18) {
-                        let source = show.isPublicListing ? "官网公开目录" : "当前目录"
-                        Text(error ?? "\(source)仅列出 \(show.episodes.count) 集，可重试完整目录。")
+                        let hint = error ?? show.catalogueHint
+                        Text(reloading ? "正在请求最新分集…" : hint)
                             .font(.system(size: 24)).foregroundStyle(Palette.peach).lineLimit(2)
-                        Button(reloading ? "正在重试…" : "重试完整目录") {
+                        Button(reloading ? "刷新中…" : (show.needsCatalogueRefresh ? "重试完整目录" : "刷新目录")) {
                             guard !reloading else { return }
                             reloading = true
                             attempt += 1
                         }
                         .prefersDefaultFocus(prefersRefresh(show), in: controls)
                     }.focusSection()
-                } else if let error {
-                    Text(error).font(.system(size: 24)).foregroundStyle(Palette.peach).lineLimit(2)
                 }
                 actions(show).padding(.top, 8)
                 if let warning = store.warning { Text(warning).font(.caption).foregroundStyle(Palette.peach) }
