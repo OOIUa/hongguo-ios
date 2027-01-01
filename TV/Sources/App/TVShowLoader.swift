@@ -10,6 +10,6 @@ enum TVShowLoader {
         }
         return try await TVShowRecovery.resolve(full: {
             try await DramaAPI.shared.detail(drama: card, retryEmpty: false, forceRefresh: forceRefresh)
-        }, publicListing: allowPublic ? fallback : nil)
+        }, publicListing: allowPublic ? fallback : nil, refreshing: forceRefresh)
     }
 }

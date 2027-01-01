@@ -7,10 +7,15 @@ import FoundationNetworking
 /// TVShowRecovery owns the retry budget. Each call here sends the original request once.
 enum TVCatalogueTransport {
     @TaskLocal static var attempt: Int = 0
+    @TaskLocal static var manual = false
 
     static func send(_ request: URLRequest, session: URLSession) async throws -> (Data, URLResponse) {
         try Task.checkCancellation()
-        let fresh = attempt == 3
+        var request = request
+        if manual { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        // Do not make a manual retry reuse the original pooled connection
+        // until a third attempt that a slow response may never reach.
+        let fresh = attempt == 3 || (manual && attempt == 1)
         let client = fresh
             ? URLSession(configuration: session.configuration, delegate: TVNoRedirect(), delegateQueue: nil)
             : session

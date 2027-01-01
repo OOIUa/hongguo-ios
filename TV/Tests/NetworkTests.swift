@@ -116,6 +116,75 @@ extension TVCoreTests {
         } catch TVNetworkIssue.emptyBody { expect(attempts == 3, "bounded manual retry") }
         print("PASS  TV directory 5/80 preview, partial menu, 5/5 final, manual refresh and resume at 6")
 
+        // Explicit refresh stays available when total metadata was omitted.
+        var ongoing = completeFive
+        ongoing.serializing = true
+        var finished = completeFive
+        finished.serializing = false
+        expect(Show(detail: completeFive).canRefreshCatalogue, "present 5/5 refresh even when the total is unknown")
+        expect(Show(detail: ongoing).needsCatalogueRefresh && !Show(detail: finished).needsCatalogueRefresh,
+               "distinguish ongoing and completed")
+        expect(!Show(detail: TestReel.detail).canRefreshCatalogue, "skip offline reel")
+        expect(TVShowRecovery.cacheLifetime(ongoing) == 60 && TVShowRecovery.cacheLifetime(preview) == 60 &&
+               TVShowRecovery.cacheLifetime(completeFive) == 300 &&
+               TVShowRecovery.cacheLifetime(finished) == 21600, "short TTL for unconfirmed totals")
+        let original = Show(detail: completeFive)
+        var replacement = completeFive.episodes
+        replacement[4] = Episode(id: "new5", index: 5, title: "new")
+        let changed = Show(detail: DramaDetail(drama: five, episodes: replacement))
+        let equalCount = original.refreshing(with: changed).show
+        expect(equalCount.episodes.last?.id == "new5" && equalCount.resume(entry)?.position == 0,
+               "take same-count correction without stale time")
+        expect(limited.refreshing(with: original).show.isPublicListing == false, "public to primary upgrade")
+        expect(original.refreshing(with: limited).show.isPublicListing == false, "no downgrade to public")
+        let hole = Array(replacement.prefix(4)) + [Episode(id: "new6", index: 6, title: "new")]
+        let sparse = Show(detail: DramaDetail(drama: seriesCard, episodes: hole))
+        expect(original.refreshing(with: sparse).show.episodes == original.episodes, "protect previous indices")
+        expect(restored.refreshing(with: limited).show.episodes.count == 80, "retain larger primary")
+        expect(limited.refreshing(with: restored).show.resume(entry)?.episode.index == 6, "manual refresh resumes at six")
+        expect(Browse.unique([five, seriesCard]).first?.episodeCount == 80, "keep stronger card count")
+
+        attempts = 0
+        let verified = try await TVShowRecovery.resolve(full: {
+            attempts += 1
+            expect(TVCatalogueTransport.manual, "manual refresh scope")
+            return attempts == 1 ? preview : restored.detail
+        }, publicListing: nil, refreshing: true, wait: { _ in })
+        expect(attempts == 2 && verified.episodes.count == 80 && !TVCatalogueTransport.manual,
+               "known incomplete primary gets one bounded recheck")
+        attempts = 0
+        let preserved = try await TVShowRecovery.resolve(full: {
+            attempts += 1
+            if attempts == 1 { return preview }
+            throw TVNetworkIssue.emptyBody
+        }, publicListing: nil, refreshing: true, wait: { _ in })
+        expect(attempts == 2 && preserved.episodes.count == 5, "recheck cannot erase a usable response")
+        attempts = 0
+        _ = try await TVShowRecovery.resolve(full: {
+            attempts += 1
+            return ongoing
+        }, publicListing: nil, refreshing: true, wait: { _ in })
+        expect(attempts == 1, "no automatic recheck of a running series")
+        attempts = 0
+        do {
+            _ = try await TVShowRecovery.resolve(full: {
+                attempts += 1
+                if attempts == 1 { return preview }
+                throw TVNetworkIssue.http(429)
+            }, publicListing: { fatalError("no public call on a refusal") }, refreshing: true, wait: { _ in })
+            fatalError("refusal ignored")
+        } catch TVNetworkIssue.http(429) { expect(attempts == 2, "rate limit stops immediately") }
+        attempts = 0
+        let publicSix = DramaDetail(drama: seriesCard, episodes: Array(restored.episodes.prefix(6)))
+        let refreshedPublic = try await TVShowRecovery.resolve(full: {
+            attempts += 1
+            throw TVNetworkIssue.emptyBody
+        }, publicListing: { publicSix }, refreshing: true, wait: { _ in })
+        let grown = limited.refreshing(with: refreshedPublic)
+        expect(attempts == 3 && grown.show.episodes.count == 6 && grown.show.isPublicListing &&
+               grown.notice.contains("空响应"), "public can grow but remains identified as a fallback")
+        print("PASS  Same-size replacement, incomplete recheck, publication status, no downgrade and 5 to 6 public refresh")
+
         let signed = "https://cdn.invalid/path.image?value=a%2Fb%3D&key=AB+1"
         let cover = TVArtwork.searchCover([["cover": "file:///not-allowed"], ["series_cover": ["url_list": ["", signed]]]])
         expect(cover == signed, "preserve valid query bytes")
