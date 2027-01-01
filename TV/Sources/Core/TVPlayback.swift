@@ -10,8 +10,36 @@ struct Show: Sendable {
     var isDemo: Bool { drama.id == TestReel.id }
     // The declared count can include episodes that have not aired. It is a
     // refresh hint only, never authority to generate IDs or refuse a short list.
+    var canRefreshCatalogue: Bool { !isDemo }
     var needsCatalogueRefresh: Bool {
-        !isDemo && (isPublicListing || episodes.count < drama.episodeCount)
+        canRefreshCatalogue && (isPublicListing || detail.serializing == true || episodes.count < drama.episodeCount)
+    }
+
+    var catalogueHint: String {
+        let count = episodes.count
+        let total = drama.episodeCount > count ? "（标注共 \(drama.episodeCount) 集）" : ""
+        if isPublicListing {
+            let why = primaryIssue == "emptyBody" ? "主目录返回空响应" : "主目录暂不可用"
+            return "\(why)，官网公开目录有 \(count) 集\(total)。"
+        }
+        if detail.serializing == true { return "连载中，当前有 \(count) 集\(total)。" }
+        return "当前目录有 \(count) 集\(total)。"
+    }
+
+    // Same-size refreshes may replace upstream identifiers, titles or status.
+    // Never splice two responses together or apply progress to a new identifier.
+    func refreshing(with incoming: Show) -> (show: Show, notice: String) {
+        guard incoming.drama.id == drama.id,
+              !incoming.isPublicListing || isPublicListing,
+              TVShowRecovery.covers(incoming.detail, previous: detail) else {
+            return (self, "新目录未覆盖原有分集，已保留原目录的 \(episodes.count) 集。")
+        }
+        if incoming.isPublicListing { return (incoming, incoming.catalogueHint) }
+        if incoming.needsCatalogueRefresh { return (incoming, "已刷新。" + incoming.catalogueHint) }
+        let changed = isPublicListing || episodes != incoming.episodes ||
+            detail.serializing != incoming.detail.serializing || drama.episodeCount != incoming.drama.episodeCount
+        return (incoming, changed ? "目录已更新，当前有 \(incoming.episodes.count) 集。" :
+            "已刷新，当前仍有 \(episodes.count) 集。")
     }
 
     /// Use upstream episode identifiers, including those of creator albums.
