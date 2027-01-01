@@ -95,6 +95,9 @@ final class FeedPlaybackHandoff {
 @MainActor
 final class PlayerSession: ObservableObject {
     @Published private(set) var detail: DramaDetail
+    #if os(tvOS)
+    private(set) var needsCatalogueRefresh: Bool
+    #endif
     let app: AppModel
     let offlineOnly: Bool
     private(set) var recordsLocalHistory: Bool
@@ -215,8 +218,11 @@ final class PlayerSession: ObservableObject {
     init(request: PlaybackRequest, app: AppModel, sound: PlaybackSound? = nil) {
         self.sound = sound ?? .shared
         detail = request.detail; index = request.index; initialPosition = request.position
+        #if os(tvOS)
+        needsCatalogueRefresh = request.needsCatalogueRefresh
+        #endif
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         offlineOnly = request.offlineOnly
         #else
         offlineOnly = false
@@ -320,7 +326,7 @@ final class PlayerSession: ObservableObject {
         if !keepVisibleFrame { videoSize = .zero }
 
         var downloaded: String?
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if (offlineOnly || checkQualityFallback == nil),
            let local = DownloadLibrary.shared.local(detail.drama, nextEpisode) {
             if let cached = preparedURL { Task { await MediaPreparer.shared.unpin(cached) } }
@@ -493,6 +499,32 @@ final class PlayerSession: ObservableObject {
         return next
     }
 
+    private var usesSystemControls: Bool {
+        #if os(tvOS)
+        return true
+        #else
+        return pictureInPicture
+        #endif
+    }
+
+    #if os(tvOS)
+    var episodeFinished: Bool { finished }
+
+    var shouldResumeOnReturn: Bool {
+        guard !stopped, !finished, error == nil, endMessage == nil else { return false }
+        if preparing || initialSeekPending { return desiredAutoPlay }
+        return (player?.rate ?? 0) > 0
+    }
+
+    func resumeAfterSceneChange() {
+        guard !stopped, !finished, error == nil, endMessage == nil, sceneActive else { return }
+        // A seek or preparation already in flight will honor the updated intent.
+        // Starting the player now could flash the previous item or jump to zero.
+        if preparing || initialSeekPending { resumePlaybackIntent() }
+        else if (player?.rate ?? 0) == 0 { toggle() }
+    }
+    #endif
+
     // Read current state on the main actor. A KVO event from the previous item may
     // arrive after .playing and otherwise leave the new episode showing a spinner.
     private func refreshPlaybackState() {
@@ -504,7 +536,7 @@ final class PlayerSession: ObservableObject {
         // PiP's Play button can start AVPlayer directly after an audio interruption.
         // Restore the stream and the intent used by both queued and ordinary handoffs.
         // Read the live rate: a delayed status callback must never undo a pause.
-        if pictureInPicture, !desiredAutoPlay, qp.rate > 0, playing || waiting,
+        if usesSystemControls, !desiredAutoPlay, qp.rate > 0, playing || waiting,
            !initialSeekPending, !scrubbing, !resumeAfterGesture {
             resumePlaybackIntent()
             applyPlaybackRate()
@@ -787,7 +819,14 @@ final class PlayerSession: ObservableObject {
         prefetchStarted = false
         load(index: index, startAt: currentPos, autoPlay: shouldAutoPlay, seamless: true, checkQualityFallback: normalized)
     }
-    func beginHold() { guard isPlaying, rendered, !scrubbing, !holding else { return }; holding = true; player?.rate = holdSpeed; Haptics.holdSpeedBegan() }
+    func beginHold() {
+        guard isPlaying, rendered, !scrubbing, !holding else { return }
+        holding = true
+        player?.rate = holdSpeed
+        #if !os(tvOS)
+        Haptics.holdSpeedBegan()
+        #endif
+    }
     func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { player?.rate = playbackRate } }
 
     func toggleSpeedLock() -> Bool {
@@ -868,12 +907,12 @@ final class PlayerSession: ObservableObject {
     }
     private func itemFailed(_ message: String, failure: Error?) {
         guard !stopped, !finished, retryTask == nil else { return }
-        // The system PiP controls can pause AVPlayer directly, without calling pause() here.
-        let pausedInPiP = pictureInPicture && rendered && !isPlaying && !buffering && player?.timeControlStatus == .paused
+        // PiP and the Siri Remote can pause AVPlayer without calling pause() here.
+        let systemPaused = usesSystemControls && rendered && !isPlaying && !buffering && player?.timeControlStatus == .paused
         seamlessTransition = false
         error = message
         buffering = false
-        if currentStream != nil, !pausedInPiP { scheduleRetry(for: failure) }
+        if currentStream != nil, !systemPaused { scheduleRetry(for: failure) }
         if retryTask == nil { pause() }
     }
 
@@ -1079,6 +1118,14 @@ final class PlayerSession: ObservableObject {
                 endMessage = "本集已播完，上滑观看下一集"
             }
         } else {
+            #if os(tvOS)
+            // Exhausting a partial catalogue is not evidence that the season ended.
+            if needsCatalogueRefresh {
+                endMessage = "已播完当前目录的分集"
+                updateNowPlayingInfo()
+                return
+            }
+            #endif
             endMessage = "已播完最后一集"
             if !offlineOnly, detail.serializing != true {
                 let ticket = playID
@@ -1089,7 +1136,9 @@ final class PlayerSession: ObservableObject {
     }
 
     private var isAppBackgrounded: Bool {
-        #if os(iOS)
+        #if os(tvOS)
+        return !sceneActive
+        #elseif os(iOS)
         return UIApplication.shared.applicationState == .background
         #else
         return false
@@ -1123,7 +1172,13 @@ final class PlayerSession: ObservableObject {
         }
         let loading = "正在加载\(next.season)…"
         endMessage = loading
+        #if os(tvOS)
+        // Keep the new season's listing provenance for its own end-of-catalogue decision.
+        let nextShow = try? await TVShowLoader.load(next.drama)
+        let loaded = nextShow?.detail
+        #else
         let loaded = try? await app.libraryDetail(next.drama)
+        #endif
         if playID == ticket, finished, endMessage == loading { endMessage = "已播完最后一集" }
         guard current() else { return }
         sleepTimer.refresh()
@@ -1146,6 +1201,9 @@ final class PlayerSession: ObservableObject {
         index = 0
         duration = 0
         lockedSpeed = nil
+        #if os(tvOS)
+        needsCatalogueRefresh = nextShow?.needsCatalogueRefresh ?? true
+        #endif
         detail = loaded
         #if os(iOS)
         MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = loaded.episodes.count > 1
@@ -1204,7 +1262,7 @@ final class PlayerSession: ObservableObject {
         let next = detail.episodes[index + 1], ticket = playID, quality = app.playbackQuality
         warmEpisodeID = next.id
         warmQuality = quality
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if let (url, definition) = DownloadLibrary.shared.local(detail.drama, next) {
             // Persistent downloads are never owned or pinned by the disposable media cache.
             warmDownload = url

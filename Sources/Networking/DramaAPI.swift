@@ -233,25 +233,49 @@ actor DramaAPI {
         return DramaPage(dramas: page, hasMore: !page.isEmpty && (start + page.count < cursor.results.count || cursor.hasMore), nextOffset: start + page.count)
     }
 
-    func detail(drama: Drama, minimumEpisodeIndex: Int = 0) async throws -> DramaDetail {
+    func detail(drama: Drama, minimumEpisodeIndex: Int = 0, retryEmpty: Bool = true,
+                forceRefresh: Bool = false) async throws -> DramaDetail {
         guard ProtocolJSON.identifier(drama.id) != nil else { throw HGError.message("剧集编号无效") }
-        if let cached = cachedDetail(drama.id), cached.latestEpisodeIndex >= minimumEpisodeIndex { return cached }
-        // The website now lists only preview episodes. Retry empty catalogue data, never explicit refusals.
-        for attempt in 0..<3 {
+        // A manual refresh must bypass both lookups, including the one after await.
+        func reuse() -> DramaDetail? {
+            guard !forceRefresh, let cached = cachedDetail(drama.id),
+                  cached.latestEpisodeIndex >= minimumEpisodeIndex else { return nil }
+            #if os(tvOS)
+            guard cached.drama.episodeCount >= drama.episodeCount else { return nil }
+            TVDiagnostics.log("catalogue", "cache=hit episodes=\(cached.episodes.count)")
+            #endif
+            return cached
+        }
+        if let cached = reuse() { return cached }
+        // TVShowRecovery shares one budget for transport errors and empty catalogues.
+        // Other callers keep the previous retry policy for decoded empty lists.
+        for attempt in 0..<(retryEmpty ? 3 : 1) {
             if attempt > 0 { try await Task.sleep(nanoseconds: 400_000_000) }
             let data = try await catalogue(ids: [drama.id])
             // A concurrent follow refresh may have populated the cache while we were waiting.
-            if let cached = cachedDetail(drama.id), cached.latestEpisodeIndex >= minimumEpisodeIndex { return cached }
+            if let cached = reuse() { return cached }
             let video = Self.catalogueVideo(drama.id, in: data)
+            #if os(tvOS)
+            guard !Self.albumUnavailable(video) else { throw HGError.message("本剧当前不可用。") }
+            #endif
             guard let result = try await resolveDetail(drama, video: video), result.latestEpisodeIndex >= minimumEpisodeIndex else {
                 if ProtocolJSON.text(video["content_type"]) == "1003" { throw HGError.message("暂未取得完整的合集分集列表") }
                 continue
             }
-            if let newer = cachedDetail(drama.id), newer.latestEpisodeIndex > result.latestEpisodeIndex { return newer }
+            if let newer = cachedDetail(drama.id) {
+                if newer.latestEpisodeIndex > result.latestEpisodeIndex { return newer }
+                #if os(tvOS)
+                if newer.episodes.count > result.episodes.count { return newer }
+                #endif
+            }
             cacheDetail(result)
             return result
         }
+        #if os(tvOS)
+        throw TVNetworkIssue.emptyListing
+        #else
         throw HGError.message("暂未取得分集列表")
+        #endif
     }
 
     /// Pass only followDrama snapshots here. Their counts represent known playable episodes,
@@ -337,12 +361,16 @@ actor DramaAPI {
         }
         guard !episodes.isEmpty else { return nil }
         episodes.sort { $0.index < $1.index }
+        var announced = max(episodes.count, ProtocolJSON.integer(video["episode_cnt"]))
+        #if os(tvOS)
+        announced = max(announced, drama.episodeCount, episodes.last?.index ?? 0)
+        #endif
         let updated = Drama(
             id: drama.id,
             title: firstText(video["series_title"], drama.title),
             coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)),
             summary: intro.isEmpty ? drama.summary : intro,
-            episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])),
+            episodeCount: announced,
             firstEpisodeVID: episodes.first?.id ?? drama.firstEpisodeVID,
             commentCount: max(episodes.first?.commentCount ?? 0, drama.commentCount),
             score: Self.reviewRating(video) ?? drama.score,
@@ -707,7 +735,12 @@ actor DramaAPI {
     private func cacheDetail(_ result: DramaDetail) {
         let id = result.drama.id
         detailOrder.removeAll { $0 == id }; detailOrder.append(id)
-        detailCache[id] = result; detailExpiry[id] = Date().addingTimeInterval(6 * 3600)
+        var lifetime: TimeInterval = 6 * 3600
+        #if os(tvOS)
+        if result.episodes.count < result.drama.episodeCount { lifetime = 60 }
+        #endif
+        detailCache[id] = result
+        detailExpiry[id] = Date().addingTimeInterval(lifetime)
         while detailOrder.count > 80 { let oldest = detailOrder.removeFirst(); detailCache.removeValue(forKey: oldest); detailExpiry.removeValue(forKey: oldest) }
     }
 
@@ -1169,7 +1202,13 @@ actor DramaAPI {
         request.httpMethod = body == nil ? "GET" : "POST"; request.httpBody = body; request.httpShouldHandleCookies = false
         for (name,value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         return try await Self.responseData(for: request, playback: playback, retryTransientGET: retryTransientGET) {
-            try await session.data(for: $0)
+            #if os(tvOS)
+            if !playback, Self.playbackDeadline == nil, TVCatalogueTransport.attempt > 0,
+               $0.url?.path == "/novel/player/multi_video_detail/v1" {
+                return try await TVCatalogueTransport.send($0, session: session)
+            }
+            #endif
+            return try await session.data(for: $0)
         }
     }
 
@@ -1219,6 +1258,15 @@ actor DramaAPI {
             (data, response) = try await attempt(until: deadline)
         }
         try Task.checkCancellation()
+        #if os(tvOS)
+        // Only the read-only catalogue participates in TV detail recovery. A 2xx with no
+        // body previously escaped before the decoded-empty catalogue loop could run.
+        if !playback, playbackDeadline == nil, request.url?.path == "/novel/player/multi_video_detail/v1",
+           let http = response as? HTTPURLResponse {
+            TVDiagnostics.log("catalogue", "http=\(http.statusCode) bytes=\(data.count)")
+            try TVNetworkIssue.checkResponse(http, empty: data.isEmpty)
+        }
+        #endif
         if playback || playbackDeadline != nil, let http = response as? HTTPURLResponse {
             try checkPlaybackHTTP(http)
         }
@@ -1259,9 +1307,14 @@ actor DramaAPI {
         let count = max(ProtocolJSON.integer(vd["episode_cnt"]),ProtocolJSON.integer(vdata["episode_cnt"]),ProtocolJSON.integer(inner["episode_cnt"]))
         guard count > 0 else { return nil }
         let highlight = ProtocolJSON.dictionary(ProtocolJSON.dictionary(cell["search_high_light"])["title"])
+        #if os(tvOS)
+        let cover = TVArtwork.searchCover([vdata, inner, vd, cell])
+        #else
+        let cover = firstText(vdata["cover"],inner["series_cover"])
+        #endif
         return parseDrama(["series_id":firstText(cell["book_id"],cell["search_result_id"],cell["series_id"]),
             "title":firstText(highlight["text"],vd["series_title"],vdata["title"],inner["series_title"]),"episode_cnt":count,
-            "cover":firstText(vdata["cover"],inner["series_cover"]),"series_intro":firstText(inner["series_intro"],vd["series_intro"]),
+            "cover":cover,"series_intro":firstText(inner["series_intro"],vd["series_intro"]),
             "copyright":firstText(vdata["copyright"],inner["copyright"]),"vid":firstText(vdata["vid"],inner["vid"])])
     }
     private func firstText(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }

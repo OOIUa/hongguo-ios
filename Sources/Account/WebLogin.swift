@@ -87,15 +87,52 @@ enum WebLoginRules {
         guard !image.isEmpty else { throw HGError.message("登录二维码为空") }
         return image
     }
-    /// `expire_time` is either a lifetime in seconds or a Unix timestamp.
-    static func qrLifetime(_ raw: Any?, now: Date = Date()) -> Int {
-        let value = raw == nil ? 180 : Int64(ProtocolJSON.integer(raw))
-        let seconds = value > 1_000_000_000 ? value - Int64(now.timeIntervalSince1970) : value
-        return Int(min(max(seconds, 0), 600))
+    struct QRExpiry {
+        enum Clock: String { case server, device, duration, fallback }
+        let clock: Clock
+        let reportedSeconds: Int?
+        var absoluteDeadline: Date?
+        // Keep the existing client safety limit. 180 is only an estimate when the field is missing.
+        var lifetime: Int { min(max(reportedSeconds ?? 180, 0), 600) }
+
+        func deadline(receivedAt: Date) -> Date {
+            let localEnd = receivedAt.addingTimeInterval(TimeInterval(lifetime))
+            // When the clocks agree, include time spent delivering/decoding the response.
+            // If the device clock is skewed, prefer the interval from the server instead.
+            guard let absoluteDeadline, abs(absoluteDeadline.timeIntervalSince(localEnd)) <= 5 else { return localEnd }
+            return min(absoluteDeadline, localEnd)
+        }
     }
-    enum QRStatus: Equatable { case waiting, confirmed(redirect: String), expired }
+
+    /// Compare an absolute expire_time with the Date header of this same response. An Apple TV
+    /// with a fast or slow clock should get the same interval as a correctly set device.
+    static func qrExpiry(_ raw: Any?, httpDate: String? = nil, now: Date = Date()) -> QRExpiry {
+        guard let raw else { return QRExpiry(clock: .fallback, reportedSeconds: nil) }
+        let value = ProtocolJSON.int64(raw)
+        guard value > 1_000_000_000 else {
+            return QRExpiry(clock: .duration, reportedSeconds: max(0, Int(value)))
+        }
+        let unix = value >= 1_000_000_000_000 ? value / 1000 : value
+        let server = httpDate.flatMap { text -> Date? in
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            return formatter.date(from: text)
+        }
+        let reference = Int64((server ?? now).timeIntervalSince1970)
+        return QRExpiry(clock: server == nil ? .device : .server,
+                        reportedSeconds: max(0, Int(unix - reference)),
+                        absoluteDeadline: Date(timeIntervalSince1970: TimeInterval(unix)))
+    }
+    static func qrLifetime(_ raw: Any?, now: Date = Date()) -> Int {
+        qrExpiry(raw, now: now).lifetime
+    }
+    enum QRStatus: Equatable { case waiting, scanned, confirmed(redirect: String), expired, refused }
     static func qrStatus(_ data: [String: Any]) -> QRStatus {
-        switch ProtocolJSON.text(data["status"]) {
+        switch ProtocolJSON.text(data["status"]).lowercased() {
+        case "2", "scanned": return .scanned
+        case "4", "refused", "cancelled", "canceled": return .refused
         case "5", "expired": return .expired
         case "3", "confirmed": return .confirmed(redirect: ProtocolJSON.text(data["redirect_url"]))
         default: return .waiting
@@ -131,23 +168,42 @@ final class WebLogin {
 
     // MARK: QR
 
-    func qr() async throws -> (image: Data, lifetime: Int) {
-        let data = try checked(await call("passport/web/get_qrcode/", params: ["next": base.absoluteString]))
+    struct QRCode {
+        let image: Data
+        let expiry: WebLoginRules.QRExpiry
+        let receivedAt: Date
+        var lifetime: Int { expiry.lifetime }
+        var deadline: Date { expiry.deadline(receivedAt: receivedAt) }
+    }
+
+    func qr() async throws -> QRCode {
+        let result = try await callWithDate("passport/web/get_qrcode/", params: ["next": base.absoluteString])
+        let receivedAt = Date()
+        let data = try checked(result.reply)
         token = ProtocolJSON.text(data["token"])
         guard !token.isEmpty else { throw HGError.message("登录二维码信息缺失") }
-        return (try WebLoginRules.qrImage(ProtocolJSON.text(data["qrcode"])), WebLoginRules.qrLifetime(data["expire_time"]))
+        let expiry = WebLoginRules.qrExpiry(data["expire_time"], httpDate: result.date, now: receivedAt)
+        return QRCode(image: try WebLoginRules.qrImage(ProtocolJSON.text(data["qrcode"])), expiry: expiry, receivedAt: receivedAt)
     }
     /// True once the scan is confirmed and the website has issued a session.
     func poll() async throws -> Bool {
+        switch try await pollStatus() {
+        case .expired: throw HGError.message("二维码已过期，请重新获取")
+        case .refused: throw HGError.message("手机已取消登录")
+        case .waiting, .scanned: return false
+        case .confirmed: return hasSession
+        }
+    }
+    /// The TV stops showing and renewing the code before following a confirmation redirect.
+    func pollStatus(onConfirmation: () -> Void = {}) async throws -> WebLoginRules.QRStatus {
         guard !token.isEmpty else { throw HGError.message("请先获取二维码") }
         let data = try checked(await call("passport/web/check_qrconnect/", params: ["next": base.absoluteString, "token": token]))
-        switch WebLoginRules.qrStatus(data) {
-        case .expired: throw HGError.message("二维码已过期，请重新获取")
-        case .waiting: return false
-        case .confirmed(let redirect):
+        let status = WebLoginRules.qrStatus(data)
+        if case .confirmed(let redirect) = status {
+            onConfirmation()
             if !redirect.isEmpty { try await finishRedirect(redirect) }
-            return hasSession
         }
+        return status
     }
     private func finishRedirect(_ value: String) async throws {
         guard var url = URL(string: value, relativeTo: base)?.absoluteURL else { throw HGError.message("登录确认地址无效") }
@@ -213,6 +269,9 @@ final class WebLogin {
     private func sameOrigin(_ url: URL) -> Bool { url.scheme == base.scheme && url.host == base.host && url.port == base.port }
 
     private func call(_ path: String, form: [String: String]? = nil, params: [String: String] = [:]) async throws -> [String: Any] {
+        try await callWithDate(path, form: form, params: params).reply
+    }
+    private func callWithDate(_ path: String, form: [String: String]? = nil, params: [String: String] = [:]) async throws -> (reply: [String: Any], date: String?) {
         var components = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         let common = ["aid": "513755", "passport_jssdk_version": "3.4.10", "passport_jssdk_type": "normal",
                       "account_sdk_source": "web", "is_from_ttaccountsdk": "1", "language": "zh"]
@@ -232,9 +291,9 @@ final class WebLogin {
         }
         let result = try await execute(request)
         guard result.redirect == nil else { throw HGError.message("登录接口返回了意外跳转") }
-        return try ProtocolJSON.object(result.body)
+        return (try ProtocolJSON.object(result.body), result.date)
     }
-    private func execute(_ original: URLRequest) async throws -> (body: Data, redirect: URL?) {
+    private func execute(_ original: URLRequest) async throws -> (body: Data, redirect: URL?, date: String?) {
         guard !cancelled else { throw CancellationError() }
         guard let url = original.url, sameOrigin(url) else { throw HGError.message("不支持的登录地址") }
         var request = original
@@ -250,11 +309,11 @@ final class WebLogin {
                 throw HGError.message("登录确认地址无效")
             }
             guard sameOrigin(next) else { throw HGError.message("登录确认跳转到不支持的站点") }
-            return (Data(), next)
+            return (Data(), next, nil)
         }
         guard (200...299).contains(http.statusCode) else { throw HGError.message("账号请求失败（HTTP \(http.statusCode)）") }
         guard body.count <= 2 * 1024 * 1024 else { throw HGError.message("账号接口响应过大") }
-        return (body, nil)
+        return (body, nil, http.value(forHTTPHeaderField: "Date"))
     }
     private func store(_ response: HTTPURLResponse, for url: URL) {
         let fields = response.allHeaderFields.reduce(into: [String: String]()) { result, item in

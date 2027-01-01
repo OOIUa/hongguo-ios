@@ -1,0 +1,7 @@
+{
+  "info": {"author": "xcode", "version": 1},
+  "images": [
+    {"filename":"Back-400x240.png", "idiom":"tv", "scale":"1x"},
+    {"filename":"Back-800x480.png", "idiom":"tv", "scale":"2x"}
+  ]
+}
