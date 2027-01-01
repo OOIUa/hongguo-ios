@@ -63,7 +63,7 @@ class PackageChecks(unittest.TestCase):
                 self.build(**values)
 
     def test_reject_broken_archive(self):
-        for values in (dict(mode=0o644), dict(omit='DemoTall.mp4'), dict(omit='Assets.car'),
+        for values in (dict(mode=0o644), dict(omit='DemoTall.mp4'), dict(omit='BenchTall1080.mp4'), dict(omit='Assets.car'),
                        dict(extra='../outside'), dict(omit='PrivacyInfo.xcprivacy'), dict(omit='UpstreamVideoTab.js')):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.build(**values)

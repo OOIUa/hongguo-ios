@@ -14,6 +14,7 @@ APP = 'Payload/HongguoTV.app/'
 REQUIRED = ('Assets.car', 'PrivacyInfo.xcprivacy', 'DemoWide.mp4', 'DemoTall.mp4',
             'Brand.png', 'TV-Notice.txt', 'GPL-3.0.txt', 'ThirdPartyNotices.txt', 'hongguo-web-MIT.txt',
             'BufferRuntime.js', 'PlayerSignV5.js', 'PureSign.js', 'UpstreamVideoTab.js')
+REQUIRED += tuple(f'Bench{side}{height}.mp4' for side in ('Tall', 'Wide') for height in (540, 720, 1080))
 
 
 def require(condition, reason):

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+import Combine
 import AVKit
 import AVFoundation
 import UIKit
@@ -12,6 +13,7 @@ struct PlayerScreen: View {
     @State private var running = false
     @State private var resumeOnReturn: UUID?
     @State private var reported = false
+    @AppStorage("tv.showEnhancementHUD") private var showEnhancementHUD = true
 
     init(route: PlayRoute, store: Store) {
         _session = StateObject(wrappedValue: PlayerSession(request: PlaybackRequest(route), app: store))
@@ -21,7 +23,8 @@ struct PlayerScreen: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let player = session.player {
-                SystemPlayer(player: player, session: session, timer: session.sleepTimer, settings: session.app, exit: { dismiss() })
+                SystemPlayer(player: player, session: session, timer: session.sleepTimer, settings: session.app,
+                             showEnhancementHUD: $showEnhancementHUD, exit: { dismiss() })
                     .ignoresSafeArea()
                     .disabled(session.error != nil || session.endMessage != nil)
             }
@@ -73,6 +76,10 @@ struct PlayerScreen: View {
             if scene != .active { updateScene(scene) }
         }
         .onChange(of: scene) { _, phase in updateScene(phase) }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            session.enhancementThermalChanged()
+        }
         .onChange(of: session.position) { _, position in
             #if DEBUG
             guard !reported, let runID = TestReel.smokeID,
@@ -119,6 +126,55 @@ struct PlayerScreen: View {
     }
 }
 
+/// AVKit places this noninteractive view between the picture and its controls.
+/// Keep the lower part of the picture clear for captions and the transport bar.
+@MainActor
+private final class EnhancementOverlay {
+    private let panel = UIStackView()
+    private let labels = (0..<3).map { _ in UILabel() }
+    private var previous: [String] = []
+
+    init() {
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.isUserInteractionEnabled = false
+        panel.axis = .vertical
+        panel.spacing = 4
+        panel.isLayoutMarginsRelativeArrangement = true
+        panel.directionalLayoutMargins = .init(top: 12, leading: 18, bottom: 12, trailing: 18)
+        panel.backgroundColor = UIColor.black.withAlphaComponent(0.8)
+        panel.layer.cornerRadius = 14
+        for (index, label) in labels.enumerated() {
+            label.font = .monospacedDigitSystemFont(ofSize: index == 0 ? 26 : 23, weight: index == 0 ? .semibold : .medium)
+            label.textColor = .white
+            label.adjustsFontSizeToFitWidth = true
+            label.minimumScaleFactor = 0.75
+            panel.addArrangedSubview(label)
+        }
+    }
+
+    func update(in overlay: UIView?, lines: [String]) {
+        guard let overlay else { return }
+        if !lines.isEmpty, panel.superview !== overlay {
+            overlay.addSubview(panel)
+            let safe = overlay.safeAreaLayoutGuide
+            NSLayoutConstraint.activate([
+                panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 28),
+                panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 24),
+                panel.widthAnchor.constraint(lessThanOrEqualTo: safe.widthAnchor, multiplier: 0.46)
+            ])
+        }
+        guard previous != lines else { return }
+        previous = lines
+        panel.isHidden = lines.isEmpty
+        for (index, label) in labels.enumerated() {
+            label.text = lines.indices.contains(index) ? lines[index] : nil
+            label.isHidden = label.text == nil
+        }
+    }
+
+    func remove() { panel.removeFromSuperview() }
+}
+
 /// AVKit owns the remote, scrubbing and native transport controls. The original
 /// PlayerSession owns playback, transitions, retries and history on both platforms.
 @MainActor
@@ -127,6 +183,7 @@ private struct SystemPlayer: UIViewControllerRepresentable {
     @ObservedObject var session: PlayerSession
     @ObservedObject var timer: SleepTimerController
     @ObservedObject var settings: Store
+    @Binding var showEnhancementHUD: Bool
     let exit: () -> Void
 
     @MainActor final class Coordinator {
@@ -134,6 +191,7 @@ private struct SystemPlayer: UIViewControllerRepresentable {
         var observation: NSKeyValueObservation?
         weak var lastItem: AVPlayerItem?
         var lastMenu: MenuState?
+        let enhancementOverlay = EnhancementOverlay()
     }
 
     struct MenuState: Equatable {
@@ -145,6 +203,10 @@ private struct SystemPlayer: UIViewControllerRepresentable {
         let currentPercent: Int
         let buffered: Int
         let preloadDepth: Int
+        let enhancement: EnhancementPreferences
+        let showEnhancementHUD: Bool
+        let actual: String
+        let work: String
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -171,11 +233,16 @@ private struct SystemPlayer: UIViewControllerRepresentable {
         if controller.player !== player { controller.player = player }
         controller.videoGravity = settings.crop ? .resizeAspectFill : .resizeAspect
         if player.defaultRate != session.effectiveSpeed { player.defaultRate = session.effectiveSpeed }
+        // Refresh the overlay independently so live measurements never reset menu focus.
+        let coordinator = context.coordinator
+        coordinator.enhancementOverlay.update(in: controller.contentOverlayView,
+                                              lines: showEnhancementHUD ? session.enhancementHUD : [])
         let state = MenuState(ticket: session.playID, index: session.index, quality: settings.playbackQuality,
                               speed: session.effectiveSpeed, mode: timer.mode, currentPercent: cachedPercent,
                               buffered: session.bufferedEpisodes,
-                              preloadDepth: settings.preloadNext ? settings.preloadDepth : 0)
-        let coordinator = context.coordinator
+                              preloadDepth: settings.preloadNext ? settings.preloadDepth : 0,
+                              enhancement: settings.enhancement, showEnhancementHUD: showEnhancementHUD,
+                              actual: session.enhancementLabel, work: session.enhancementProgress)
         guard state != coordinator.lastMenu || coordinator.lastItem !== player.currentItem else { return }
         coordinator.lastMenu = state
         coordinator.lastItem = player.currentItem
@@ -196,6 +263,7 @@ private struct SystemPlayer: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
         coordinator.observation?.invalidate()
+        coordinator.enhancementOverlay.remove()
         coordinator.session = nil
         controller.player = nil
         controller.transportBarCustomMenuItems = []
@@ -247,8 +315,38 @@ private struct SystemPlayer: UIViewControllerRepresentable {
                 status.append(UIAction(title: "后续已缓存  \(session.bufferedEpisodes) / \(goal) 集", attributes: .disabled) { _ in })
             }
         }
+        status.append(UIAction(title: "本集 · " + session.enhancementLabel, attributes: .disabled) { _ in })
+        if let timing = session.episodeRenderTime {
+            status.append(UIAction(title: timing, attributes: .disabled) { _ in })
+        }
+        status.append(UIAction(title: "增强状态", state: showEnhancementHUD ? .on : .off) {
+            [visibility = $showEnhancementHUD] _ in visibility.wrappedValue.toggle()
+        })
+        let modes = EnhancementMode.available.map { mode in
+            UIAction(title: mode.title, state: settings.enhancement.mode == mode ? .on : .off) { [weak settings, weak session] _ in
+                settings?.enhancement.mode = mode
+                session?.enhancementChanged()
+            }
+        }
+        status.append(UIMenu(title: "画质增强 · " + settings.enhancement.mode.title, children: modes))
+        if settings.enhancement.mode != .original, EnhancementTiming.canExport {
+            if settings.enhancement.mode != .smooth {
+                let timing = EnhancementTiming.allCases.map { value in
+                    UIAction(title: value.title, state: settings.enhancement.timing == value ? .on : .off) { [weak settings, weak session] _ in
+                        settings?.enhancement.timing = value
+                        session?.enhancementChanged()
+                    }
+                }
+                status.append(UIMenu(title: "增强时机 · " + settings.enhancement.timing.title, children: timing))
+            }
+            if settings.enhancement.preparesFiles {
+                let info = session.offlineOnly ? "仅处理在线剧集的后续缓存" :
+                    (settings.preloadNext ? session.enhancementProgress : "请在播放设置中开启提前缓存")
+                status.append(UIAction(title: info, attributes: .disabled) { _ in })
+            }
+        }
         if !status.isEmpty {
-            items.append(UIMenu(title: "缓存进度", image: UIImage(systemName: "arrow.down.circle"), children: status))
+            items.append(UIMenu(title: "画质与缓存", image: UIImage(systemName: "sparkles"), children: status))
         }
         var delays: [UIAction] = [
             UIAction(title: "关闭定时", state: !timer.isActive ? .on : .off) { [weak timer] _ in timer?.setOff() },

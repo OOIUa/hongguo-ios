@@ -160,6 +160,24 @@ final class PlayerSession: ObservableObject {
         if !file.downloaded { Task { await MediaPreparer.shared.unpin(file.url) } }
     }
     @Published private(set) var bufferedEpisodes = 0
+    @Published private(set) var enhancementLabel = "原画"
+    @Published private(set) var enhancementProgress = "等待完整缓存"
+    #if os(tvOS)
+    @Published private(set) var enhancementHUD: [String] = []
+    private var frameActivity = TVEnhancementStatus.Activity()
+    private var exportingItems: [UUID: AVPlayerItem] = [:]
+    private var lastExportFailure: String?
+    #endif
+    private let enhancements = EnhancementQueue<EnhancedMovie>()
+    private var warmEnhanced: EnhancedMovie?
+    private var activeEnhanced: EnhancedMovie?
+    private var warmSwap: Task<Void, Never>?
+    private var queuedEnhancementMode: EnhancementMode?
+    var episodeRenderTime: String? {
+        guard let movie = activeEnhanced, movie.elapsed > 0 else { return nil }
+        return String(format: "本集 %.1f 秒 · 处理 %.1f 秒 · 单集 %.2f×", movie.seconds, movie.elapsed, movie.seconds / movie.elapsed)
+    }
+    private var upscaleTask: Task<Void, Never>?
     private var fillTask: Task<Void, Never>?
     private var fillFailed = false
     private var uninterruptedSince: Double?
@@ -295,6 +313,9 @@ final class PlayerSession: ObservableObject {
         let requestedQuality = app.playbackQuality
 
         // Transfer a matching preloaded item/stream/source (either already queued or still warming) when quality matches.
+        let requestedKey = bufferKey(nextEpisode)
+        let candidateURL = warmEpisodeID == nextEpisode.id ? (warmDownload ?? warmURL) : episodeBuffer.file(for: requestedKey)?.url
+        let readyMovie = preparedMovie(key: requestedKey, url: candidateURL)
         var preparedURL: URL?
         var preparedStream: ProgressivePlayback?
         var preparedStreamTicket: UUID?
@@ -314,7 +335,10 @@ final class PlayerSession: ObservableObject {
         }
         cancelWarm(keepBuffer: true)
         retainWindow(after: target)
-        if preparedURL == nil { episodeBuffer.suspend() }
+        if preparedURL == nil {
+            episodeBuffer.suspend()
+            enhancements.suspend()
+        }
 
         let keepVisibleFrame = seamless && queuePlayer != nil && (surfaceDisplayed || pictureInPicture)
         detachActiveItemObservers()
@@ -360,6 +384,7 @@ final class PlayerSession: ObservableObject {
         }
         #endif
         let prepared = preparedURL
+        let enhanced = prepared != nil && prepared == candidateURL ? readyMovie : nil
         let transferredStream = preparedStream
         let recommendations = app.recommendationPreloads
         let owner = historyOwner, series = detail
@@ -380,7 +405,7 @@ final class PlayerSession: ObservableObject {
                     newURL = prepared
                     actualDefinition = preparedDefinition
                     self.progress = 1
-                    item = AVPlayerItem(url: prepared)
+                    item = AVPlayerItem(url: enhanced?.url ?? prepared)
                 } else if let transferredStream {
                     guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else {
                         transferredStream.close()
@@ -445,7 +470,7 @@ final class PlayerSession: ObservableObject {
                     self.showQualityNotice(notice)
                 }
                 self.install(item: item, startAt: saved, autoPlay: self.desiredAutoPlay, ticket: ticket,
-                             newStream: newStream, newURL: newURL, quality: requestedQuality, downloaded: downloaded)
+                             newStream: newStream, newURL: newURL, quality: requestedQuality, downloaded: downloaded, enhanced: enhanced)
                 if usedRecommendation {
                     if newStream == nil { self.progress = 1 }
                     else { self.reusedFeedMedia = true }
@@ -577,6 +602,11 @@ final class PlayerSession: ObservableObject {
            waiting || !desiredAutoPlay || item.currentTime().seconds < item.duration.seconds - 0.05 {
             pausePreloading()
         }
+        let label = activeEnhanced.map { "提前处理 · " + $0.label } ?? PlaybackUpscaler.activeLabel(on: item) ?? "原画"
+        if enhancementLabel != label { enhancementLabel = label }
+        #if os(tvOS)
+        refreshEnhancementHUD()
+        #endif
         if !playing { endHold() }
         if (surfaceDisplayed || pictureInPicture || app.backgroundPlayback), item.status == .readyToPlay, playing || !desiredAutoPlay {
             firstFrame(ticket: playID)
@@ -586,7 +616,12 @@ final class PlayerSession: ObservableObject {
 
     func setSceneActive(_ active: Bool) {
         sceneActive = active
-        if active { sleepTimer.refresh() } else { cancelSpeedPreview() }
+        if active { sleepTimer.refresh() }
+        else {
+            cancelSpeedPreview()
+            enhancements.suspend()
+            showEnhancementProgress()
+        }
         refreshWatchTime()
     }
 
@@ -602,12 +637,13 @@ final class PlayerSession: ObservableObject {
 
     private func install(item: AVPlayerItem, startAt: Double, autoPlay: Bool, ticket: UUID,
                          newStream: ProgressivePlayback?, newURL: URL?, quality: String, downloaded: String? = nil,
-                         reusedPlayer: AVQueuePlayer? = nil) {
+                         reusedPlayer: AVQueuePlayer? = nil, enhanced: EnhancedMovie? = nil) {
         item.audioTimePitchAlgorithm = .spectral
         let qp = ensureQueuePlayer(reusing: reusedPlayer)
         releaseActiveMedia(clearPlayerItem: false)
         currentStream = newStream
         currentURL = newURL
+        activeEnhanced = enhanced
         currentQuality = quality
         downloadedDefinition = downloaded
         reusedFeedMedia = reusedPlayer != nil
@@ -705,7 +741,108 @@ final class PlayerSession: ObservableObject {
               let item = activeItem, player.currentItem === item, item.status == .readyToPlay else { return }
         rendered = true; seamlessTransition = false; buffering = false
         recordHistoryStart(using: player)
+        updateUpscaling()
     }
+
+    func enhancementChanged() {
+        if let queuedItem, queuePlayer?.currentItem === queuedItem { adoptQueuedNext() }
+        warmSwap?.cancel()
+        warmSwap = nil
+        if !app.enhancement.preparesFiles || queuedEnhancementMode != app.enhancement.mode {
+            enhancements.clear()
+        }
+        refreshWarmMovie()
+        showEnhancementProgress()
+        if activeEnhanced != nil { showNotice("本集已提前处理，设置从下一集生效") }
+        updateUpscaling()
+        preferencesChanged()
+    }
+
+    func updateUpscaling() {
+        #if os(tvOS)
+        frameActivity = .init()
+        defer { refreshEnhancementHUD() }
+        #endif
+        upscaleTask?.cancel()
+        upscaleTask = nil
+        guard let item = activeItem, activeEnhanced == nil else { return }
+        PlaybackUpscaler.remove(from: item)
+        enhancementLabel = "原画"
+        let settings = app.enhancement
+        guard settings.mode != .original, settings.timing == .realtime,
+              rendered, !stopped, !preparing, error == nil, player?.currentItem === item else { return }
+        upscaleTask = Task { [weak self, weak item] in
+            guard let item, !Task.isCancelled, self?.activeItem === item else { return }
+            await PlaybackUpscaler.install(on: item, mode: settings.mode)
+            #if os(tvOS)
+            guard !Task.isCancelled, let self, self.activeItem === item else { return }
+            self.upscaleTask = nil
+            self.refreshEnhancementHUD()
+            #endif
+        }
+    }
+
+    #if os(tvOS)
+    func enhancementThermalChanged() {
+        // Cancel only background encoders. Keep buffered sources, completed
+        // outputs and transport intent. The realtime compositor checks each frame.
+        if !EnhancementExport.cool, enhancements.runningCount > 0 {
+            enhancements.suspend()
+            showEnhancementProgress()
+        } else {
+            refreshEnhancementHUD()
+        }
+    }
+
+    func refreshEnhancementHUD() {
+        guard let item = activeItem, player?.currentItem === item, !stopped, !finished,
+              !preparing, error == nil, activeEnhanced != nil || app.enhancement.mode != .original else {
+            if !enhancementHUD.isEmpty { enhancementHUD = [] }
+            return
+        }
+        var status = TVEnhancementStatus()
+        status.selected = app.enhancement.mode
+        status.playing = isPlaying
+        status.waiting = buffering
+        status.heat = .system
+        status.prepared = activeEnhanced?.label
+        if app.enhancement.preparesFiles {
+            status.ahead = aheadStatus()
+        } else if activeEnhanced == nil {
+            status.installing = upscaleTask != nil
+            status.frames = PlaybackUpscaler.diagnostics(on: item)
+            status.fallback = PlaybackUpscaler.failureReason(on: item)
+            if rendered, status.frames == nil, !status.installing, status.fallback == nil {
+                status.fallback = "当前片源或设备无法启用增强"
+            }
+        }
+        status.stalled = frameActivity.stalled(status.frames?.enhanced,
+            playing: isPlaying && !buffering && !scrubbing && latestSeekTicket == nil,
+            now: ProcessInfo.processInfo.systemUptime)
+        let lines = status.lines
+        if lines != enhancementHUD { enhancementHUD = lines }
+    }
+
+    private func aheadStatus() -> String {
+        guard app.preloadNext else { return "需开启提前缓存" }
+        guard !offlineOnly else { return "离线播放未安排新任务" }
+        guard index + 1 < detail.episodes.count else { return "没有下一集" }
+        guard EnhancementExport.cool else { return "热保护 · 暂停提前处理" }
+        guard sceneActive, !pictureInPicture, isPlaying, !buffering else { return "等待继续播放" }
+        if enhancements.runningCount > 0 {
+            let total = exportingItems.values.compactMap { PlaybackUpscaler.diagnostics(on: $0)?.enhanced }.reduce(0, +)
+            let jobs = enhancements.runningCount
+            let work = total == 0 ? "准备中" : "已增强 \(total) 帧"
+            return "\(jobs) 路\(work) · 完成 \(enhancements.readyCount) 集"
+        }
+        if enhancements.failedCount > 0 {
+            return "完成 \(enhancements.readyCount) · 跳过 \(enhancements.failedCount) · " + (lastExportFailure ?? "处理失败")
+        }
+        if enhancements.readyCount > 0 { return "已完成 \(enhancements.readyCount) 集" }
+        if currentStream != nil && progress < 1 { return "优先缓冲本集" }
+        return "等待后续集完整缓存"
+    }
+    #endif
 
     private func recordHistoryStart(using player: AVPlayer) {
         if let historyStore {
@@ -963,6 +1100,21 @@ final class PlayerSession: ObservableObject {
         // PiP and the Siri Remote can pause AVPlayer without calling pause() here.
         let mayRetry = PlaybackBufferPolicy.allowsRecovery(player, desired: desiredAutoPlay,
                                                        systemControls: usesSystemControls, itemFailed: activeItem?.status == .failed)
+        if activeEnhanced != nil, let url = currentURL, matchingAccount, !preparing {
+            // Retry the pinned original only once. A failed derivative never
+            // causes another download, and the playback intent is preserved.
+            let replacement = AVPlayerItem(url: url)
+            let at = currentPlaybackPosition
+            currentURL = nil
+            cancelWarm(keepBuffer: true)
+            playID = UUID()
+            rendered = false
+            prefetchStarted = false
+            install(item: replacement, startAt: at, autoPlay: mayRetry, ticket: playID,
+                    newStream: nil, newURL: url, quality: currentQuality, downloaded: downloadedDefinition)
+            Task { await PlaybackAudioMix.install(on: replacement) }
+            return
+        }
         seamlessTransition = false
         error = message
         buffering = false
@@ -1070,11 +1222,13 @@ final class PlayerSession: ObservableObject {
         endHold()
         let nextURL = warmDownload ?? warmURL, stream = warmStream, ticket = warmStreamTicket ?? UUID(), quality = warmQuality
         let downloaded = warmDownload != nil ? warmDefinition : nil
+        let promoted = warmEnhanced
         queuedItem = nil; warmURL = nil; warmStream = nil; warmStreamTicket = nil
         cancelWarm(keepBuffer: true)
         releaseActiveMedia(clearPlayerItem: false)
 
         currentURL = nextURL
+        activeEnhanced = promoted
         currentStream = stream
         currentQuality = quality
         downloadedDefinition = downloaded
@@ -1162,6 +1316,7 @@ final class PlayerSession: ObservableObject {
         WatchTimeTracker.shared.update(watchToken, playing: false)
         recordEpisodeCompletion()
         endHold(); isPlaying = false; position = 0; finished = true
+        pausePreloading()
         if sleepTimer.consumeEpisodeEnded() {
             desiredAutoPlay = false
             endMessage = "本集已播完，定时关闭已暂停"
@@ -1316,14 +1471,123 @@ final class PlayerSession: ObservableObject {
     /// in the disposable cache, without allocating AVPlayerItems or decoders.
     private func retainWindow(after current: Int) {
         guard app.preloadNext, !offlineOnly, matchingAccount else {
+            enhancements.clear()
             episodeBuffer.clear()
             bufferedEpisodes = 0
             return
         }
         let targets = detail.episodes.dropFirst(current + 1).prefix(EpisodePreloadDepth.clamp(app.preloadDepth))
+        enhancements.retain(targets.map { bufferKey($0) })
         episodeBuffer.retain(targets.filter { $0.id != warmEpisodeID }.map { bufferKey($0) })
         let ready = episodeBuffer.count + (warmURL != nil || warmDownload != nil ? 1 : 0)
         if bufferedEpisodes != ready { bufferedEpisodes = ready }
+    }
+
+    private func preparedMovie(key: EpisodeBuffer.Key, url: URL?) -> EnhancedMovie? {
+        guard app.enhancement.preparesFiles, app.preloadNext, !offlineOnly, matchingAccount, let url,
+              let result = enhancements.value(for: .init(key: key, url: url, mode: app.enhancement.mode)),
+              FileManager.default.isReadableFile(atPath: result.url.path) else { return nil }
+        return result
+    }
+
+    private func showEnhancementProgress() {
+        let text = "提前处理 · 已完成 \(enhancements.readyCount) · 进行中 \(enhancements.runningCount)"
+            + (enhancements.failedCount > 0 ? " · 跳过 \(enhancements.failedCount)" : "")
+        if enhancementProgress != text { enhancementProgress = text }
+        #if os(tvOS)
+        if enhancements.failedCount == 0 { lastExportFailure = nil }
+        refreshEnhancementHUD()
+        #endif
+    }
+
+    private func processNextFiles() {
+        guard app.enhancement.preparesFiles, sceneActive, !pictureInPicture, EnhancementExport.cool else {
+            enhancements.suspend()
+            showEnhancementProgress()
+            return
+        }
+        let targets = detail.episodes.dropFirst(index + 1).prefix(EpisodePreloadDepth.clamp(app.preloadDepth))
+        let requests: [EnhancementRequest] = targets.compactMap { next in
+            let key = bufferKey(next)
+            let source = next.id == warmEpisodeID ? (warmDownload ?? warmURL) : episodeBuffer.file(for: key)?.url
+            guard let source, source.isFileURL else { return nil }
+            return EnhancementRequest(key: key, url: source, mode: app.enhancement.mode)
+        }
+        queuedEnhancementMode = app.enhancement.mode
+        enhancements.update(requests, limit: app.enhancement.jobs, run: { [weak self] request in
+            // An eviction can race cleanup of a cancelled export. Keep its
+            // input pinned independently until the encoder has actually exited.
+            await MediaPreparer.shared.pin(request.url)
+            defer { Task { await MediaPreparer.shared.unpin(request.url) } }
+            try Task.checkCancellation()
+            #if os(tvOS)
+            let id = UUID()
+            defer { self?.exportingItems[id] = nil }
+            do {
+                return try await EnhancementExport.make(request.url, mode: request.mode, started: { [weak self] item in
+                    if !Task.isCancelled { self?.exportingItems[id] = item }
+                })
+            } catch {
+                if !Task.isCancelled {
+                    let reason: String
+                    switch error as? EnhancementFailure {
+                    case .unsupported: reason = "档位不支持"
+                    case .input: reason = "片源不适用"
+                    case .tooHot: reason = "系统热保护"
+                    case .timeout: reason = "处理超时"
+                    case .encoder: reason = "编码失败"
+                    case .invalid: reason = "输出未通过检查"
+                    default: reason = "处理失败"
+                    }
+                    self?.lastExportFailure = reason
+                }
+                throw error
+            }
+            #else
+            return try await EnhancementExport.make(request.url, mode: request.mode)
+            #endif
+        }, changed: { [weak self] in
+            self?.showEnhancementProgress()
+            self?.prefetchIfReady()
+        })
+        showEnhancementProgress()
+        refreshWarmMovie()
+    }
+
+    /// Swap a queued file only, with enough time to initialize its decoder.
+    /// No play(), seek, or replacement of the current item on export completion.
+    private func refreshWarmMovie() {
+        guard warmSwap == nil, let original = warmDownload ?? warmURL, let prior = warmItem,
+              index + 1 < detail.episodes.count, let current = activeItem,
+              let qp = queuePlayer, qp.currentItem === current,
+              warmEpisodeID == detail.episodes[index + 1].id, matchingAccount else { return }
+        let key = bufferKey(detail.episodes[index + 1])
+        let result = preparedMovie(key: key, url: original)
+        guard result !== warmEnhanced else { return }
+        let ticket = playID
+        if result != nil && (duration <= 0 || duration - position <= 2 * Double(playbackRate)) { return }
+        warmSwap = Task { [weak self, weak current, weak prior] in
+            let nextItem = AVPlayerItem(url: result?.url ?? original)
+            await PlaybackAudioMix.install(on: nextItem)
+            guard let self, !Task.isCancelled, self.playID == ticket else { return }
+            self.warmSwap = nil
+            guard !self.stopped, !self.finished, self.matchingAccount,
+                  let current, let prior, self.activeItem === current, qp.currentItem === current,
+                  self.warmItem === prior, self.warmEpisodeID == key.episode,
+                  self.warmQuality == key.quality, self.app.playbackQuality == key.quality,
+                  self.preparedMovie(key: key, url: original) === result else { return }
+            if result != nil && (!self.isPlaying || self.scrubbing ||
+                self.duration - self.position <= 2 * Double(self.playbackRate)) { return }
+            if let queued = self.queuedItem {
+                guard queued === prior, qp.currentItem === current else { return }
+                qp.remove(queued)
+                self.queuedItem = nil
+                qp.actionAtItemEnd = .pause
+            }
+            self.warmItem = nextItem
+            self.warmEnhanced = result
+            self.syncQueuedNextItem()
+        }
     }
 
     private func useNextFile(_ file: EpisodeBuffer.File, for next: Episode) {
@@ -1332,14 +1596,18 @@ final class PlayerSession: ObservableObject {
         warmQuality = app.playbackQuality
         warmDefinition = file.definition
         if file.downloaded { warmDownload = file.url } else { warmURL = file.url }
+        let key = bufferKey(next)
         warmTask = Task { [weak self] in
-            let item = AVPlayerItem(url: file.url)
+            let enhanced = self?.preparedMovie(key: key, url: file.url)
+            let item = AVPlayerItem(url: enhanced?.url ?? file.url)
             await PlaybackAudioMix.install(on: item)
             guard let self, !Task.isCancelled, self.playID == ticket, !self.stopped,
                   self.matchingAccount, self.warmEpisodeID == next.id,
                   self.warmQuality == self.app.playbackQuality else { return }
             self.warmItem = item
+            self.warmEnhanced = enhanced
             self.syncQueuedNextItem()
+            self.refreshWarmMovie()
         }
     }
 
@@ -1408,6 +1676,8 @@ final class PlayerSession: ObservableObject {
         fillTask?.cancel()
         fillTask = nil
         episodeBuffer.suspend()
+        enhancements.suspend()
+        showEnhancementProgress()
     }
 
     private func prefetchIfReady() {
@@ -1431,6 +1701,7 @@ final class PlayerSession: ObservableObject {
                 if !fillFailed { fillCurrent(currentStream); return }
             } else {
                 preloadFiles()
+                processNextFiles()
                 if !episodeBuffer.blocked || warmEpisodeID != nil { return }
             }
         }
@@ -1518,7 +1789,10 @@ final class PlayerSession: ObservableObject {
         fillTask?.cancel()
         fillTask = nil
         fillFailed = false
+        warmSwap?.cancel()
+        warmSwap = nil
         if !keepBuffer {
+            enhancements.clear()
             episodeBuffer.clear()
             bufferedEpisodes = 0
         }
@@ -1529,6 +1803,7 @@ final class PlayerSession: ObservableObject {
         if let queued = queuedItem { queuePlayer?.remove(queued) }
         queuedItem = nil
         warmItem = nil
+        warmEnhanced = nil
         warmStream?.close(); warmStream = nil; warmStreamTicket = nil
         if let url = warmURL { Task { await MediaPreparer.shared.unpin(url) } }
         warmURL = nil; warmDownload = nil; warmDefinition = ""; warmEpisodeID = nil; warmQuality = ""
@@ -1574,6 +1849,15 @@ final class PlayerSession: ObservableObject {
     }
 
     private func releaseActiveMedia(clearPlayerItem: Bool) {
+        #if os(tvOS)
+        enhancementHUD = []
+        frameActivity = .init()
+        #endif
+        upscaleTask?.cancel()
+        upscaleTask = nil
+        enhancementLabel = "原画"
+        activeEnhanced = nil
+        if let activeItem { PlaybackUpscaler.remove(from: activeItem) }
         WatchTimeTracker.shared.update(watchToken, playing: false)
         endHold()
         detachActiveItemObservers()
@@ -1608,7 +1892,7 @@ final class PlayerSession: ObservableObject {
         // The feed's ready item can go straight back even if the cover never rendered its own frame.
         guard rendered || reusedFeedMedia, !initialSeekPending, !preparing,
               !pictureInPicture, !isAppBackgrounded, !scrubbing, latestSeekTicket == nil,
-              error == nil, downloadedDefinition == nil, currentQuality == app.playbackQuality, let queuePlayer, let activeItem,
+              error == nil, activeEnhanced == nil, downloadedDefinition == nil, currentQuality == app.playbackQuality, let queuePlayer, let activeItem,
               queuePlayer.currentItem === activeItem, activeItem.status == .readyToPlay else { return nil }
         let media = FeedPlaybackMedia(player: queuePlayer, item: activeItem, episodeID: episode.id, quality: currentQuality,
                                       stream: currentStream, pinnedURL: currentURL)

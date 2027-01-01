@@ -199,6 +199,7 @@ struct PlayerScreen: View {
             }
             .onChange(of: surface.pipActive) { active in if active { clearLandscapeGestureHud() } }
             .onChange(of: session.app.preloadDepth) { _ in session.preferencesChanged() }
+            .onChange(of: session.app.enhancement) { _ in session.enhancementChanged() }
             .onChange(of: session.app.preloadNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.autoNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.backgroundPlayback) { _ in session.preferencesChanged() }

@@ -57,7 +57,7 @@ struct SettingsScreen: View {
                 VStack(alignment: .leading, spacing: 32) {
                     Wordmark()
                     Text("播放设置").font(.system(size: 60, weight: .heavy))
-                    Text("登录后可在片单查看云端收藏和历史。进度上传默认关闭。本机记录和登录缓存可能被 tvOS 清理。优先加载当前集，再按顺序缓存后续整集。缓存会占用额外流量和空间，系统可自动清理。")
+                    Text("登录后可在片单查看云端收藏和历史。进度上传默认关闭。本机记录和登录缓存可能被 tvOS 清理。优先加载当前集，再按顺序缓存后续整集。缓存会占用额外流量和空间，系统可自动清理。画质增强默认关闭。「清晰增强」在原尺寸下减轻噪点、色块并增强细节。提前处理仅增强已缓存的后续剧集，来不及时播放原片。智能补帧仅支持提前处理。播放时可在「画质与缓存」开关增强状态显示。")
                         .font(.system(size: 29)).foregroundStyle(Palette.secondary).lineSpacing(9).fixedSize(horizontal: false, vertical: true)
                     Text("有个果 TV   /   \(version)  ·  非官方客户端")
                         .font(.system(size: 22)).foregroundStyle(Palette.secondary)
@@ -85,6 +85,38 @@ struct SettingsScreen: View {
                             Text(store.preloadNext ? "后 \(store.preloadDepth) 集" : "关闭")
                         }
                     }
+                    Button {
+                        let options = EnhancementMode.available
+                        let index = options.firstIndex(of: store.enhancement.mode) ?? 0
+                        store.enhancement.mode = options[(index + 1) % options.count]
+                    } label: {
+                        HStack { Text("画质增强"); Spacer(); Text(store.enhancement.mode.title) }
+                    }
+                    if store.enhancement.mode != .original, EnhancementTiming.canExport {
+                        if store.enhancement.mode != .smooth {
+                            Button {
+                                store.enhancement.timing = store.enhancement.timing == .ahead ? .realtime : .ahead
+                            } label: {
+                                HStack { Text("增强时机"); Spacer(); Text(store.enhancement.timing.title) }
+                            }
+                        }
+                        if store.enhancement.preparesFiles {
+                            Button {
+                                if !store.preloadNext { store.preloadNext = true }
+                                else { store.enhancement.jobs = store.enhancement.jobs == 1 ? 2 : 1 }
+                            } label: {
+                                HStack {
+                                    Text("提前处理")
+                                    Spacer()
+                                    Text(!store.preloadNext ? "点击开启缓存" : (store.enhancement.jobs == 1 ? "单路" : "双路（实验）"))
+                                }
+                            }
+                        }
+                    }
+                    if EnhancementTiming.canExport {
+                        NavigationLink("增强测速") { EnhancementBenchmark() }
+                    }
+                    NavigationLink("本机 AI 超分能力") { UpscaleCapabilities() }
                     Button {
                         let options = PlaybackQuality.options
                         let index = options.firstIndex(of: store.playbackQuality) ?? 0

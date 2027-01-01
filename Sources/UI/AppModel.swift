@@ -97,6 +97,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var preloadDepth: Int { didSet { UserDefaults.standard.set(preloadDepth, forKey: "preloadDepth") } }
+    @Published var enhancement: EnhancementPreferences { didSet { enhancement.save(UserDefaults.standard, prefix: "") } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speedPopupStyle: SpeedPopupStyle {
         didSet { UserDefaults.standard.set(speedPopupStyle.rawValue, forKey: "speedPopupStyle") }
@@ -175,6 +176,7 @@ final class AppModel: ObservableObject {
         portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
         preloadRecommend = defaults.object(forKey: "preloadRecommend") as? Bool ?? true
         preloadDepth = EpisodePreloadDepth.clamp(defaults.object(forKey: "preloadDepth") as? Int ?? 2)
+        enhancement = EnhancementPreferences(defaults, prefix: "")
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? true
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)

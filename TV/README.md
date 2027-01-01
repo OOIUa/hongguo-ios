@@ -16,6 +16,13 @@
 
 网络中断后，播放器只在仍有播放意图时恢复。手动暂停、换集或离开播放页应阻止过期的恢复操作。
 
+## 可选的画质增强
+
+- 默认保留原画。在电视「设置 → 画质增强」选择 AI 超分，然后选择实时或提前处理。低延迟超分要求 tvOS 26 或 iOS 26 及相应设备支持。清晰增强与智能补帧属于其他可选处理方式，补帧只支持提前处理。
+- 提前处理需要开启整集缓存。优先尝试单路，双路仅供实验。后续集准备好才切换到处理后的文件，未完成、硬件不支持或处理失败时保留原画。在播放器「画质与缓存」查看实际处理状态。预加载集数与同时处理的任务数相互独立。
+- 「本机 AI 超分能力」按横竖屏输入分别查询系统倍率。输出限制在相应方向的 UHD 画幅以内。系统不支持整帧放大时，提前处理可以尝试重叠分块。4K 输出能力不保证指定分辨率能直接进行 4K 超分。
+- 「增强测速」使用本地无声样片。单路、双路的吞吐和首个文件完成时间都要满足播放速度。测试时达到 Critical 会停止。短时测速不能预测连续播放的温控表现。
+
 ## 验证与维护
 
 在仓库根目录执行离线检查。
@@ -42,6 +49,16 @@ bash scripts/test-network.sh
 bash scripts/test-player-session.sh
 bash scripts/test-progressive.sh
 python3 TV/scripts/test-stall.py
+```
+
+媒体处理代码可在 macOS 26 或更新系统单独验证。以下命令不包含 Mac 播放器界面，也不能代表 Apple TV 的运行性能。
+
+```sh
+bash TV/scripts/test-upscale.sh
+bash TV/scripts/test-enhancement-export.sh ai 1
+bash TV/scripts/test-enhancement-export.sh ai 2
+bash TV/scripts/test-metal-clarity.sh
+python3 TV/scripts/test-clarity-reference.py
 ```
 
 `Configuration/Release.json` 的 `tvOS` 子项单独控制电视版本。增删源码或资源后运行 `python3 scripts/generate_project.py`，重新生成工程会覆盖本地 Xcode 配置。无签名打包命令是 `bash TV/scripts/build-unsigned.sh`。

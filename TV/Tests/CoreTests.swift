@@ -21,6 +21,12 @@ struct TVCoreTests {
     static func main() async throws {
         try await networkTests()
         playbackTests()
+        upscaleTests()
+        enhancementSpeedTests()
+        enhancementThermalTests()
+        enhancementStatusTests()
+        tilePlanTests()
+        await enhancementQueueTests()
         try await episodeBufferTests()
         expect(show.resume(nil)?.index == 0, "cold start")
         expect(Show(detail: DramaDetail(drama: card, episodes: [])).resume(nil) == nil, "empty")

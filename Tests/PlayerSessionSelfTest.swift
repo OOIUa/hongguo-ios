@@ -17,6 +17,7 @@ struct PlaybackRequest {
     let recommendationPreloads = RecommendationPreloads()
     var preloadNext = true, autoNext = true, backgroundPlayback = false
     var preloadDepth = 4
+    var enhancement = EnhancementPreferences(.standard, prefix: "selftest.", disabled: true)
     var speed: Float = 1.5
     var playbackQuality = "auto"
     let library: LibraryStore

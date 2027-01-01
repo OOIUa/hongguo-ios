@@ -458,6 +458,27 @@ struct PlaybackSettingsView: View {
                         ForEach(1...EpisodePreloadDepth.maximum, id: \.self) { count in Text("后 \(count) 集").tag(count) }
                     }
                 }
+                Picker("画质增强", selection: $model.enhancement.mode) {
+                    ForEach(EnhancementMode.available, id: \.self) { mode in Text(mode.title).tag(mode) }
+                }
+                if model.enhancement.mode != .original, EnhancementTiming.canExport {
+                    if model.enhancement.mode != .smooth {
+                        Picker("增强时机", selection: $model.enhancement.timing) {
+                            ForEach(EnhancementTiming.allCases, id: \.self) { option in Text(option.title).tag(option) }
+                        }
+                    }
+                    if model.enhancement.preparesFiles {
+                        if !model.preloadNext {
+                            Text("请打开后续剧集预加载，才能提前处理。")
+                        } else {
+                            Picker("提前处理", selection: $model.enhancement.jobs) {
+                                Text("单路").tag(1)
+                                Text("双路（实验）").tag(2)
+                            }
+                            Text("仅处理缓存完整的后续剧集。补帧仅支持提前处理。来不及时播放原片。")
+                        }
+                    }
+                }
                 Toggle("离开应用时自动进入画中画", isOn: $model.automaticPictureInPicture)
                     .accessibilityIdentifier("settings.autoPiP")
                 Toggle("后台播放（息屏听剧）", isOn: $model.backgroundPlayback)
@@ -467,7 +488,7 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("播放行为")
             } footer: {
-                Text("推荐预加载默认开启，在首页各频道提前缓存下一部剧的一小段视频。剧集预加载默认开启，优先加载当前集，再依次缓存后续整集。使用蜂窝网络也会消耗额外流量，可调整集数或关闭。同时开启自动画中画和后台播放时，切出应用优先进入画中画，锁屏或小窗不可用时继续播放音频。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+                Text("推荐预加载默认开启，在首页各频道提前缓存下一部剧的一小段视频。剧集预加载默认开启，优先加载当前集，再依次缓存后续整集。使用蜂窝网络也会消耗额外流量，可调整集数或关闭。画质增强默认关闭。清晰增强在原尺寸下减轻压缩噪点和色块，提升细节。AI 超分按设备和片源能力启用。同时开启自动画中画和后台播放时，切出应用优先进入画中画，锁屏或小窗不可用时继续播放音频。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
             }
 
             Section {

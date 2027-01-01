@@ -33,6 +33,7 @@ final class EpisodeBuffer {
     private(set) var keys: [Key] = []
     var count: Int { files.count }
     func hasFile(_ key: Key) -> Bool { files[key] != nil }
+    func file(for key: Key) -> File? { files[key] }
     var blocked: Bool { failed != nil }
 
     init(release: @escaping Release) { self.release = release }

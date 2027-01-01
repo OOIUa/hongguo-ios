@@ -39,6 +39,7 @@ final class Store: ObservableObject {
     @Published var autoNext: Bool { didSet { defaults.set(autoNext, forKey: "autoplay") } }
     @Published var preloadNext: Bool { didSet { defaults.set(preloadNext, forKey: "tv.preload") } }
     @Published var preloadDepth: Int { didSet { defaults.set(preloadDepth, forKey: "tv.preloadDepth") } }
+    @Published var enhancement: EnhancementPreferences { didSet { enhancement.save(defaults, prefix: "tv.") } }
     @Published var speed: Float { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var playbackQuality: String { didSet { defaults.set(playbackQuality, forKey: "tv.quality") } }
     @Published var crop: Bool { didSet { defaults.set(crop, forKey: "crop") } }
@@ -53,6 +54,7 @@ final class Store: ObservableObject {
         preloadNext = !smoke && (preferences.object(forKey: "tv.preload") as? Bool ?? true)
         speed = smoke ? 1 : PlaybackSpeed.normalize(preferences.float(forKey: "speed"))
         preloadDepth = EpisodePreloadDepth.clamp(preferences.object(forKey: "tv.preloadDepth") as? Int ?? 4)
+        enhancement = EnhancementPreferences(preferences, prefix: "tv.", disabled: smoke)
         playbackQuality = PlaybackQuality.normalize(preferences.string(forKey: "tv.quality"))
         crop = !smoke && preferences.bool(forKey: "crop")
         library.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
