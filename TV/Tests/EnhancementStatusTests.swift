@@ -30,7 +30,14 @@ extension TVCoreTests {
         expect(status.lines[2].contains("未增强"), "initialization failure")
         status.ahead = "等待后续集完整缓存"
         expect(status.lines[0].contains("原画") && status.lines[1].contains("后续集"), "no advance claims")
+        status.ahead = TVEnhancementStatus.exportProgress([(5, 42), (4, 125)], jobs: 2, ready: 0)
+        expect(status.lines[1].contains("第4集 125 帧 / 第5集 42 帧"), "separate counters in playback order")
+        status.ahead = TVEnhancementStatus.exportProgress([(5, 42)], jobs: 1, ready: 1)
+        expect(status.lines[0].contains("暂停") && status.lines[1].contains("42 帧"),
+               "paused playback can have an active ahead export")
         status.prepared = "分块 AI 超分 · 1440×2560"
+        expect(status.lines[2].contains("暂停") && status.lines[2].contains("42 帧"),
+               "prepared current episode still shows work during pause")
         status.selected = .original
         expect(status.lines[0].contains("已提前处理") && status.lines[1] == status.prepared, "actual file wins")
         var activity = TVEnhancementStatus.Activity()

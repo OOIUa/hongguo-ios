@@ -76,6 +76,15 @@ struct PlayerScreen: View {
             if scene != .active { updateScene(scene) }
         }
         .onChange(of: scene) { _, phase in updateScene(phase) }
+        .task(id: showEnhancementHUD && session.needsPausedProgressUpdates) {
+            // The periodic AVPlayer observer stops with the media clock. Only
+            // sample the active encoders here, never touch playback or scheduling.
+            while showEnhancementHUD && session.needsPausedProgressUpdates {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled else { return }
+                session.refreshEnhancementHUD()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
             .receive(on: DispatchQueue.main)) { _ in
             session.enhancementThermalChanged()

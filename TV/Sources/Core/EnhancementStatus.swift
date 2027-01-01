@@ -33,6 +33,17 @@ struct TVEnhancementStatus {
         parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    /// A running total drops when either encoder finishes. Label individual
+    /// counters so moving to the next episode is distinguishable from a restart.
+    static func exportProgress(_ work: [(episode: Int, frames: Int)], jobs: Int, ready: Int) -> String {
+        let counts = work.sorted { $0.episode < $1.episode }.map {
+            let progress = $0.frames > 0 ? "\($0.frames) 帧" : "准备中"
+            return "第\($0.episode)集 " + progress
+        }
+        let active = counts.isEmpty ? "\(jobs) 路准备中" : counts.joined(separator: " / ")
+        return active + " · 完成 \(ready) 集"
+    }
+
     var lines: [String] {
         guard selected != .original || prepared != nil else { return [] }
         if let prepared {
