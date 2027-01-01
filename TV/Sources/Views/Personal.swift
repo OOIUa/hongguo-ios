@@ -57,7 +57,7 @@ struct SettingsScreen: View {
                 VStack(alignment: .leading, spacing: 32) {
                     Wordmark()
                     Text("播放设置").font(.system(size: 60, weight: .heavy))
-                    Text("登录后可在片单查看云端收藏和历史。进度上传默认关闭。本机记录和登录缓存可能被 tvOS 清理。")
+                    Text("登录后可在片单查看云端收藏和历史。进度上传默认关闭。本机记录和登录缓存可能被 tvOS 清理。优先加载当前集，再按顺序缓存后续整集。缓存会占用额外流量和空间，系统可自动清理。")
                         .font(.system(size: 29)).foregroundStyle(Palette.secondary).lineSpacing(9).fixedSize(horizontal: false, vertical: true)
                     Text("有个果 TV   /   \(version)  ·  非官方客户端")
                         .font(.system(size: 22)).foregroundStyle(Palette.secondary)
@@ -74,7 +74,17 @@ struct SettingsScreen: View {
                         }
                     }
                     Toggle("自动连播下一集", isOn: $store.autoNext)
-                    Toggle("预加载下一集", isOn: $store.preloadNext)
+                    Button {
+                        if !store.preloadNext { store.preloadDepth = 1; store.preloadNext = true }
+                        else if store.preloadDepth >= EpisodePreloadDepth.maximum { store.preloadNext = false }
+                        else { store.preloadDepth += 1 }
+                    } label: {
+                        HStack {
+                            Text("提前缓存")
+                            Spacer()
+                            Text(store.preloadNext ? "后 \(store.preloadDepth) 集" : "关闭")
+                        }
+                    }
                     Button {
                         let options = PlaybackQuality.options
                         let index = options.firstIndex(of: store.playbackQuality) ?? 0

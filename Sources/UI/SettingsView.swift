@@ -451,8 +451,13 @@ struct PlaybackSettingsView: View {
                     .accessibilityIdentifier("settings.autoNext")
                 Toggle("推荐预加载", isOn: $model.preloadRecommend)
                     .accessibilityIdentifier("settings.preloadRecommend")
-                Toggle("下一集预加载", isOn: $model.preloadNext)
+                Toggle("后续剧集预加载", isOn: $model.preloadNext)
                     .accessibilityIdentifier("settings.preloadNext")
+                if model.preloadNext {
+                    Picker("提前缓存", selection: $model.preloadDepth) {
+                        ForEach(1...EpisodePreloadDepth.maximum, id: \.self) { count in Text("后 \(count) 集").tag(count) }
+                    }
+                }
                 Toggle("离开应用时自动进入画中画", isOn: $model.automaticPictureInPicture)
                     .accessibilityIdentifier("settings.autoPiP")
                 Toggle("后台播放（息屏听剧）", isOn: $model.backgroundPlayback)
@@ -462,7 +467,7 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("播放行为")
             } footer: {
-                Text("推荐预加载默认开启，在首页各频道提前缓存下一部剧的一小段视频。下一集预加载默认开启，播放正片时提前渐进预热下一集开头分块（手动上滑或自动连播均可复用），关闭后可节省额外流量。同时开启自动画中画和后台播放时，切出应用优先进入画中画，锁屏或小窗不可用时继续播放音频。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+                Text("推荐预加载默认开启，在首页各频道提前缓存下一部剧的一小段视频。剧集预加载默认开启，优先加载当前集，再依次缓存后续整集。使用蜂窝网络也会消耗额外流量，可调整集数或关闭。同时开启自动画中画和后台播放时，切出应用优先进入画中画，锁屏或小窗不可用时继续播放音频。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
             }
 
             Section {

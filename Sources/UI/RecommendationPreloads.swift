@@ -35,7 +35,7 @@ final class FeedSource {
         if let stream {
             self.stream = nil
             let item = AVPlayerItem(asset: stream.asset)
-            item.preferredForwardBufferDuration = 3
+            item.preferredForwardBufferDuration = PlaybackBufferPolicy.bufferSeconds
             return (item, stream, nil)
         }
         if let file, pinned {

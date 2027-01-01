@@ -172,6 +172,7 @@ private func check(_ condition: Bool, _ label: String) throws {
         let expected = (first..<(first + 2)).map { ($0 * size)..<(($0 + 1) * size) }
         let cache = ProgressiveCache(root: root)
         let clear = VideoTrack(url: track.url, spadeA: "", encrypted: false, definition: "plain")
+        try await playbackFillChecks(plain: plain, track: clear, first: first, root: root.appendingPathComponent("fill"))
         for candidate in [track, clear] {
             let server = FixtureServer(candidate.encrypted ? fixture.encrypted : plain)
             let source = try await ProgressiveSource.open(track: candidate, episodeID: "warm", cache: cache,
@@ -227,6 +228,80 @@ private func check(_ condition: Bool, _ label: String) throws {
             await source.close()
         }
         print("PASS bounded keyframe warmup, parked cache reuse/eviction, cancellation and playback handoff")
+    }
+
+    private static func playbackFillChecks(plain: Data, track: VideoTrack, first: Int, root: URL) async throws {
+        let size = ProgressiveCache.blockSize
+        let count = (plain.count + size - 1) / size
+        let server = FixtureServer(plain)
+        let cache = ProgressiveCache(root: root)
+        let source = try await ProgressiveSource.open(track: track, episodeID: "fill", cache: cache,
+                                                      fetch: { try await server.fetch($0) })
+        let opened = await server.requested()
+        let missing = (0..<count).map { (first + $0) % count }
+            .map { ($0 * size)..<min(($0 + 1) * size, plain.count) }
+            .filter { !opened.contains($0) }
+        try check(missing.count >= 2, "Need two missing ranges to test priority")
+
+        // Keep a different foreground range outstanding. Filling must wait for
+        // it and be cancellable without cancelling the foreground request.
+        await server.setDelay(15_000_000_000)
+        let foreground = Task { try await source.read(at: missing[1].lowerBound, count: 1) }
+        for _ in 0..<100 {
+            if await server.requested().count > opened.count { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let waiting = Task { try await source.fillForPlayback(from: 4.9) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let beforeFill = await server.requested()
+        try check(beforeFill == opened + [missing[1]], "Fill competed with a foreground read")
+        waiting.cancel()
+        do { try await waiting.value; try check(false, "Cancelled fill completed") } catch is CancellationError {}
+        foreground.cancel()
+        do { _ = try await foreground.value; try check(false, "Cancelled read completed") } catch is CancellationError {}
+
+        // A player may join the fill just as a seek cancels the old fill task.
+        await server.setDelay(400_000_000)
+        let shared = Task { try await source.fillForPlayback(from: 4.9) }
+        for _ in 0..<100 {
+            if await server.requested().count > beforeFill.count { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let stopFill = Task {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            shared.cancel()
+        }
+        let sharedBytes = try await source.read(at: missing[0].lowerBound, count: 1)
+        try await stopFill.value
+        do { try await shared.value; try check(false, "Superseded fill continued") } catch is CancellationError {}
+        try check(sharedBytes.count == 1, "Cancelling a fill cancelled a foreground read")
+
+        await server.setDelay(0)
+        await source.setPaused(true)
+        let filling = Task { try await source.fillForPlayback(from: 4.9) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try check(await server.requested() == beforeFill + [missing[0]], "Duplicate request or fill while paused")
+        await source.setPaused(false)
+        try await filling.value
+        let complete = await source.metrics()
+        try check(complete.availableBytes == plain.count, "Fill did not include all bytes")
+        try check(await server.requested() == beforeFill + missing, "Fill order or final partial range was wrong")
+        try await source.fillForPlayback(from: 0)
+        try check(await server.requested() == beforeFill + missing, "Repeated fill downloaded cached bytes")
+        await source.close()
+        do { try await source.fillForPlayback(from: 0); try check(false, "Closed source filled") } catch is CancellationError {}
+
+        // A full disk must neither claim complete residency nor break playback.
+        let tiny = ProgressiveCache(root: root.appendingPathComponent("limited"), limit: 0)
+        let limited = try await ProgressiveSource.open(track: track, episodeID: "limited", cache: tiny,
+                                                       fetch: { try await server.fetch($0) })
+        do { try await limited.fillForPlayback(from: 0); try check(false, "Ignored disk limit") }
+        catch MediaError.tooLarge { }
+        let bytes = try await limited.read(at: missing[0].lowerBound, count: 1)
+        try check(bytes.count == 1, "Disk refusal blocked a normal player read")
+        try check(await limited.metrics().availableBytes == 0, "Counted transient RAM as disk cache")
+        await limited.close()
+        print("PASS current episode fill order, priority, pause, cancellation, cache hits and disk limit")
     }
 
     private static func preparedDurationChecks(fixture: Data, track: VideoTrack, root: URL) async throws {

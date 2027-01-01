@@ -10,7 +10,7 @@ struct PlayerScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
     @State private var running = false
-    @State private var resumeOnReturn = false
+    @State private var resumeOnReturn: UUID?
     @State private var reported = false
 
     init(route: PlayRoute, store: Store) {
@@ -85,7 +85,7 @@ struct PlayerScreen: View {
         .onExitCommand { dismiss() }
         .onDisappear {
             running = false
-            resumeOnReturn = false
+            resumeOnReturn = nil
             session.stop()
         }
     }
@@ -95,13 +95,13 @@ struct PlayerScreen: View {
         session.setSceneActive(phase == .active)
         switch phase {
         case .inactive, .background:
-            if session.shouldResumeOnReturn {
-                resumeOnReturn = true
+            // One departure can deliver both inactive and background.
+            if resumeOnReturn == nil || session.playbackRequested {
+                resumeOnReturn = session.pauseTemporarily()
             }
-            session.pause()
         case .active:
-            defer { resumeOnReturn = false }
-            if resumeOnReturn { session.resumeAfterSceneChange() }
+            defer { resumeOnReturn = nil }
+            session.resumeIfUnchanged(resumeOnReturn)
         @unknown default: session.pause()
         }
     }
@@ -142,6 +142,9 @@ private struct SystemPlayer: UIViewControllerRepresentable {
         let quality: String
         let speed: Float
         let mode: SleepTimerMode
+        let currentPercent: Int
+        let buffered: Int
+        let preloadDepth: Int
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -169,7 +172,9 @@ private struct SystemPlayer: UIViewControllerRepresentable {
         controller.videoGravity = settings.crop ? .resizeAspectFill : .resizeAspect
         if player.defaultRate != session.effectiveSpeed { player.defaultRate = session.effectiveSpeed }
         let state = MenuState(ticket: session.playID, index: session.index, quality: settings.playbackQuality,
-                              speed: session.effectiveSpeed, mode: timer.mode)
+                              speed: session.effectiveSpeed, mode: timer.mode, currentPercent: cachedPercent,
+                              buffered: session.bufferedEpisodes,
+                              preloadDepth: settings.preloadNext ? settings.preloadDepth : 0)
         let coordinator = context.coordinator
         guard state != coordinator.lastMenu || coordinator.lastItem !== player.currentItem else { return }
         coordinator.lastMenu = state
@@ -195,6 +200,9 @@ private struct SystemPlayer: UIViewControllerRepresentable {
         controller.player = nil
         controller.transportBarCustomMenuItems = []
     }
+
+    // Avoid rebuilding the transport bar for every single cache block.
+    private var cachedPercent: Int { Int(min(1, max(0, session.progress)) * 20) * 5 }
 
     private func menus() -> [UIMenuElement] {
         var items: [UIMenuElement] = []
@@ -230,6 +238,17 @@ private struct SystemPlayer: UIViewControllerRepresentable {
                 }
             }
             items.append(UIMenu(title: "清晰度", image: UIImage(systemName: "tv"), children: options))
+        }
+        var status: [UIMenuElement] = []
+        if !session.offlineOnly, settings.preloadNext {
+            status.append(UIAction(title: "本集已缓存  \(cachedPercent)%", attributes: .disabled) { _ in })
+            let goal = min(settings.preloadDepth, max(0, episodes.count - index - 1))
+            if goal > 0 {
+                status.append(UIAction(title: "后续已缓存  \(session.bufferedEpisodes) / \(goal) 集", attributes: .disabled) { _ in })
+            }
+        }
+        if !status.isEmpty {
+            items.append(UIMenu(title: "缓存进度", image: UIImage(systemName: "arrow.down.circle"), children: status))
         }
         var delays: [UIAction] = [
             UIAction(title: "关闭定时", state: !timer.isActive ? .on : .off) { [weak timer] _ in timer?.setOff() },

@@ -26,7 +26,7 @@ struct PlayerScreen: View {
     @State private var commentsVisible = false
     @State private var moreSubview: PlayerMoreSubview = .main
     /// 短剧详情 over the player; the episode waits paused underneath and goes on when the sheet closes.
-    @State private var resumeAfterDetail = false
+    @State private var resumeAfterDetail: UUID?
     // Page drag: the current picture follows the finger and the neighbouring episode number slides in.
     @State private var pageHeight: CGFloat = 1
     @State private var playerInsets = EdgeInsets()
@@ -198,6 +198,7 @@ struct PlayerScreen: View {
                 else { session.cancelSpeedPreview() }
             }
             .onChange(of: surface.pipActive) { active in if active { clearLandscapeGestureHud() } }
+            .onChange(of: session.app.preloadDepth) { _ in session.preferencesChanged() }
             .onChange(of: session.app.preloadNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.autoNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.backgroundPlayback) { _ in session.preferencesChanged() }
@@ -530,15 +531,14 @@ struct PlayerScreen: View {
     }
 
     private func openDetail() {
-        resumeAfterDetail = session.isPlaying
-        if session.isPlaying { session.pause() }
+        resumeAfterDetail = session.playbackRequested ? session.pauseTemporarily() : nil
         showMenu(.detail)
     }
 
     private func detailClosed() {
         // Playing an episode from the detail page replaces this player, so nothing resumes behind the new one.
-        if resumeAfterDetail, !session.isPlaying, session.app.playback?.id == requestID { session.toggle() }
-        resumeAfterDetail = false
+        if session.app.playback?.id == requestID { session.resumeIfUnchanged(resumeAfterDetail) }
+        resumeAfterDetail = nil
     }
 
     private func openComments() {
@@ -557,7 +557,7 @@ struct PlayerScreen: View {
     }
 
     private var videoGestureHint: String {
-        let action = session.isPlaying ? "暂停" : "继续播放"
+        let action = session.playbackRequested ? "暂停" : "继续播放"
         return "双击" + action + "，可通过辅助功能操作切换上一集或下一集"
     }
 
@@ -1029,10 +1029,10 @@ struct PlayerScreen: View {
             .font(.caption.monospacedDigit()).lineLimit(1).padding(.horizontal, 12)
             HStack(spacing: 0) {
                 Button(action: session.toggle) {
-                    Image(systemName: session.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 22))
+                    Image(systemName: session.playbackRequested ? "pause.fill" : "play.fill").font(.system(size: 22))
                 }
                 .frame(width: hitSize).disabled(session.player == nil)
-                .accessibilityLabel(session.isPlaying ? "暂停" : "播放")
+                .accessibilityLabel(session.playbackRequested ? "暂停" : "播放")
                 Button(action: session.next) {
                     Image(systemName: "forward.end.fill").font(.system(size: 20))
                 }
@@ -1082,7 +1082,7 @@ struct PlayerScreen: View {
     }
 
     private func menuClosed() {
-        if resumeAfterDetail { detailClosed() }
+        if resumeAfterDetail != nil { detailClosed() }
         if pendingSeason != nil { startPendingSeason() }
     }
 

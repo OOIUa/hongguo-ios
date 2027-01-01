@@ -10,6 +10,12 @@
 - 遇到空响应会有限次重试。备用目录只展示官网开放的分集，部分目录可在详情页重试。到达当前列表末尾不代表全剧完结。重试不能保证获得全部分集。
 - 在「设置 → 红果账号」获取二维码。有效期以服务端为准，过期需换码。进度上传默认关闭。共用电视上的其他人也能看到登录账号的片单，离开共用设备前请退出。tvOS 清理缓存后可能需要重新登录。
 
+## 提前缓存与播放恢复
+
+电视端在「设置 → 提前缓存」依次切换关闭和后续 1–5 集，默认 4 集。手机端在播放设置中调整，默认 2 集。关闭预加载后停止后续整集任务。优先保障当前集的播放，空闲时依次预取后续整集。缓存目标不保证全部就绪，蜂窝网络会增加流量。临时缓存不能代替离线下载。
+
+网络中断后，播放器只在仍有播放意图时恢复。手动暂停、换集或离开播放页应阻止过期的恢复操作。
+
 ## 验证与维护
 
 在仓库根目录执行离线检查。
@@ -28,6 +34,14 @@ bash TV/scripts/verify-build.sh --both
 bash TV/scripts/test-tv.sh
 bash scripts/test-account-rules.sh
 bash scripts/test-network.sh
+```
+
+验证整集缓存和断网恢复需要在 Mac 上运行会话及播放测试。`python3 TV/scripts/test-stall.py --self-test` 只检查本地 HTTP 服务。
+
+```sh
+bash scripts/test-player-session.sh
+bash scripts/test-progressive.sh
+python3 TV/scripts/test-stall.py
 ```
 
 `Configuration/Release.json` 的 `tvOS` 子项单独控制电视版本。增删源码或资源后运行 `python3 scripts/generate_project.py`，重新生成工程会覆盖本地 Xcode 配置。无签名打包命令是 `bash TV/scripts/build-unsigned.sh`。

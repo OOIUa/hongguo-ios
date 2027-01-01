@@ -20,6 +20,8 @@ struct TVCoreTests {
 
     static func main() async throws {
         try await networkTests()
+        playbackTests()
+        try await episodeBufferTests()
         expect(show.resume(nil)?.index == 0, "cold start")
         expect(Show(detail: DramaDetail(drama: card, episodes: [])).resume(nil) == nil, "empty")
         expect(show.route(at: -1, progress: nil) == nil && show.route(at: 200, progress: nil) == nil, "range")
