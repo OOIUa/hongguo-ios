@@ -67,7 +67,89 @@ objects[pc_list] = f'{{isa = XCConfigurationList; buildConfigurations = ({",".jo
 objects[tc_list] = f'{{isa = XCConfigurationList; buildConfigurations = ({",".join(target_configs)},); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }}'
 objects[target] = f'{{isa = PBXNativeTarget; buildConfigurationList = {tc_list}; buildPhases = ({source_phase},{framework_phase},{resource_phase},); buildRules = (); dependencies = (); name = Hongguo; productName = Hongguo; productReference = {product}; productType = "com.apple.product-type.application"; }}'
 objects[proj] = f'{{isa = PBXProject; attributes = {{BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 2700; }}; buildConfigurationList = {pc_list}; compatibilityVersion = "Xcode 14.0"; developmentRegion = zh-Hans; hasScannedForEncodings = 0; knownRegions = ("zh-Hans",en,Base,); mainGroup = {group}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = ({target},); }}'
-body = '\n'.join(f'{key} = {value};' for key,value in sorted(objects.items()))
+
+# Only the main project gets the tvOS app. The original iOS graph below is
+# still the source of truth for Hongguo-QA, including every iOS build setting.
+main_objects = dict(objects)
+tv_target, tv_product, tv_group, tv_config_list = [
+    uid('tv:' + name) for name in ('target', 'product', 'group', 'configs')]
+# Reuse the same services and player. Keep the touch interface, WebKit,
+# local notifications, downloads and iPhone updater out of the TV executable.
+tv_shared = [
+    'Sources/Core/' + name + '.swift' for name in
+    ('Models', 'HGCrypto', 'LibraryStore', 'WatchStats', 'WatchTimeTracker')
+] + [
+    'Sources/UI/' + name + '.swift' for name in
+    ('CatalogLoader', 'PlayerSession', 'PlaybackSound', 'RecommendationPreloads', 'SleepTimer')
+] + [
+    'Sources/Account/' + name + '.swift' for name in
+    ('AccountDeviceIdentity', 'AccountFollowing', 'AccountRecovery', 'AccountRules', 'AccountService',
+     'FavoriteFolderCache', 'FavoriteFolders', 'InternationalSMS', 'ProgressUploadQueue', 'WebLogin')
+] + [p.relative_to(root).as_posix() for p in sources if p.parent.name in ('Networking', 'Media')]
+tv_shared_resources = [p.relative_to(root).as_posix() for p in resources if p.suffix in ('.txt', '.js')]
+tv_sources = sorted((root / 'TV/Sources').rglob('*.swift'))
+tv_resources = sorted(p for p in (root / 'TV/Resources').iterdir()
+                      if not p.name.startswith('.') and (p.is_file() or p.suffix == '.xcassets'))
+if not tv_sources or not any(p.suffix == '.xcassets' for p in tv_resources):
+    raise SystemExit('The tvOS sources or brand asset catalog are missing from TV/.')
+
+tv_files = []
+tv_types = {'.swift': 'sourcecode.swift', '.xcassets': 'folder.assetcatalog', '.xcprivacy': 'text.plist.xml',
+            '.mp4': 'video.mp4', '.png': 'image.png', '.txt': 'text', '.json': 'text.json'}
+
+def tv_build(rel):
+    # A shared source has one navigator entry and separate target memberships.
+    file_id, build_id = uid('file:' + rel), uid('tv:build:' + rel)
+    if rel.startswith('TV/'):
+        filetype = tv_types.get(Path(rel).suffix, 'file')
+        main_objects[file_id] = f'{{isa = PBXFileReference; lastKnownFileType = {filetype}; path = {quote(rel)}; sourceTree = "<group>"; }}'
+        tv_files.append(file_id)
+    elif file_id not in objects:
+        raise SystemExit(f'Missing shared file: {rel}')
+    main_objects[build_id] = f'{{isa = PBXBuildFile; fileRef = {file_id}; }}'
+    return build_id
+
+tv_phases = []
+for kind, members in (
+        ('Sources', tv_shared + [p.relative_to(root).as_posix() for p in tv_sources]),
+        ('Frameworks', []),
+        ('Resources', tv_shared_resources + [p.relative_to(root).as_posix() for p in tv_resources])):
+    phase = uid('tv:phase:' + kind)
+    tv_phases.append(phase)
+    files = ''.join(tv_build(member) + ',' for member in members)
+    main_objects[phase] = f'{{isa = PBX{kind}BuildPhase; buildActionMask = 2147483647; files = ({files}); runOnlyForDeploymentPostprocessing = 0; }}'
+
+tv_release = release['tvOS']
+tv_configs = []
+for config in ('Debug', 'Release'):
+    config_id = uid('tv:config:' + config)
+    tv_configs.append(config_id)
+    settings = {
+        'PRODUCT_NAME': 'HongguoTV', 'PRODUCT_BUNDLE_IDENTIFIER': 'com.example.HongguoTV',
+        'MARKETING_VERSION': tv_release['version'], 'CURRENT_PROJECT_VERSION': str(tv_release['build']),
+        'SDKROOT': 'appletvos', 'SUPPORTED_PLATFORMS': 'appletvos appletvsimulator',
+        'TVOS_DEPLOYMENT_TARGET': tv_release['minimumOSVersion'], 'TARGETED_DEVICE_FAMILY': '3',
+        'CODE_SIGN_STYLE': 'Automatic', 'GENERATE_INFOPLIST_FILE': 'YES',
+        'INFOPLIST_KEY_CFBundleDisplayName': '有个果',
+        'INFOPLIST_KEY_UIApplicationSceneManifest_Generation': 'YES',
+        'ASSETCATALOG_COMPILER_APPICON_NAME': 'Brand Assets',
+        'SWIFT_VERSION': '5.0', 'CLANG_ENABLE_OBJC_ARC': 'YES', 'OTHER_LDFLAGS': '-lz',
+        'SWIFT_STRICT_CONCURRENCY': 'targeted', 'ENABLE_USER_SCRIPT_SANDBOXING': 'YES',
+        'LD_RUNPATH_SEARCH_PATHS': '$(inherited) @executable_path/Frameworks',
+        'DEBUG_INFORMATION_FORMAT': 'dwarf' if config == 'Debug' else 'dwarf-with-dsym',
+        'SWIFT_OPTIMIZATION_LEVEL': '-Onone' if config == 'Debug' else '-O',
+        'SWIFT_ACTIVE_COMPILATION_CONDITIONS': 'DEBUG $(inherited)' if config == 'Debug' else '$(inherited)',
+    }
+    main_objects[config_id] = '{isa = XCBuildConfiguration; buildSettings = {' + ''.join(f'{k} = {quote(v)};' for k, v in settings.items()) + '}; name = ' + config + '; }'
+
+main_objects[tv_config_list] = f'{{isa = XCConfigurationList; buildConfigurations = ({",".join(tv_configs)},); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }}'
+main_objects[tv_product] = '{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HongguoTV.app; sourceTree = BUILT_PRODUCTS_DIR; }'
+main_objects[tv_group] = f'{{isa = PBXGroup; children = ({",".join(tv_files)},); name = tvOS; sourceTree = "<group>"; }}'
+main_objects[tv_target] = f'{{isa = PBXNativeTarget; buildConfigurationList = {tv_config_list}; buildPhases = ({",".join(tv_phases)},); buildRules = (); dependencies = (); name = HongguoTV; productName = HongguoTV; productReference = {tv_product}; productType = "com.apple.product-type.application"; }}'
+main_objects[products] = objects[products].replace(f'({product},)', f'({product},{tv_product},)')
+main_objects[group] = objects[group].replace(f'{products},)', f'{tv_group},{products},)')
+main_objects[proj] = objects[proj].replace(f'targets = ({target},)', f'targets = ({target},{tv_target},)')
+body = '\n'.join(f'{key} = {value};' for key,value in sorted(main_objects.items()))
 (project / 'project.pbxproj').write_text('// !$*UTF8*$!\n{archiveVersion = 1; classes = {}; objectVersion = 56; objects = {\n' + body + '\n}; rootObject = ' + proj + '; }\n')
 schemes = project / 'xcshareddata' / 'xcschemes'
 schemes.mkdir(parents=True, exist_ok=True)
@@ -78,7 +160,21 @@ schemes.mkdir(parents=True, exist_ok=True)
  <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES"/>
  <AnalyzeAction buildConfiguration="Debug"/><ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
 </Scheme>''')
-print(f'Generated Hongguo.xcodeproj: {len(sources)} Swift sources, {len(resources)} resources')
+tv_scheme = ET.parse(schemes / 'Hongguo.xcscheme')
+for reference in tv_scheme.iter('BuildableReference'):
+    reference.set('BlueprintIdentifier', tv_target)
+    reference.set('BuildableName', 'HongguoTV.app')
+    reference.set('BlueprintName', 'HongguoTV')
+tv_launch = tv_scheme.find('LaunchAction')
+tv_launch.set('allowLocationSimulation', 'NO')
+ET.SubElement(ET.SubElement(tv_launch, 'CommandLineArguments'), 'CommandLineArgument', argument='-Demo', isEnabled='NO')
+tv_profile = tv_scheme.find('ProfileAction')
+tv_run = ET.SubElement(tv_profile, 'BuildableProductRunnable', runnableDebuggingMode='0')
+ET.SubElement(tv_run, 'BuildableReference', tv_launch.find('BuildableProductRunnable/BuildableReference').attrib)
+ET.indent(tv_scheme, space='  ')
+tv_scheme.write(schemes / 'HongguoTV.xcscheme', encoding='utf-8', xml_declaration=True)
+print(f'Generated Hongguo.xcodeproj: iOS {len(sources)} Swift sources, {len(resources)} resources; '
+      f'tvOS {len(tv_sources)} dedicated + {len(tv_shared)} shared Swift sources, {len(tv_resources) + len(tv_shared_resources)} resources')
 
 # QA uses exactly the same app objects, source list and Release.json settings.
 # Generate it here so new production files cannot silently disappear from UI test builds.

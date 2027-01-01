@@ -131,7 +131,9 @@ final class CatalogLoader: ObservableObject {
     /// user gets there. A failed page waits for the retry button, so a dead network cannot turn scrolling into a loop.
     func itemAppeared(_ drama: Drama, load: () -> Void) {
         guard let index = dramas.firstIndex(where: { $0.id == drama.id }) else { return }
+        #if !os(tvOS)
         preloadCovers(after: index)
+        #endif
         guard hasMore, error == nil, !isLoading, index >= dramas.count - 12 else { return }
         load()
     }

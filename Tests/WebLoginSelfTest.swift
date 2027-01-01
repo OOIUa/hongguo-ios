@@ -110,10 +110,47 @@ struct WebLoginSelfTest {
         try check(WebLoginRules.qrLifetime(nil) == 180 && WebLoginRules.qrLifetime(9999) == 600, "qr-lifetime-clamped"); pass()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         try check(WebLoginRules.qrLifetime(1_800_000_120, now: now) == 120, "qr-lifetime-timestamp"); pass()
+        let dateHeader = "Fri, 15 Jan 2027 08:00:00 GMT"
+        let clockAhead = now.addingTimeInterval(300)
+        let issued = WebLoginRules.qrExpiry(1_800_000_060, httpDate: dateHeader, now: clockAhead)
+        try check(issued.clock == .server && issued.reportedSeconds == 60 && issued.lifetime == 60, "qr-server-clock"); pass()
+        try check(issued.deadline(receivedAt: clockAhead) == clockAhead.addingTimeInterval(60), "qr-correct-large-clock-skew"); pass()
+        let delayed = now.addingTimeInterval(1.25)
+        try check(issued.deadline(receivedAt: delayed) == now.addingTimeInterval(60), "qr-delivery-does-not-extend-validity"); pass()
+        let slow = now.addingTimeInterval(-2)
+        try check(issued.deadline(receivedAt: slow) == slow.addingTimeInterval(60), "qr-slow-clock-no-extension"); pass()
+        try check(WebLoginRules.qrExpiry("1800000060000", httpDate: dateHeader, now: clockAhead).lifetime == 60, "qr-millisecond-timestamp"); pass()
+        try check(WebLoginRules.qrExpiry("1800000060", httpDate: "invalid", now: now).lifetime == 60, "qr-bad-date-header"); pass()
+        try check(WebLoginRules.qrExpiry(1_799_999_999, httpDate: dateHeader).lifetime == 0, "qr-already-expired"); pass()
+        try check(WebLoginRules.qrExpiry("60", httpDate: dateHeader).clock == .duration, "qr-duration-independent-of-header"); pass()
+        try check(WebLoginRules.qrExpiry(nil).reportedSeconds == nil && WebLoginRules.qrLifetime("bad") == 0, "qr-estimate-only-when-absent"); pass()
         let unpadded = try WebLoginRules.qrImage("aW1hZ2U"); try check(unpadded == Data("image".utf8), "qr-unpadded-base64"); pass()
         try await fails("qr-too-large", containing: "过大") { _ = try WebLoginRules.qrImage(String(repeating: "A", count: WebLoginRules.maximumQRCharacters + 1)) }; pass()
         try check(WebLoginRules.qrStatus(["status": "3", "redirect_url": "/x"]) == .confirmed(redirect: "/x"), "status-confirmed"); pass()
         try check(WebLoginRules.qrStatus(["status": "expired"]) == .expired && WebLoginRules.qrStatus(["status": "1"]) == .waiting, "status-other"); pass()
+
+        try check(WebLoginRules.qrStatus(["status": "scanned"]) == .scanned && WebLoginRules.qrStatus(["status": 4]) == .refused, "status-scanned-refused"); pass()
+
+        // Exercise the same URLSession metadata and early expiry path used by the TV.
+        ScriptedProtocol.reset([
+            json(#"{"message":"success","data":{"token":"offline","qrcode":"aW1hZ2U=","expire_time":1800000060}}"#, ["Date": dateHeader]),
+            json(#"{"message":"success","data":{"status":"2"}}"#),
+            json(#"{"message":"success","data":{"status":"5"}}"#)
+        ])
+        let pending = login()
+        let ticket = try await pending.qr()
+        try check(ticket.lifetime == 60 && ticket.expiry.clock == .server && (55...60).contains(ticket.deadline.timeIntervalSince(ticket.receivedAt)), "qr-response-clock"); pass()
+        var accepted = false
+        let scanned = try await pending.pollStatus { accepted = true }
+        let expired = try await pending.pollStatus { accepted = true }
+        try check(scanned == .scanned && expired == .expired && !accepted, "qr-scanned-expired-never-confirmed"); pass()
+        pending.cancel()
+        ScriptedProtocol.reset([qr, json(#"{"message":"success","data":{"status":"confirmed"}}"#)])
+        let missingSession = login()
+        _ = try await missingSession.qr()
+        _ = try await missingSession.pollStatus { accepted = true }
+        try check(accepted, "qr-acknowledge-confirmation"); pass()
+        try await fails("qr-requires-session", containing: "登录态") { _ = try await missingSession.credentials() }; pass()
 
         // QR completes a same-origin redirect and validates the website session before exposing cookies.
         ScriptedProtocol.reset([qr,

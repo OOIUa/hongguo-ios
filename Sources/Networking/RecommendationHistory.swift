@@ -33,7 +33,7 @@ actor RecommendationHistory {
 
     init(directory: URL? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
-        let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let root = directory ?? FileManager.default.urls(for: HongguoStorage.dataDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Hongguo", isDirectory: true)
         file = root.appendingPathComponent("recommendations-v1.json")
         homeCacheFile = root.appendingPathComponent("home-cache-v1.json")
