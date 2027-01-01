@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 
+/// On Apple TV, application files belong in its purgeable cache.
+enum HongguoStorage {
+    static var dataDirectory: FileManager.SearchPathDirectory {
+        #if os(tvOS)
+        return .cachesDirectory
+        #else
+        return .applicationSupportDirectory
+        #endif
+    }
+}
+
 struct Drama: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let title: String

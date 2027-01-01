@@ -38,7 +38,7 @@ final class LibraryStore: ObservableObject {
     }
 
     init(directory: URL? = nil) {
-        let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let root = directory ?? FileManager.default.urls(for: HongguoStorage.dataDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Hongguo", isDirectory: true)
         fileURL = root.appendingPathComponent("library-v1.json")
         reload()
