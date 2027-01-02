@@ -38,7 +38,8 @@ actor ProgressiveCache {
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path)
         return bytes
     }
-    func store(_ bytes: Data, key: String, block: Int) throws {
+    @discardableResult
+    func store(_ bytes: Data, key: String, block: Int) throws -> Bool {
         guard valid(key), block >= 0, !bytes.isEmpty, bytes.count <= Self.blockSize else { throw MediaError.invalidMedia }
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let folder = root.appendingPathComponent(key, isDirectory: true)
@@ -60,9 +61,10 @@ actor ProgressiveCache {
             try fm.removeItem(at: directory); used -= size
         }
         // Streaming can continue from memory when every cache directory is in use.
-        guard used + needed <= limit else { return }
+        guard used + needed <= limit else { return false }
         try (Data(SHA256.hash(data: bytes)) + bytes).write(to: file, options: .atomic)
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path)
+        return true
     }
     func clear() throws {
         guard fm.fileExists(atPath: root.path) else { return }

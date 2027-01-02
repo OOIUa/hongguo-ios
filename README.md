@@ -14,6 +14,10 @@
 
 </div>
 
+## Apple TV
+
+本适配版新增 **HongguoTV** 目标，支持 tvOS 17 及以上。打开 `Hongguo.xcodeproj`，选择 `HongguoTV` 和 Apple TV 设备或模拟器，按 ⌘R。详见 [Apple TV 安装、验证与打包说明](TV/README.md)。下文的下载链接和发布说明针对上游 iOS 版本。
+
 ## 下载与安装
 
 发布的是 **无签名 IPA**（iPhoneOS arm64），需要用你自己的签名工具签名后安装。v0.2.0 起支持 iOS 16.0 及以上，旧版需要 iOS 17.0 及以上。

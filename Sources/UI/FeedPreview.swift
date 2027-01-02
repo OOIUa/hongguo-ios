@@ -195,7 +195,7 @@ final class FeedPreview: ObservableObject {
                     guard let self, self.ticket == ticket, !Task.isCancelled else { stream.close(); return }
                     self.stream = stream
                     item = AVPlayerItem(asset: stream.asset)
-                    item.preferredForwardBufferDuration = 3
+                    item.preferredForwardBufferDuration = PlaybackBufferPolicy.bufferSeconds
                 }
                 guard let self, self.ticket == ticket else { return }
                 await self.startPreview(item, episodeID: episodeID, saved: startPosition)
@@ -251,7 +251,7 @@ final class FeedPreview: ObservableObject {
         failed = true
         refreshWatchTime()
         if let dramaID { frames.forget(dramaID) }
-        guard retryReusedSource, let drama = activeDrama else { return }
+        guard !paused, retryReusedSource, let drama = activeDrama else { return }
         // A parked URL can expire after playback resumed. Prefer the last displayed time to the old checkpoint.
         if rendered, let episodeID, position > 0 {
             recent.savePosition(drama.id, episodeID: episodeID, owner: activeOwner, quality: currentQuality,
@@ -346,7 +346,7 @@ final class FeedPreview: ObservableObject {
         let ticket = self.ticket
         watchToken = WatchTimeTracker.shared.bind()
         soundBinding = sound.bind(to: player)
-        player.automaticallyWaitsToMinimizeStalling = stream == nil
+        player.automaticallyWaitsToMinimizeStalling = PlaybackBufferPolicy.waitsForBuffer
         player.actionAtItemEnd = .pause
         if recommendations != nil { frames.attach(to: item) }
         videoSize = item.presentationSize

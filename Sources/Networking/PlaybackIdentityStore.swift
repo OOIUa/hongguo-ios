@@ -4,13 +4,13 @@ import Foundation
 /// Local, best-effort storage for the anonymous identity proven by native playback.
 struct PlaybackIdentityStore {
     static var applicationFile: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        FileManager.default.urls(for: HongguoStorage.dataDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Hongguo/AnonymousPlayback", isDirectory: true)
             .appendingPathComponent("identity-v1.json")
     }
 
     static var recommendationFile: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        FileManager.default.urls(for: HongguoStorage.dataDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Hongguo/AnonymousPlayback", isDirectory: true)
             .appendingPathComponent("recommendation-identity-v1.json")
     }

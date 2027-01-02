@@ -47,7 +47,7 @@ final class AccountService: ObservableObject {
     static let shared = AccountService()
     private static let keyService = "com.ooiua.hongguo.ios.account-key"
     private static let vault = AccountSnapshotFile(
-        url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        url: FileManager.default.urls(for: HongguoStorage.dataDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Hongguo/account-v1.enc"),
         key: { try AccountStorageKey.key(service: keyService, create: $0) },
         clearKey: { try AccountStorageKey.clear(service: keyService) }

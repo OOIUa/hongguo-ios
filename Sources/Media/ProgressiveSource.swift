@@ -15,7 +15,11 @@ actor ProgressiveSource {
     private var plan: MP4Processor.StreamPlan?
     private var memory: [Int: Data] = [:]
     private var order: [Int] = []
-    private var pending: [Int: Pending] = [:]
+    private var pending: [Int: Pending] = [:] {
+        didSet { if pending.isEmpty && !paused { resumeWaiters() } }
+    }
+    // Only count verified blocks backed by the leased cache. An in-memory block
+    // may disappear on the next seek if the disk budget is exhausted.
     private var available: Set<Int> = []
     private var sampleMemory: [Int: Data] = [:]
     private var sampleOrder: [Int] = []
@@ -49,7 +53,7 @@ actor ProgressiveSource {
         guard first.total >= 16, first.total <= MP4Processor.maximumBytes,
               first.data.count == min(first.total, ProgressiveCache.blockSize) else { throw MediaError.invalidMedia }
         length = first.total; networkBytes = first.data.count
-        remember(first.data, block: 0); available.insert(0)
+        remember(first.data, block: 0)
         var at = 0, count = 0, moovOffset: Int?, moov = Data(), media: [Range<Int>] = [], pssh: [Int] = []
         while at < length {
             try Task.checkCancellation(); count += 1
@@ -79,7 +83,7 @@ actor ProgressiveSource {
         cacheKey = key
         holdsLease = true
         try Task.checkCancellation()
-        for (index, bytes) in memory { try? await cache.store(bytes, key: key, block: index) }
+        for (index, bytes) in memory { await persist(bytes, block: index, key: key) }
         plan = descriptor
         if let probe = descriptor.probe, let key = descriptor.key {
             let cipher = try await raw(at: probe.offset, count: probe.size)
@@ -102,6 +106,33 @@ actor ProgressiveSource {
         for index in first..<limit {
             try await waitUntilResumed()
             _ = try await block(index)
+        }
+        try Task.checkCancellation()
+    }
+
+    /// Fill only this player's leased cache, one range at a time. Playback can
+    /// join a range already in flight. Unrelated player requests go first.
+    func fillForPlayback(from position: Double) async throws {
+        guard !closed, holdsLease, let plan, let key = cacheKey else { throw CancellationError() }
+        let size = ProgressiveCache.blockSize
+        let count = (length + size - 1) / size
+        let first = min(plan.warmOffset(at: position) / size, count - 1)
+        for offset in 0..<count {
+            let index = (first + offset) % count
+            if available.contains(index) { continue }
+            await Task.yield()
+            try await waitUntilResumed(forFill: true)
+            guard holdsLease else { throw CancellationError() }
+            if available.contains(index) { continue }
+            if let bytes = memory[index] {
+                // A previous foreground read could only keep this block in RAM.
+                await persist(bytes, block: index, key: key)
+            } else {
+                _ = try await block(index, forFill: true)
+            }
+            try Task.checkCancellation()
+            guard !closed, holdsLease else { throw CancellationError() }
+            guard available.contains(index) else { throw MediaError.tooLarge }
         }
         try Task.checkCancellation()
     }
@@ -186,7 +217,7 @@ actor ProgressiveSource {
         }
         return output
     }
-    private func block(_ index: Int) async throws -> Data {
+    private func block(_ index: Int, forFill: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         if !holdsLease, let key = cacheKey {
@@ -201,6 +232,12 @@ actor ProgressiveSource {
             guard !closed else { throw CancellationError() }
             if holdsLease { remember(data, block: index); available.insert(index); report() }
             return data
+        }
+        // The cache lookup yielded the actor. Recheck foreground demand before
+        // starting any speculative network request.
+        if forFill {
+            try await waitUntilResumed(forFill: true)
+            guard holdsLease else { throw CancellationError() }
         }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
@@ -244,12 +281,19 @@ actor ProgressiveSource {
     }
     private func completed(_ data: Data, block: Int, identifier: UUID) async throws {
         guard !closed, pending[block]?.id == identifier else { throw CancellationError() }
-        pending.removeValue(forKey: block); networkBytes += data.count
+        networkBytes += data.count
         // A detached player's last request may finish after trimming. Only the disk copy is useful then.
-        if cacheKey == nil || holdsLease { remember(data, block: block); available.insert(block); report() }
-        if let key = cacheKey { try? await cache.store(data, key: key, block: block) }
+        if cacheKey == nil || holdsLease { remember(data, block: block) }
+        if let key = cacheKey { await persist(data, block: block, key: key) }
+        if pending[block]?.id == identifier { pending.removeValue(forKey: block) }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
+    }
+    private func persist(_ data: Data, block: Int, key: String) async {
+        let stored = (try? await cache.store(data, key: key, block: block)) == true
+        guard holdsLease, !closed else { return }
+        if stored { available.insert(block) } else { available.remove(block) }
+        report()
     }
     private func remember(_ data: Data, block: Int) {
         memory[block] = data; order.removeAll { $0 == block }; order.append(block)
@@ -264,20 +308,24 @@ actor ProgressiveSource {
     }
     func setPaused(_ value: Bool) {
         paused = value
-        if !value { let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume() } }
+        if !value { resumeWaiters() }
     }
-    private func waitUntilResumed() async throws {
-        try Task.checkCancellation()
-        guard !closed else { throw CancellationError() }
-        guard paused else { return }
-        let id = UUID()
-        try await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if Task.isCancelled || closed { continuation.resume(throwing: CancellationError()) }
-                else if !paused { continuation.resume() }
-                else { waiters[id] = continuation }
-            }
-        }, onCancel: { Task { await self.cancelWaiter(id) } })
+    private func resumeWaiters() {
+        let values = waiters.values
+        waiters.removeAll()
+        for waiter in values { waiter.resume() }
+    }
+    private func waitUntilResumed(forFill: Bool = false) async throws {
+        while paused || (forFill && !pending.isEmpty) {
+            let id = UUID()
+            try await withTaskCancellationHandler(operation: {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled || closed { continuation.resume(throwing: CancellationError()) }
+                    else if !paused && (!forFill || pending.isEmpty) { continuation.resume() }
+                    else { waiters[id] = continuation }
+                }
+            }, onCancel: { Task { await self.cancelWaiter(id) } })
+        }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
     }

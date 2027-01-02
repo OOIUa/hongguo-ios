@@ -76,7 +76,11 @@ func formatWatchDuration(_ millis: Int64) -> String {
 /// One device-wide store. Nothing in this file identifies an account, drama or episode.
 @MainActor
 final class WatchStatsStore: ObservableObject {
+    #if os(tvOS)
+    static let shared = WatchStatsStore(directory: URL.cachesDirectory.appendingPathComponent("Hongguo"))
+    #else
     static let shared = WatchStatsStore()
+    #endif
     @Published private(set) var snapshot = WatchStatsSnapshot()
 
     private let file: URL
