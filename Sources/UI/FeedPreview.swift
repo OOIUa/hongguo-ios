@@ -496,7 +496,16 @@ final class FeedPreview: ObservableObject {
         frames.clear()
     }
 
-    /// Navigation keeps just the displayed position. Only swiping between recommendations parks media.
+    /// A channel without a first page yet has no next card for play() to switch to.
+    /// Keep the outgoing source under the same memory limit as a vertical swipe.
+    func waitForChannel() {
+        guard activeDrama != nil else { return }
+        if activeOwner == AccountService.shared.historyOwner { rememberCurrentCard() }
+        discardHandoff()
+        clearPlayback()
+    }
+
+    /// Leaving the home page keeps just the displayed position.
     func leavePage() {
         if rendered, !failed, pendingSeek == nil, player?.currentItem?.status == .readyToPlay,
            let dramaID, let episodeID, activeOwner == AccountService.shared.historyOwner {

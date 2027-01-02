@@ -17,7 +17,74 @@ struct CatalogLoaderSelfTest {
         preconditionFailure("A catalog request did not complete")
     }
 
+    static func checkChannelSwitching() async {
+        let catalogs = HomeCatalogs()
+        let first = drama("1"), second = drama("2"), third = drama("3")
+        let live = HomeFeedScope(channel: .liveAction, owner: nil, historyKey: "anonymous")
+        let comic = HomeFeedScope(channel: .comic, owner: nil, historyKey: "anonymous")
+        var starts = [HomeChannel: Int]()
+        func visit(_ channel: HomeChannel, scope: HomeFeedScope?, cards: [Drama]) {
+            catalogs.select(channel)
+            guard catalogs.current.needsInitialPage else { return }
+            starts[channel, default: 0] += 1
+            catalogs.current.load(reset: true, scope: scope) { offset in
+                precondition(offset == 0)
+                return DramaPage(dramas: cards, hasMore: true, nextOffset: 41)
+            }
+        }
+        visit(.recommendation, scope: nil, cards: [first, second])
+        await wait { !catalogs.current.isLoading }
+        let guess = catalogs.current
+        let guessID = guess.listID
+        guess.immersiveID = second.id
+        guess.classicOffset = 171
+        var pending: CheckedContinuation<DramaPage, Never>?
+        guess.load { offset in
+            precondition(offset == 41)
+            return await withCheckedContinuation { pending = $0 }
+        }
+        await wait { pending != nil }
+        visit(.liveAction, scope: live, cards: [third])
+        await wait { !catalogs.current.isLoading }
+        let liveLoader = catalogs.current
+        liveLoader.classicOffset = 27
+        visit(.recommendation, scope: nil, cards: [])
+        precondition(catalogs.current === guess && guess.listID == guessID && guess.isLoading && guess.dramas == [first, second])
+        visit(.comic, scope: comic, cards: [second, third])
+        await wait { !catalogs.current.isLoading }
+        pending?.resume(returning: DramaPage(dramas: [third], hasMore: true, nextOffset: 82))
+        await wait { !guess.isLoading }
+        precondition(catalogs.current.dramas == [second, third])
+        visit(.liveAction, scope: live, cards: [])
+        precondition(catalogs.current === liveLoader && liveLoader.classicOffset == 27)
+        visit(.recommendation, scope: nil, cards: [])
+        precondition(guess.dramas == [first, second, third] && guess.immersiveID == second.id && guess.classicOffset == 171)
+        precondition(starts == [.recommendation: 1, .liveAction: 1, .comic: 1])
+        guess.load { offset in
+            precondition(offset == 82)
+            return DramaPage(dramas: [], hasMore: false, nextOffset: 82)
+        }
+        await wait { !guess.isLoading }
+        guess.load(reset: true) { offset in
+            precondition(offset == 0)
+            return DramaPage(dramas: [third], hasMore: false, nextOffset: 1)
+        }
+        await wait { !guess.isLoading }
+        precondition(guess.listID != guessID && guess.dramas == [third] && guess.immersiveID == nil && guess.classicOffset == 0)
+
+        catalogs.discard(.liveAction)
+        catalogs.discard(.recommendation)
+        precondition(catalogs.current !== guess && catalogs.current.needsInitialPage)
+        catalogs.current.beginStartup()
+        catalogs.select(.liveAction)
+        precondition(catalogs.current !== liveLoader && catalogs.current.needsInitialPage)
+        catalogs.select(.recommendation)
+        precondition(catalogs.current.needsInitialPage, "A cancelled login wait blocked the next visit")
+        print("PASS home channel round trips, background pagination, positions, refresh and owner changes")
+    }
+
     static func main() async {
+        await checkChannelSwitching()
         let loader = CatalogLoader()
         let first = drama("first"), second = drama("second"), third = drama("third")
         let failIfRequested: (Int) async throws -> DramaPage = { _ in
@@ -105,6 +172,9 @@ struct CatalogLoaderSelfTest {
         let account = HomeFeedScope(channel: .comic, owner: UUID(), historyKey: "account:a")
         refresh.load(reset: true, scope: live) { _ in DramaPage(dramas: [first, second], hasMore: true, nextOffset: 5) }
         await wait { !refresh.isLoading }
+        let originalID = refresh.listID
+        refresh.immersiveID = second.id
+        refresh.classicOffset = 120
         refresh.load(reset: true, scope: live) { offset in
             precondition(offset == 0)
             throw URLError(.timedOut)
@@ -112,6 +182,7 @@ struct CatalogLoaderSelfTest {
         precondition(refresh.dramas == [first, second], "Refreshing a channel erased the visible cards")
         await wait { !refresh.isLoading }
         precondition(refresh.dramas == [first, second] && refresh.canRetryChannel && !refresh.hasMore)
+        precondition(refresh.listID == originalID && refresh.immersiveID == second.id && refresh.classicOffset == 120)
         refresh.itemAppeared(second) { preconditionFailure("Retried a failed refresh automatically") }
         refresh.load(scope: live) { offset in
             precondition(offset == 0)
@@ -125,6 +196,7 @@ struct CatalogLoaderSelfTest {
         }
         await wait { !refresh.isLoading }
         precondition(refresh.dramas == [first, third] && refresh.hasMore && refresh.error == nil)
+        precondition(refresh.listID != originalID && refresh.immersiveID == nil && refresh.classicOffset == 0)
         refresh.load(scope: live) { offset in
             precondition(offset == 11)
             throw URLError(.timedOut)

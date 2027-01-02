@@ -8,6 +8,44 @@ struct HomeFeedScope: Equatable {
     let historyKey: String
 }
 
+/// Keep each channel's in-flight page and cursor together. Only the visible
+/// loader needs to invalidate the home view when a request finishes.
+@MainActor
+final class HomeCatalogs: ObservableObject {
+    @Published private(set) var channel = HomeChannel.preferred
+    private var loaders = [HomeChannel: CatalogLoader]()
+    private var observation: AnyCancellable?
+    private(set) var current = CatalogLoader()
+
+    init() { observeCurrent() }
+
+    func select(_ next: HomeChannel) {
+        guard next != channel else { return }
+        // Waiting for login or the startup cache has no page request to finish
+        // in the background. The next visit must be able to start it again.
+        if current.awaitingStartup { current.cancel() }
+        loaders[channel] = current
+        current = loaders.removeValue(forKey: next) ?? CatalogLoader()
+        observeCurrent()
+        channel = next
+    }
+
+    func discard(_ stale: HomeChannel) {
+        if stale == channel {
+            current.cancel()
+            current = CatalogLoader()
+            observeCurrent()
+            objectWillChange.send()
+        } else {
+            loaders.removeValue(forKey: stale)?.cancel()
+        }
+    }
+
+    private func observeCurrent() {
+        observation = current.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+    }
+}
+
 @MainActor
 final class CatalogLoader: ObservableObject {
     @Published private(set) var dramas: [Drama] = []
@@ -16,6 +54,11 @@ final class CatalogLoader: ObservableObject {
     @Published private(set) var error: String?
     /// A completed empty page and a failed attempt both wait for an explicit refresh or retry.
     var hasLoaded: Bool { offset != nil || (!isLoading && error != nil) }
+    var needsInitialPage: Bool { !hasLoaded && !isLoading }
+    fileprivate var awaitingStartup: Bool { isLoading && task == nil && offset == nil }
+    private(set) var listID = UUID()
+    @Published var immersiveID: String?
+    var classicOffset: CGFloat = 0
     private(set) var homeScope: HomeFeedScope?
     var canRetryChannel: Bool { homeScope != nil && offset == nil && error != nil && !isLoading }
 
@@ -25,12 +68,19 @@ final class CatalogLoader: ObservableObject {
     private var task: Task<Void, Never>?
     private var preloadedCovers = Set<String>()
 
+    private func resetPosition() {
+        listID = UUID()
+        immersiveID = nil
+        classicOffset = 0
+    }
+
     func beginStartup() {
         cancel()
         homeScope = nil
         offset = nil
         hasMore = false
         dramas = []
+        resetPosition()
         preloadedCovers.removeAll()
         isLoading = true
         error = nil
@@ -59,7 +109,10 @@ final class CatalogLoader: ObservableObject {
         let replacing = restart && scope != nil && scope == homeScope && !dramas.isEmpty
         if restart {
             task?.cancel()
-            if !replacing { dramas = [] }
+            if !replacing {
+                dramas = []
+                resetPosition()
+            }
             homeScope = scope
             offset = nil
             hasMore = false
@@ -102,8 +155,12 @@ final class CatalogLoader: ObservableObject {
                 }
                 var existing = replacing ? Set<String>() : Set(self.dramas.map(\.id))
                 let fresh = page.dramas.filter { existing.insert($0.id).inserted }
-                if replacing { self.dramas = fresh }
-                else { self.dramas += fresh }
+                if replacing {
+                    // Keep the old position until an explicit refresh succeeds,
+                    // even if its response arrives while the channel is hidden.
+                    self.resetPosition()
+                    self.dramas = fresh
+                } else { self.dramas += fresh }
                 self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requested
                 self.offset = page.nextOffset
                 self.task = nil

@@ -3,6 +3,7 @@ import UIKit
 
 private struct CatalogColumns<Controls: View, Results: View>: View {
     let spacing: CGFloat
+    var home: CatalogLoader?
     @ViewBuilder var controls: Controls
     @ViewBuilder var results: Results
 
@@ -17,12 +18,36 @@ private struct CatalogColumns<Controls: View, Results: View>: View {
                     }.frame(width: min(340, geometry.size.width * 0.44))
                     Divider()
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: spacing) {
-                        if !wide { controls }
-                        results
-                    }
-                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
+                let body = VStack(alignment: .leading, spacing: spacing) {
+                    if !wide { controls }
+                    results
+                }
+                .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
+                if let home {
+                    // An anchor on the entire content moves by its excess height
+                    // relative to the viewport. Keep the offset in points across
+                    // pagination, even when the saved channel grew offscreen.
+                    let key = home.listID
+                    let offset = home.classicOffset
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            body.id(key)
+                                .onGeometryChange(for: CGFloat.self) { -$0.frame(in: .named(key)).minY } action: {
+                                    if home.listID == key { home.classicOffset = max(0, $0) }
+                                }
+                                .background {
+                                    GeometryReader { content in
+                                        Color.clear.onAppear {
+                                            let range = content.size.height - geometry.size.height
+                                            guard offset > 0, range > 0 else { return }
+                                            proxy.scrollTo(key, anchor: UnitPoint(x: 0.5, y: min(1, offset / range)))
+                                        }
+                                    }
+                                }
+                        }.coordinateSpace(name: key)
+                    }.id(key)
+                } else {
+                    ScrollView { body }
                 }
             }
         }
@@ -146,8 +171,9 @@ struct HomeView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
-    @StateObject private var loader = CatalogLoader()
-    @State private var feed = HomeChannel.preferred
+    @StateObject private var catalogs = HomeCatalogs()
+    private var loader: CatalogLoader { catalogs.current }
+    private var feed: HomeChannel { catalogs.channel }
     @State private var pagers = [HomeChannel: GuessPager]()
     @State private var loadedRecommendationOwners = Set<String>()
     @State private var homeViewport = CGRect.zero
@@ -167,8 +193,12 @@ struct HomeView: View {
         return loader.dramas[lastVisible + 1]
     }
 
-    private func visibilityChanged(_ id: String, _ position: CGPoint?) {
-        visibleCards[id] = position
+    private var visibilityChanged: (String, CGPoint?) -> Void {
+        let source = loader
+        return { id, position in
+            guard source === loader else { return }
+            visibleCards[id] = position
+        }
     }
 
     private func prefetchClassic() {
@@ -179,7 +209,7 @@ struct HomeView: View {
     var body: some View {
         Group {
             if model.appearance == .immersive {
-                ImmersiveFeed(loader: loader, feed: $feed, pager: pagers[feed],
+                ImmersiveFeed(catalogs: catalogs, selectChannel: selectChannel, pager: pagers[feed],
                               load: { load(reset: $0) }, onViewed: { onGuessViewed($0) }).toolbar(.hidden, for: .navigationBar)
             } else {
                 classicHome.appBackground(model.appearance).tabRoot(model.appearance)
@@ -195,20 +225,32 @@ struct HomeView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            guard !loader.hasLoaded, !loader.isLoading else { return }
+            guard loader.needsInitialPage else { return }
             if feed == .recommendation { startInitialGuessLoad() }
             else { load(reset: true) }
         }
-        .onChange(of: feed) { _ in load(reset: true) }
         .onChange(of: account.historyOwner) { _ in model.recommendationPreloads.clear() }
         .onChange(of: account.guessOwner) { _ in accountDidChange() }
         .onChange(of: account.guessHistoryKey) { _ in accountDidChange() }
     }
 
+    private func selectChannel(_ channel: HomeChannel) {
+        guard channel != feed else { return }
+        startupTask?.cancel()
+        visibleCards.removeAll()
+        model.recommendationPreloads.clear()
+        catalogs.select(channel)
+        if loader.needsInitialPage { load(reset: true) }
+    }
+
     private func accountDidChange() {
-        let hadPager = pagers[feed] != nil
-        pagers = pagers.filter { $0.value.owner == account.guessOwner && $0.value.historyKey == account.guessHistoryKey }
-        if hadPager && pagers[feed] == nil { load(reset: true) }
+        let stale = pagers.filter { $0.value.owner != account.guessOwner || $0.value.historyKey != account.guessHistoryKey }
+        if stale[.recommendation] != nil { lastViewedGuessID = nil }
+        for channel in stale.keys {
+            catalogs.discard(channel)
+            pagers.removeValue(forKey: channel)
+        }
+        if stale[feed] != nil { load(reset: true) }
     }
 
     private var refreshButton: some View {
@@ -216,7 +258,7 @@ struct HomeView: View {
     }
 
     private var classicHome: some View {
-        CatalogColumns(spacing: 22) {
+        CatalogColumns(spacing: 22, home: loader) {
             HStack(spacing: 10) {
                 Image("BrandLogo").resizable().scaledToFit().frame(width: 40, height: 40).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) { Text("有个果").font(.title2.bold()).foregroundStyle(model.appearance.ink); Text("好故事，随时接着看").font(.caption).foregroundStyle(model.appearance.muted) }
@@ -260,7 +302,7 @@ struct HomeView: View {
                     let selected = feed == channel
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            feed = channel
+                            selectChannel(channel)
                         }
                     } label: {
                         VStack(spacing: 5) {
@@ -395,10 +437,13 @@ struct HomeView: View {
     }
 
     private func onGuessViewed(_ dramaID: String) {
-        guard feed == .recommendation, !dramaID.isEmpty, dramaID != lastViewedGuessID else { return }
+        guard feed == .recommendation, !dramaID.isEmpty, dramaID != lastViewedGuessID,
+              let pager = pagers[feed], pager.owner == account.guessOwner,
+              pager.historyKey == account.guessHistoryKey,
+              loader.dramas.contains(where: { $0.id == dramaID }) else { return }
         lastViewedGuessID = dramaID
         guard loader.dramas.count > 1 else { return }
-        persistUnviewedHomeCache(historyKey: account.guessHistoryKey, dramas: loader.dramas)
+        persistUnviewedHomeCache(historyKey: pager.historyKey, dramas: loader.dramas)
     }
 
     private func persistUnviewedHomeCache(historyKey: String, dramas: [Drama]) {
@@ -417,7 +462,7 @@ struct HomeView: View {
         let selected = feed
         if reset {
             model.recommendationPreloads.clear()
-            lastViewedGuessID = nil
+            if selected == .recommendation { lastViewedGuessID = nil }
             startupTask?.cancel()
             if account.awaitingInitialVerification {
                 startInitialGuessLoad()
@@ -453,15 +498,29 @@ private struct ImmersiveFeed: View {
         var error: String?
     }
 
-    @ObservedObject var loader: CatalogLoader
-    @Binding var feed: HomeChannel
+    // onChange can run a closure from the previous render. Resolve both the
+    // visible channel and the preview's card from the same live selection.
+    @ObservedObject var catalogs: HomeCatalogs
+    private var loader: CatalogLoader { catalogs.current }
+    private var feed: HomeChannel { catalogs.channel }
+    let selectChannel: (HomeChannel) -> Void
     let pager: GuessPager?
     let load: (Bool) -> Void
     let onViewed: (String) -> Void
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.colorScheme) private var colorScheme
-    @State private var current: String?
+    @State private var displayedFeed = HomeChannel.preferred
+    private var current: String? { loader.immersiveID ?? loader.dramas.first?.id }
+    private var pageSelection: Binding<String?> {
+        // A disappearing scroll view can still publish its old position.
+        let list = loader
+        let listID = list.listID
+        return Binding(get: { list.immersiveID ?? list.dramas.first?.id }, set: { id in
+            guard let id, catalogs.current === list, list.listID == listID else { return }
+            if list.immersiveID != id { list.immersiveID = id }
+        })
+    }
     @State private var isPaging = false
     @GestureState private var dragging = false
     @State private var legacyDetail: Drama?
@@ -491,6 +550,7 @@ private struct ImmersiveFeed: View {
                     // following card by half the home indicator inset after rotation.
                     Color.black.overlay(alignment: .topLeading) {
                         pages(size: size, insets: insets, stage: layout.stage)
+                            .id(loader.listID)
                             .frame(width: size.width, height: size.height)
                             .allowsHitTesting(discussion == nil)
                             .accessibilityHidden(discussion != nil)
@@ -535,14 +595,7 @@ private struct ImmersiveFeed: View {
         .modifier(RecommendationPreloadEffect(candidate: nextRecommendation, recent: preview.recent))
         .modifier(HomeExposureEffect(pager: pager, ids: settledCards))
         .task(id: nearbyIDs) { await preview.frames.warm(nearbyIDs) }
-        .onChange(of: loader.isLoading) { loading in
-            guard !loading else { return }
-            // A replacement can keep the first card and drop the one currently playing.
-            if let current, !loader.dramas.contains(where: { $0.id == current }) {
-                self.current = loader.dramas.first?.id
-            }
-            prefetch()
-        }
+        .onChange(of: loader.isLoading) { if !$0 { prefetch() } }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             preview.recent.clearMedia()
         }
@@ -560,17 +613,18 @@ private struct ImmersiveFeed: View {
         .onChange(of: currentHistory) { _ in
             if visible && !preview.rendered && !preview.failed && !isPaging && !dragging { syncPreview() }
         }
-        .onChange(of: loader.dramas.first?.id) { first in
+        .onChange(of: loader.listID) { _ in
             closeComments()
-            preview.resetFeed()
-            current = first
-            if let first { onViewed(first) }
+            if displayedFeed == feed { preview.resetFeed() }
+            displayedFeed = feed
+            isPaging = false
+            if let current { onViewed(current) }
+            prefetch()
             syncPreview()
         }
-        .onChange(of: feed) { _ in closeComments(); preview.resetFeed(); model.recommendationPreloads.clear() }
         .onChange(of: account.historyOwner) { _ in closeComments(); preview.resetFeed(); syncPreview() }
         .onChange(of: model.playbackQuality) { _ in preview.resetFeed(); syncPreview() }
-        .onAppear { visible = true; model.feedOnScreen = true; syncPreview(); prefetch() }
+        .onAppear { displayedFeed = feed; visible = true; model.feedOnScreen = true; syncPreview(); prefetch() }
         .onDisappear {
             discussion = nil; visible = false; model.feedOnScreen = false
             model.refreshSystemAppearance(); syncPreview()
@@ -619,14 +673,25 @@ private struct ImmersiveFeed: View {
             .scrollIndicators(.hidden)
             .scrollDisabled(discussion != nil)
             // Keep the current page whole when the device folds or unfolds.
-            .scrollPosition(id: $current, anchor: .top)
-            if #available(iOS 18, *) {
-                pager.onScrollPhaseChange { _, phase in isPaging = phase != .idle }
-            } else {
-                pager.simultaneousGesture(DragGesture().updating($dragging) { _, dragging, _ in dragging = true })
+            .scrollPosition(id: pageSelection, anchor: .top)
+            // A new ScrollView can initially report its first cell before the
+            // scrollPosition binding has moved it to the saved card.
+            let saved = loader.immersiveID
+            ScrollViewReader { proxy in
+                Group {
+                    if #available(iOS 18, *) {
+                        pager.onScrollPhaseChange { _, phase in isPaging = phase != .idle }
+                    } else {
+                        pager.simultaneousGesture(DragGesture().updating($dragging) { _, dragging, _ in dragging = true })
+                    }
+                }
+                .onAppear {
+                    guard let saved, saved != loader.dramas.first?.id else { return }
+                    withAnimation(nil) { proxy.scrollTo(saved, anchor: .top) }
+                }
             }
         } else {
-            LegacyImmersivePager(dramas: loader.dramas, current: $current, isPaging: $isPaging, pagingLocked: discussion != nil) { index, drama in
+            LegacyImmersivePager(dramas: loader.dramas, current: pageSelection, isPaging: $isPaging, pagingLocked: discussion != nil) { index, drama in
                 page(drama, index: index, size: size, insets: insets, stage: stage,
                      openDetail: { legacyDetail = drama })
                     .environmentObject(model)
@@ -752,7 +817,7 @@ private struct ImmersiveFeed: View {
             preview.play(drama, resume: model.watchedEntry(for: drama),
                          recommendations: model.recommendationPreloads)
         } else {
-            preview.stop()
+            preview.waitForChannel()
         }
     }
 
@@ -812,8 +877,9 @@ private struct ImmersiveFeed: View {
             ForEach(HomeChannel.allCases, id: \.self) { channel in
                 let selected = feed == channel
                 Button {
+                    guard !selected else { return }
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                        feed = channel
+                        selectChannel(channel)
                     }
                 } label: {
                     VStack(spacing: 4) {

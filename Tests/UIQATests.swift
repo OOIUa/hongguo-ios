@@ -683,42 +683,68 @@ final class HongguoQATests: XCTestCase {
     }
 
     /// Use the first displayed time after returning, so restarting at zero cannot eventually pass.
+    private func displayedSeconds(_ app: XCUIApplication, card: Int = 0, minimum: Int = 0) -> Int {
+        let play = app.buttons["immersive_play_\(card)"]
+        let deadline = Date().addingTimeInterval(40)
+        repeat {
+            if play.exists, let value = play.value as? String,
+               let time = Int(value.filter(\.isNumber)), time >= minimum { return time }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        } while Date() < deadline
+        XCTFail("No rendered preview at \(minimum)s")
+        return -1
+    }
+
     func testImmersivePreviewNavigation() {
         let app = darkApp(live: true)
-        func displayedSeconds(card: Int = 0, minimum: Int = 0) -> Int {
-            let play = app.buttons["immersive_play_\(card)"]
-            let deadline = Date().addingTimeInterval(40)
-            repeat {
-                if play.exists, let value = play.value as? String,
-                   let time = Int(value.filter(\.isNumber)), time >= minimum { return time }
-                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-            } while Date() < deadline
-            XCTFail("No rendered preview at \(minimum)s")
-            return -1
-        }
-        let beforeTab = displayedSeconds(minimum: 5)
+        let beforeTab = displayedSeconds(app, minimum: 5)
         tap(app.buttons["发现"].firstMatch)
         XCTAssertTrue(app.buttons["discover.short_play"].waitForExistence(timeout: 10))
         tap(app.buttons["首页"].firstMatch)
-        let afterTab = displayedSeconds()
+        let afterTab = displayedSeconds(app)
         XCTAssertGreaterThanOrEqual(afterTab, beforeTab)
         tap(app.buttons["搜索"].firstMatch)
         XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 5))
         tap(app.buttons["返回"].firstMatch)
-        let afterSearch = displayedSeconds()
+        let afterSearch = displayedSeconds(app)
         XCTAssertGreaterThanOrEqual(afterSearch, afterTab)
         print("Preview seconds before navigation \(beforeTab), after tab \(afterTab), after search \(afterSearch)")
         app.swipeUp()
-        let beforeDetail = displayedSeconds(card: 1, minimum: 4)
+        let beforeDetail = displayedSeconds(app, card: 1, minimum: 4)
         let detail = app.buttons["immersive_detail_1"]
         let title = detail.label
         tap(detail)
         XCTAssertTrue(app.buttons["detail.play"].waitForExistence(timeout: 15))
         tap(app.buttons["BackButton"].firstMatch)
-        let afterDetail = displayedSeconds(card: 1)
+        let afterDetail = displayedSeconds(app, card: 1)
         XCTAssertEqual(detail.label, title)
         XCTAssertGreaterThanOrEqual(afterDetail, beforeDetail)
         print("Second card preview seconds before details \(beforeDetail), after details \(afterDetail)")
+    }
+
+    func testHomeChannelRoundTripRestoresSecondCard() {
+        continueAfterFailure = false
+        let app = darkApp(live: true)
+        XCTAssertTrue(app.buttons["immersive_detail_0"].waitForExistence(timeout: 45))
+        let second = app.buttons["immersive_detail_1"]
+        // The cold-start cache paints a single card before the first live page.
+        XCTAssertTrue(second.waitForExistence(timeout: 45))
+        app.swipeUp()
+        XCTAssertTrue(second.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        let title = second.label
+        XCTAssertFalse(title.isEmpty)
+        var seconds = displayedSeconds(app, card: 1, minimum: 4)
+        for channel in ["live_action", "comic"] {
+            selectChannel(app.buttons["home.channel.\(channel)"])
+            XCTAssertTrue(app.buttons["immersive_detail_0"].wait(for: \.isHittable, toEqual: true, timeout: 45))
+            selectChannel(app.buttons["home.channel.guess"])
+            XCTAssertTrue(second.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertEqual(second.label, title)
+            let resumed = displayedSeconds(app, card: 1)
+            XCTAssertGreaterThanOrEqual(resumed, seconds)
+            print("Preview seconds before \(channel) \(seconds), after returning \(resumed)")
+            seconds = resumed
+        }
     }
 
     func testHomeChannelsOpenOnRecommendationAndRespondToTouches() {
