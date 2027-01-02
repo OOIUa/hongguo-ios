@@ -167,23 +167,100 @@ enum AccountRules {
         return Array(order.compactMap { byID[$0] }.sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
     }
 
-    /// Light `bookshelf/video/list` shelf: ids and times only, newest first. Accounts on this logic get
-    /// `data: null` from the older `video/info` read (Android issue #6, 2026-11-11).
-    static func favoriteList(_ raw: [String: Any]) throws -> [String] {
+    // Only the shelf read immediately before a removal supplies its wire type.
+    // Catalogue content_type (e.g. 1003) is a different field and is never a book_type.
+    struct FavoriteShelf {
+        var ids = [String]()
+        var legacy = [String: Drama]()
+        var bookTypes = [String: Int]()
+        var ambiguous = Set<String>()
+        var incomplete = false
+        var canReplaceSnapshot: Bool { !incomplete && ambiguous.isEmpty }
+
+        // Partial results can confirm presence, never absence. Preserve older
+        // rows and any pending operation until its membership is known.
+        func displayIDs(previous: [String], checking target: String?) -> [String] {
+            var visible = ids
+            if !canReplaceSnapshot {
+                let seen = Set(ids)
+                visible += previous.filter { !seen.contains($0) }
+            }
+            return AccountRules.favoriteWindow(visible, checking: target)
+        }
+
+        func contains(_ id: String) throws -> Bool {
+            let present = ids.contains(id)
+            guard !ambiguous.contains(id), present || !incomplete else {
+                throw HGError.message("无法核对这部作品的收藏状态，请刷新收藏后重试。")
+            }
+            return present
+        }
+    }
+
+    /// Both bookshelf/video/list and the legacy video/info can return a creator
+    /// album. A preview's nested series ID must not replace the shelf's parent ID.
+    static func favoriteList(_ raw: [String: Any], legacy: Bool = false) throws -> FavoriteShelf {
         guard let data = raw["data"] as? [String: Any] else { throw HGError.message("账户收藏数据格式发生变化") }
         guard let value = data["video_shelf_info"] else { throw HGError.message("账户收藏列表格式发生变化") }
-        if value is NSNull { return [] }
+        var shelf = FavoriteShelf(incomplete: ProtocolJSON.bool(data["has_more"]))
+        if value is NSNull { return shelf }
         guard let rows = value as? [Any] else { throw HGError.message("账户收藏列表格式发生变化") }
-        var seen = Set<String>(), result = [(id: String, at: Int64)]()
+        var seen = Set<String>(), times = [String: Int64]()
+        func identifier(_ source: [String: Any], _ key: String) -> String? {
+            func valid(_ value: Any?) -> String? {
+                if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+                return ProtocolJSON.identifier(value)
+            }
+            let exact = valid(source[key + "_str"]), raw = valid(source[key])
+            if let exact, let raw, exact != raw { shelf.ambiguous.formUnion([exact, raw]) }
+            return exact ?? raw
+        }
         for value in rows {
             let row = ProtocolJSON.dictionary(value)
-            let id = ProtocolJSON.text(row["series_id"]).isEmpty ? ProtocolJSON.text(row["book_id"]) : ProtocolJSON.text(row["series_id"])
-            guard ProtocolJSON.identifier(id) != nil, seen.insert(id).inserted else { continue }
-            let collected = Int64(ProtocolJSON.text(row["collect_time"])) ?? 0
-            result.append((id, collected > 0 ? collected : Int64(ProtocolJSON.text(row["last_operate_time"])) ?? 0))
+            let video = ProtocolJSON.dictionary(row["video_data"])
+            let series = identifier(row, "series_id"), book = identifier(row, "book_id")
+            // An individual upload (1001) can also carry its parent's album_info.
+            let content = ProtocolJSON.text(row["content_type"] ?? video["content_type"])
+            let shelfID = series ?? book
+            let id: String?
+            if content == "1003" {
+                let info = ProtocolJSON.dictionary(video["album_info"] ?? row["album_info"])
+                let album = identifier(row, "album_id") ?? identifier(info, "album_id") ?? identifier(video, "album_id")
+                id = album ?? shelfID ?? identifier(video, "series_id")
+            } else {
+                let album = content.isEmpty ? identifier(row, "album_id") : nil
+                id = shelfID ?? album ?? identifier(video, "series_id") ?? identifier(video, "book_id")
+            }
+            guard let id else {
+                shelf.incomplete = true
+                continue
+            }
+            if let book, book != id { shelf.ambiguous.formUnion([book, id]) }
+            if let series, series != id { shelf.ambiguous.formUnion([series, id]) }
+            if let type = row["book_type"], !(type is NSNull) {
+                if let n = type as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+                    shelf.ambiguous.insert(id)
+                } else if let number = Int(ProtocolJSON.text(type)), (1...Int(Int32.max)).contains(number),
+                          shelf.bookTypes[id] == nil || shelf.bookTypes[id] == number {
+                    shelf.bookTypes[id] = number
+                } else {
+                    shelf.ambiguous.insert(id)
+                }
+            }
+            guard seen.insert(id).inserted else { continue }
+            shelf.ids.append(id)
+            if legacy {
+                if let drama = metadataDrama(row: row, video: video, detailBookID: id), !drama.title.isEmpty {
+                    shelf.legacy[id] = drama
+                }
+            } else {
+                let collected = ProtocolJSON.int64(row["collect_time"])
+                times[id] = collected > 0 ? collected : ProtocolJSON.int64(row["last_operate_time"])
+            }
         }
-        guard rows.isEmpty || !result.isEmpty else { throw HGError.message("账户收藏条目格式发生变化") }
-        return result.enumerated().sorted { $0.element.at != $1.element.at ? $0.element.at > $1.element.at : $0.offset < $1.offset }.map(\.element.id)
+        guard rows.isEmpty || !shelf.ids.isEmpty else { throw HGError.message("账户收藏条目格式发生变化") }
+        if !legacy { shelf.ids.sort { times[$0, default: 0] > times[$1, default: 0] } }
+        return shelf
     }
 
     /// Check membership against the complete response, even when the UI only
@@ -197,17 +274,17 @@ enum AccountRules {
     /// A POST is never retried. Only an acknowledged write with a stale read
     /// needs a second read. Both closures verify the account before accessing it.
     @MainActor static func updateFavorite(
-        id: String, add: Bool, read: () async throws -> [Drama],
+        id: String, add: Bool, read: () async throws -> FavoriteShelf,
         submit: (WriteRequest) async throws -> Void
-    ) async throws -> [Drama] {
+    ) async throws -> FavoriteShelf {
         guard ProtocolJSON.identifier(id) != nil else { throw HGError.message("作品编号无效") }
-        func matches(_ shelf: [Drama]) -> Bool { shelf.contains { $0.id == id } == add }
         let before = try await read()
-        if matches(before) { return before }
+        if try before.contains(id) == add { return before }
         try Task.checkCancellation()
-        try await submit(favoriteWrite(id: id, add: add, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000)))
+        let bookType = add ? 2 : before.bookTypes[id] ?? 2
+        try await submit(favoriteWrite(id: id, add: add, bookType: bookType, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000)))
         let confirmed = try await read()
-        if matches(confirmed) { return confirmed }
+        if try confirmed.contains(id) == add { return confirmed }
         try await Task.sleep(for: .milliseconds(600))
         return try await read()
     }
@@ -218,9 +295,9 @@ enum AccountRules {
         let gzip: Bool
     }
 
-    static func favoriteWrite(id: String, add: Bool, modifiedAt: Int64) throws -> WriteRequest {
+    static func favoriteWrite(id: String, add: Bool, bookType: Int = 2, modifiedAt: Int64) throws -> WriteRequest {
         var entry: [String: Any] = [
-            "book_id": id, "book_type": 2, "modify_time": modifiedAt, "video_shelf_operate_type": add ? 0 : 1,
+            "book_id": id, "book_type": bookType, "modify_time": modifiedAt, "video_shelf_operate_type": add ? 0 : 1,
         ]
         if !add { entry["group_name"] = "" }
         var body: [String: Any] = ["is_cancelled": false, "update_bookshelf_video_list": [entry]]

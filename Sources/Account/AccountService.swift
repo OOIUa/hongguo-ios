@@ -344,13 +344,17 @@ final class AccountService: ObservableObject {
         do {
             let revision = favoriteRevision
             let checking = pendingFavorites.subtracting(favoriteBusyIDs)
-            let result = try await fetchFavorites(candidate, reloadCounts: reloadFavoriteCounts)
+            let shelf = try await fetchFavoriteShelf(candidate)
+            guard ticket == generation else { return }
+            let result = try await enrichFavorites(shelf, candidate: candidate, reloadCounts: reloadFavoriteCounts)
             guard ticket == generation else { return }
             // A background refresh can finish after a newer write or its readback.
             if revision == favoriteRevision {
                 favorites = mergingOptimisticFavorites(result)
-                pendingFavorites.subtract(checking)
-                if favoriteBusyIDs.isEmpty {
+                pendingFavorites.subtract(checking.filter { (try? shelf.contains($0)) != nil })
+                if !shelf.canReplaceSnapshot {
+                    listErrors.append("收藏列表未能完整核对，已保留上次记录。")
+                } else if favoriteBusyIDs.isEmpty {
                     folderCache.retain(on: Set(favorites.map(\.id)))
                     folderRevision = revision
                 }
@@ -701,12 +705,12 @@ final class AccountService: ObservableObject {
         do {
             let confirmed = try await AccountRules.updateFavorite(id: drama.id, add: add) {
                 guard ticket == generation else { throw CancellationError() }
-                let shelf = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
+                let shelf = try await fetchFavoriteShelf(candidate)
                 guard ticket == generation else { throw CancellationError() }
                 // Check the complete list before the 200-entry display limit, including preflight
                 // removals by another device. Re-adding a favorite does not restore its old groups.
-                folderCache.retain(on: Set(shelf.ids), fullShelf: true)
-                return shelf.entries
+                if shelf.canReplaceSnapshot { folderCache.retain(on: Set(shelf.ids), fullShelf: true) }
+                return shelf
             } submit: { write in
                 guard ticket == generation else { throw CancellationError() }
                 submitted = true
@@ -716,8 +720,9 @@ final class AccountService: ObservableObject {
             }
             guard ticket == generation else { return }
             favoriteOptimistic.removeValue(forKey: drama.id)
-            favorites = mergingOptimisticFavorites(confirmed)
-            guard confirmed.contains(where: { $0.id == drama.id }) == add else {
+            let matches = try confirmed.contains(drama.id) == add
+            favorites = mergingOptimisticFavorites(favoriteEntries(confirmed, checking: drama))
+            guard matches else {
                 throw HGError.message("收藏请求已提交，云端尚未确认。请刷新核对，不要重复提交。")
             }
             pendingFavorites.remove(drama.id)
@@ -736,7 +741,9 @@ final class AccountService: ObservableObject {
                 message = AccountRules.favoriteRefusal(code: refusal.code)
                 return
             }
-            if !pendingFavorites.contains(drama.id) {
+            // A missing or incomplete readback cannot confirm removal. Keep the
+            // original card available for a read-only status check.
+            if !add || !pendingFavorites.contains(drama.id) {
                 if wasPresent {
                     if !favorites.contains(where: { $0.id == drama.id }) { favorites.insert(drama, at: 0) }
                 } else {
@@ -835,45 +842,41 @@ final class AccountService: ObservableObject {
     }
 
     /// Lightweight shelf read without multi-detail enrichment, used by favorite write confirmation.
-    private func fetchFavoriteShelf(_ candidate: AccountCredentials, extraKnown: [Drama] = []) async throws -> (entries: [Drama], ids: [String]) {
+    private func fetchFavoriteShelf(_ candidate: AccountCredentials) async throws -> AccountRules.FavoriteShelf {
         let ticket = generation
-        let light: [String]?
+        let light: AccountRules.FavoriteShelf?
         do { light = try AccountRules.favoriteList(try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/list/v1/").0) }
         catch let failure as AccountFailure where failure.expired { throw failure }
         catch is CancellationError { throw CancellationError() }
         catch { light = nil }
-        let ids: [String]
-        var legacy = [String: Drama]()
-        if let light, !light.isEmpty {
-            ids = light
-        } else {
-            do {
-                let rows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket)
-                ids = rows.map(\.id)
-                legacy = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-            } catch let failure as AccountFailure where failure.expired { throw failure }
-            catch is CancellationError { throw CancellationError() }
-            catch {
-                guard light != nil else { throw error }
-                ids = []
-            }
+        if let light, !light.ids.isEmpty || !light.canReplaceSnapshot { return light }
+        guard ticket == generation else { throw CancellationError() }
+        do {
+            let (raw, _) = try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/info/v1/")
+            return try AccountRules.favoriteList(raw, legacy: true)
+        } catch let failure as AccountFailure where failure.expired { throw failure }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            guard let light else { throw error }
+            return light
         }
-        var known = [String: Drama]()
-        for item in favorites + history.map(\.drama) + likes + reservations.map(\.drama) + extraKnown {
-            known[item.id] = known[item.id].map { AccountRules.mergingMetadata(item, update: $0) } ?? item
-        }
-        let entries = AccountRules.favoriteWindow(ids, checking: extraKnown.first?.id).map { id in
-            let row = legacy[id] ?? Drama(id: id, title: "剧集 \(id)", coverURL: "", summary: "", episodeCount: 0)
-            return AccountRules.mergingMetadata(known[id] ?? row, update: row)
-        }
-        return (entries, ids)
     }
 
-    /// Current official clients read the light `video/list` shelf and name it from the detail batch; `video/info`
-    /// stays as the fallback when the light list fails, or is empty for an account still on the old logic.
-    private func fetchFavorites(_ candidate: AccountCredentials, reloadCounts: Bool) async throws -> [Drama] {
+    private func favoriteEntries(_ shelf: AccountRules.FavoriteShelf, checking target: Drama? = nil) -> [Drama] {
+        var known = [String: Drama]()
+        for item in favorites + history.map(\.drama) + likes + reservations.map(\.drama) {
+            known[item.id] = known[item.id].map { AccountRules.mergingMetadata(item, update: $0) } ?? item
+        }
+        if let target { known[target.id] = AccountRules.mergingMetadata(target, update: known[target.id]) }
+        return shelf.displayIDs(previous: favorites.map(\.id), checking: target?.id).map { id in
+            let row = shelf.legacy[id] ?? Drama(id: id, title: "剧集 \(id)", coverURL: "", summary: "", episodeCount: 0)
+            return AccountRules.mergingMetadata(known[id] ?? row, update: row)
+        }
+    }
+
+    private func enrichFavorites(_ snapshot: AccountRules.FavoriteShelf, candidate: AccountCredentials, reloadCounts: Bool) async throws -> [Drama] {
         let ticket = generation
-        let shelf = try await fetchFavoriteShelf(candidate).entries
+        let shelf = favoriteEntries(snapshot)
         let requested = AccountRules.favoritesToEnrich(shelf, reloadCounts: reloadCounts)
         guard !requested.isEmpty else { return shelf }
         let filled = try await enrich(requested, candidate: candidate, ticket: ticket)
@@ -881,20 +884,6 @@ final class AccountService: ObservableObject {
         return shelf.map { AccountRules.mergingMetadata($0, update: byID[$0.id]) }
     }
 
-    private func fetchLegacyFavoriteShelf(_ candidate: AccountCredentials, ticket: UUID) async throws -> [Drama] {
-        guard ticket == generation else { throw CancellationError() }
-        let (raw,_) = try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/info/v1/")
-        let data = ProtocolJSON.dictionary(raw["data"])
-        guard data["video_shelf_info"] != nil else { throw HGError.message("账户收藏数据格式发生变化") }
-        let rows = ProtocolJSON.array(data["video_shelf_info"])
-        let result = rows.compactMap { value -> Drama? in
-            let row = ProtocolJSON.dictionary(value), video = ProtocolJSON.dictionary(row["video_data"])
-            return drama(row: row, video: video)
-        }
-        guard rows.isEmpty || !result.isEmpty else { throw HGError.message("账户收藏条目格式发生变化") }
-        var seen = Set<String>()
-        return result.filter { seen.insert($0.id).inserted }
-    }
     /// The endpoint intermittently answers with an empty body, so one read is repeated once.
     private func fetchLikes(_ candidate: AccountCredentials) async throws -> [Drama] {
         let ticket = generation

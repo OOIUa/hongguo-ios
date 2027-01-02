@@ -6,9 +6,12 @@ struct AccountRulesSelfTest {
         func check(_ value: @autoclosure () -> Bool, _ name: String) throws {
             guard value() else { throw HGError.message("FAIL " + name) }
         }
-        func shelf(_ json: String) throws -> [String] { try AccountRules.favoriteList(ProtocolJSON.object(Data(json.utf8))) }
+        func shelf(_ json: String) throws -> [String] { try AccountRules.favoriteList(ProtocolJSON.object(Data(json.utf8))).ids }
         let lightShelf = try shelf(#"{"code":0,"data":{"max_bookshelf_cnt":10000,"video_shelf_info":[{"series_id":7702763145030290457,"collect_time":1762000000},{"series_id":"7702000000000000002","collect_time":1763000000},{"series_id":"bad"},{"series_id":"7702000000000000002","collect_time":1}]}}"#)
         try check(lightShelf == ["7702000000000000002","7702763145030290457"], "light-shelf-newest-first")
+        let albumID = "7716889263073135641"
+        let mixedShelf = try shelf(#"{"data":{"video_shelf_info":[{"series_id":0,"book_id_str":"7716889263073135641","collect_time":2},{"series_id":"701","collect_time":1}]}}"#)
+        try check(mixedShelf == [albumID, "701"], "album-on-mixed-shelf-must-not-be-mistaken-for-removed")
         let nullShelf = try shelf(#"{"code":0,"data":{"video_shelf_info":null}}"#)
         try check(nullShelf.isEmpty, "light-shelf-null-is-empty")
         try check((try? shelf(#"{"code":0,"data":null}"#)) == nil, "light-shelf-null-data-rejected")
@@ -34,14 +37,13 @@ struct AccountRulesSelfTest {
                 try check(entry["group_name"] as? String == "" && body["shark_extra"] == nil, "favorite-remove-no-context")
             }
         }
-        let oldFavorite = Drama(id: reservationID, title: "已收藏", coverURL: "", summary: "", episodeCount: 1)
         let ids = (1...200).map { String($0) } + [reservationID]
         let window = AccountRules.favoriteWindow(ids, checking: reservationID)
         try check(window.count == 200 && window.contains(reservationID), "favorite-check-beyond-200")
         try check(AccountRules.favoriteWindow(ids, checking: nil) == Array(ids.prefix(200)), "favorite-normal-window")
         for add in [true, false] {
-            let original = add ? [] : [oldFavorite]
-            let expected = add ? [oldFavorite] : []
+            let original = AccountRules.FavoriteShelf(ids: add ? [] : [reservationID])
+            let expected = AccountRules.FavoriteShelf(ids: add ? [reservationID] : [])
             var posts = 0, reads = 0
             let result = try await AccountRules.updateFavorite(id: reservationID, add: add) {
                 reads += 1
@@ -50,15 +52,82 @@ struct AccountRulesSelfTest {
                 posts += 1
                 try check(write.gzip && write.path == "/reading/bookapi/bookshelf/video/update/v", "verified-favorite-route")
             }
-            try check(result == expected && posts == 1 && reads == 3, "stale-read-never-reposts")
+            try check(result.ids == expected.ids && posts == 1 && reads == 3, "stale-read-never-reposts")
             _ = try await AccountRules.updateFavorite(id: reservationID, add: add, read: { expected }, submit: { _ in posts += 1 })
             try check(posts == 1, "consistent-shelf-skips-post")
         }
         enum MockFailure: Error { case refused101144, lostResponse }
+        // Synthetic shelf types exercise round-tripping, not a claim about any specific album's type.
+        let childID = "7716889256920091672"
+        let video: [String: Any] = ["series_id": childID, "content_type": 1003, "album_info": ["album_id_str": albumID]]
+        let albumRow: [String: Any] = ["book_id": albumID, "book_type": "7", "video_data": video]
+        let plain: [String: Any] = ["series_id": reservationID, "book_type": 2]
+        func readShelf(_ rows: [[String: Any]], legacy: Bool = false) throws -> AccountRules.FavoriteShelf {
+            try AccountRules.favoriteList(["data": ["video_shelf_info": rows]], legacy: legacy)
+        }
+        for legacy in [true, false] {
+            let rows: [[String: Any]] = (1...200).map { ["series_id": String($0)] } + [albumRow]
+            let before = try readShelf(rows, legacy: legacy)
+            try check(before.ids.last == albumID && !before.ids.contains(childID), "parent-id-not-preview")
+            var posts = 0, reads = 0
+            let result = try await AccountRules.updateFavorite(id: albumID, add: false) {
+                reads += 1
+                return reads == 1 ? before : try readShelf(Array(rows.dropLast()), legacy: legacy)
+            } submit: { write in
+                posts += 1
+                let body = try ProtocolJSON.object(write.body)
+                let entries = body["update_bookshelf_video_list"] as? [[String: Any]]
+                let entry = entries?.first
+                try check(write.gzip && write.path == "/reading/bookapi/bookshelf/video/update/v" &&
+                          entries?.count == 1 && entry?["book_id"] as? String == albumID &&
+                          entry?["book_type"] as? Int == 7 && entry?["video_shelf_operate_type"] as? Int == 1 &&
+                          entry?["group_name"] as? String == "", "remove-album-with-fresh-shelf-type")
+            }
+            try check(posts == 1 && reads == 2 && result.ids == Array(before.ids.dropLast()), "remove-only-album-past-200")
+        }
+        let nestedAlbum = try readShelf([["video_data": video]], legacy: true)
+        try check(nestedAlbum.ids == [albumID] && nestedAlbum.legacy[albumID] == nil, "legacy-untitled-album-survives")
+        let mixed = try readShelf([plain, ["series_id": 0, "book_id_str": albumID]])
+        var mixedReads = 0, mixedPosts = 0
+        let removed = try await AccountRules.updateFavorite(id: albumID, add: false) {
+            mixedReads += 1
+            return mixedReads == 1 ? mixed : try readShelf([plain])
+        } submit: { write in
+            mixedPosts += 1
+            let body = try ProtocolJSON.object(write.body)
+            let entry = (body["update_bookshelf_video_list"] as? [[String: Any]])?.first
+            try check(entry?["book_id"] as? String == albumID && entry?["book_type"] as? Int == 2,
+                      "album-without-explicit-type-preserves-video-write")
+        }
+        try check(removed.ids == [reservationID] && mixedReads == 2 && mixedPosts == 1, "mixed-shelf-removes-only-the-album")
+        var child = video
+        child["content_type"] = 1001
+        let singleUpload = try readShelf([["series_id": childID, "video_data": child]], legacy: true)
+        try check(singleUpload.ids == [childID], "individual-upload-never-targets-parent")
+        let partial = try AccountRules.favoriteList(["data": ["has_more": true, "video_shelf_info": [plain]] as [String: Any]])
+        try check((try? partial.contains(albumID)) == nil && (try? partial.contains(reservationID)) == true &&
+                  partial.displayIDs(previous: [albumID, reservationID], checking: nil) == [reservationID, albumID],
+                  "partial-shelf-retains-unconfirmed-album")
+        for rows in [[albumRow, ["series_id": albumID, "book_type": 2]],
+                     [plain, ["series_id": true]], [["book_id": albumID, "book_type": true]],
+                     [["book_id": childID, "video_data": video]],
+                     [["book_id_str": albumID, "book_id": childID]]] {
+            let unsafe = try readShelf(rows)
+            for add in [false, true] {
+                var posts = 0
+                do {
+                    _ = try await AccountRules.updateFavorite(id: albumID, add: add, read: { unsafe }) { _ in posts += 1 }
+                    throw MockFailure.lostResponse
+                } catch is HGError {
+                    try check(posts == 0, "ambiguous-or-incomplete-shelf-never-writes")
+                }
+            }
+        }
+        print("PASS album cancellation: parent ID, shelf type, child isolation, partial and conflicting responses")
         for failure in [MockFailure.refused101144, .lostResponse] {
             var posts = 0
             do {
-                _ = try await AccountRules.updateFavorite(id: reservationID, add: true, read: { [] }) { _ in
+                _ = try await AccountRules.updateFavorite(id: reservationID, add: true, read: { .init() }) { _ in
                     posts += 1
                     throw failure
                 }
