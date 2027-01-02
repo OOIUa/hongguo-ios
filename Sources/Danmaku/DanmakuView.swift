@@ -144,6 +144,8 @@ final class DanmakuView: UIView {
         link.add(to: .main, forMode: .common)
         displayLink = link
         isHidden = false
+        // UIKit retains the last drawing across hide/show. Empty frames skip redraws in stepFrame().
+        setNeedsDisplay()
         needMore(lastEmitMs)
     }
 
